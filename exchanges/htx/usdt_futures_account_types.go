@@ -4,46 +4,95 @@ import (
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/currency"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-// V5SetAssetModeRequest defines an account asset-mode change.
+// V5AccountBalanceResponse holds a USDT-margined account's balance; the account-wide figures, in USD, apply to
+// multi-assets collateral mode
+type V5AccountBalanceResponse struct {
+	State                 string              `json:"state"`
+	Equity                types.Number        `json:"equity"`
+	InitialMargin         types.Number        `json:"initial_margin"`
+	MaintenanceMargin     types.Number        `json:"maintenance_margin"`
+	MaintenanceMarginRate types.Number        `json:"maintenance_margin_rate"`
+	ProfitUnreal          types.Number        `json:"profit_unreal"`
+	AvailableMargin       types.Number        `json:"available_margin"`
+	VoucherValue          types.Number        `json:"voucher_value"`
+	CreatedTime           types.Time          `json:"created_time"`
+	UpdatedTime           types.Time          `json:"updated_time"`
+	Details               []V5CurrencyBalance `json:"details"`
+	Version               uint64              `json:"version"`
+}
+
+// V5CurrencyBalance holds an account's balance of one collateral currency; Available is the cross margin balance, which
+// with ProfitUnreal makes Equity
+type V5CurrencyBalance struct {
+	Currency              currency.Code `json:"currency"`
+	Equity                types.Number  `json:"equity"`
+	IsolatedEquity        types.Number  `json:"isolated_equity"`
+	Available             types.Number  `json:"available"`
+	IsolatedAvailable     types.Number  `json:"isolated_available"`
+	WithdrawAvailable     types.Number  `json:"withdraw_available"`
+	ProfitUnreal          types.Number  `json:"profit_unreal"`
+	IsolatedProfitUnreal  types.Number  `json:"isolated_profit_unreal"`
+	InitialMargin         types.Number  `json:"initial_margin"`
+	MaintenanceMargin     types.Number  `json:"maintenance_margin"`
+	MaintenanceMarginRate types.Number  `json:"maintenance_margin_rate"`
+	InitialMarginRate     types.Number  `json:"initial_margin_rate"`
+	Voucher               types.Number  `json:"voucher"`
+	VoucherValue          types.Number  `json:"voucher_value"`
+	AvailableMargin       types.Number  `json:"available_margin"`
+	CrossOrderFrozen      types.Number  `json:"cross_order_frozen"`
+	IsolatedOrderFrozen   types.Number  `json:"isolated_order_frozen"`
+	CreatedTime           types.Time    `json:"created_time"`
+	UpdatedTime           types.Time    `json:"updated_time"`
+}
+
+// V5SetAssetModeRequest holds an account asset mode to set
 type V5SetAssetModeRequest struct {
 	AssetMode uint64 `json:"asset_mode"`
 }
 
-// V5AssetModeResponse stores the current account asset mode.
+// V5AssetModeResponse holds an account's asset mode: 0 single-asset collateral (old), 1 multi-assets collateral or 2
+// single-asset collateral (new)
 type V5AssetModeResponse struct {
-	V5Response
-	Mode V5AssetMode `json:"data"`
+	AssetMode uint64 `json:"asset_mode"`
 }
 
-// V5SetAssetModeResponse stores the asset mode returned by the setter.
-type V5SetAssetModeResponse struct {
-	V5Response
-	Mode V5AssetMode `json:"data"`
+// UnmarshalJSON decodes an asset mode, refusing a reply without asset_mode, which would otherwise read as mode 0
+func (r *V5AssetModeResponse) UnmarshalJSON(data []byte) error {
+	var reply v5AssetModeReply
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return err
+	}
+	if reply.AssetMode == nil {
+		return errAssetModeUnconfirmed
+	}
+	r.AssetMode = *reply.AssetMode
+	return nil
 }
 
-// V5AccountBillsRequest defines account transaction-record filters.
+// v5AssetModeReply tells a reply without asset_mode from one carrying mode 0
+type v5AssetModeReply struct {
+	AssetMode *uint64 `json:"asset_mode"`
+}
+
+// V5AccountBillsRequest holds the filters for an account's financial records
 type V5AccountBillsRequest struct {
-	ContractCode string
+	ContractCode currency.Pair
 	MarginMode   string
-	StartTime    time.Time
-	Type         string
-	EndTime      time.Time
-	From         uint64
-	Limit        uint64
-	Direction    string
+	// Type is one or more comma-separated record types, such as 3 for closing a long position
+	Type      string
+	StartTime time.Time
+	EndTime   time.Time
+	From      uint64
+	Limit     uint64
+	Direction string
 }
 
-// V5AccountBillsResponse stores account transaction records.
-type V5AccountBillsResponse struct {
-	V5Response
-	Bills []V5AccountBill `json:"data"`
-}
-
-// V5AccountBill stores an account transaction record.
-type V5AccountBill struct {
+// V5AccountBillResponse holds one of an account's financial records
+type V5AccountBillResponse struct {
 	ID           string        `json:"id"`
 	Type         string        `json:"type"`
 	ContractCode string        `json:"contract_code"`
@@ -53,20 +102,23 @@ type V5AccountBill struct {
 	CreatedTime  types.Time    `json:"created_time"`
 }
 
-// V5SetFeeDeductionCurrencyRequest defines a fee-deduction currency change.
+// V5SetFeeDeductionCurrencyRequest holds a fee deduction setting; FeeOption 1 deducts fees in DeductionCurrency and 0
+// does not
 type V5SetFeeDeductionCurrencyRequest struct {
 	FeeOption         uint64        `json:"fee_option"`
 	DeductionCurrency currency.Code `json:"deduction_currency"`
 }
 
-// V5FeeDeductionCurrencyResponse stores the configured fee-deduction currency.
+// V5FeeDeductionCurrencyResponse holds an account's fee deduction setting; DeductionCurrency is empty when FeeOption is 0
 type V5FeeDeductionCurrencyResponse struct {
-	V5Response
-	FeeDeduction V5FeeDeductionCurrency `json:"data"`
+	FeeOption         uint64        `json:"fee_option"`
+	DeductionCurrency currency.Code `json:"deduction_currency"`
 }
 
-// V5UniversalTransferRequest defines a transfer between supported HTX account types.
+// V5UniversalTransferRequest holds a transfer between account types. FromAssetType and ToAssetType name the pair of an
+// isolated margin account, such as ETH-USDT, or the currency of a unified USDT-margined account
 type V5UniversalTransferRequest struct {
+	// Amount is a whole number, which HTX takes as a signed 64-bit integer
 	Amount          uint64        `json:"amount"`
 	Currency        currency.Code `json:"currency"`
 	FromAccountType string        `json:"from_account_type"`
@@ -75,13 +127,12 @@ type V5UniversalTransferRequest struct {
 	ToAssetType     string        `json:"to_asset_type,omitempty"`
 }
 
-// V5UniversalTransferResponse stores a universal-transfer acknowledgement.
+// V5UniversalTransferResponse holds an accepted transfer's ID
 type V5UniversalTransferResponse struct {
-	V5Response
-	Transfer V5TransferAcknowledgement `json:"data"`
+	TransferID uint64 `json:"transfer_id"`
 }
 
-// V5UniversalTransferRecordsRequest defines universal-transfer record filters.
+// V5UniversalTransferRecordsRequest holds the filters for transfer records
 type V5UniversalTransferRecordsRequest struct {
 	TransferID uint64
 	Currency   currency.Code
@@ -93,14 +144,8 @@ type V5UniversalTransferRecordsRequest struct {
 	Direction  string
 }
 
-// V5UniversalTransferRecordsResponse stores universal-transfer records.
-type V5UniversalTransferRecordsResponse struct {
-	V5Response
-	Transfers []V5UniversalTransferRecord `json:"data"`
-}
-
-// V5UniversalTransferRecord stores a universal-transfer record.
-type V5UniversalTransferRecord struct {
+// V5UniversalTransferRecordResponse holds a transfer record
+type V5UniversalTransferRecordResponse struct {
 	ID              uint64              `json:"id"`
 	TransferID      types.PreciseNumber `json:"transfer_id"`
 	Amount          types.Number        `json:"amount"`
@@ -111,20 +156,4 @@ type V5UniversalTransferRecord struct {
 	FromAssetType   string              `json:"from_asset_type"`
 	ToAssetType     string              `json:"to_asset_type"`
 	TransferTime    types.Time          `json:"transfer_time"`
-}
-
-// V5AssetMode identifies whether a V5 account uses single-asset or multi-asset collateral.
-type V5AssetMode struct {
-	AssetMode uint64 `json:"asset_mode"`
-}
-
-// V5FeeDeductionCurrency describes the account setting for paying fees in a deduction currency.
-type V5FeeDeductionCurrency struct {
-	FeeOption         uint64        `json:"fee_option"`
-	DeductionCurrency currency.Code `json:"deduction_currency"`
-}
-
-// V5TransferAcknowledgement identifies an accepted universal transfer for later reconciliation.
-type V5TransferAcknowledgement struct {
-	TransferID uint64 `json:"transfer_id"`
 }

@@ -2,169 +2,191 @@ package htx
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
+	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
-	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
+	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-// PlaceV5Order places a USDT-margined order.
-func (e *Exchange) PlaceV5Order(ctx context.Context, req *V5OrderRequest) (*V5OrderResponse, error) {
-	if req == nil {
-		return nil, common.ErrNilPointer
+// v5CancelAfterMinimumTimeout is the shortest dead man's switch timeout HTX takes
+const v5CancelAfterMinimumTimeout = 5 * time.Second
+
+// PlaceV5Order places a USDT-margined order
+func (e *Exchange) PlaceV5Order(ctx context.Context, req *V5OrderRequest) (*V5OrderAcknowledgementResponse, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
 	}
-	var resp *V5OrderResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/order", nil, req, &resp)
-	return resp, err
+	var resp DataResponse[*V5OrderAcknowledgementResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/order", nil, req, &resp)
+	return resp.Data, err
 }
 
-// PlaceV5BatchOrders places multiple USDT-margined orders.
-func (e *Exchange) PlaceV5BatchOrders(ctx context.Context, req []*V5OrderRequest) (*V5BatchOrderResponse, error) {
+// PlaceV5BatchOrders places several USDT-margined orders; each acknowledgement's Code and Message report its order
+func (e *Exchange) PlaceV5BatchOrders(ctx context.Context, req []*V5OrderRequest) ([]V5OrderAcknowledgementResponse, error) {
 	if len(req) == 0 {
 		return nil, common.ErrEmptyParams
 	}
-	var resp *V5BatchOrderResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/batch_orders", nil, req, &resp)
-	return resp, err
+	for _, o := range req {
+		if err := o.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	var resp DataResponse[[]V5OrderAcknowledgementResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/batch_orders", nil, req, &resp)
+	return resp.Data, err
 }
 
-// CancelV5Order cancels a USDT-margined order.
-func (e *Exchange) CancelV5Order(ctx context.Context, code currency.Pair, orderID, clientOrderID string) (*V5OrderResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+// CancelV5Order cancels a USDT-margined order by its order ID or client order ID; HTX uses the order ID when both are
+// set
+func (e *Exchange) CancelV5Order(ctx context.Context, code currency.Pair, orderID, clientOrderID string) (*V5OrderAcknowledgementResponse, error) {
+	codeValue, err := e.formatV5ContractCode(code)
 	if err != nil {
 		return nil, err
+	}
+	if orderID == "" && clientOrderID == "" {
+		return nil, order.ErrOrderIDNotSet
 	}
 	req := &V5CancelOrderRequest{
 		ContractCode:  codeValue,
 		OrderID:       orderID,
 		ClientOrderID: clientOrderID,
 	}
-	var resp *V5OrderResponse
+	var resp DataResponse[*V5OrderAcknowledgementResponse]
 	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/cancel_order", nil, req, &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// CancelV5BatchOrders cancels multiple USDT-margined orders.
-func (e *Exchange) CancelV5BatchOrders(ctx context.Context, req *V5CancelBatchOrdersRequest) (*V5BatchOrderResponse, error) {
+// CancelV5BatchOrders cancels up to 10 of a contract's orders; each acknowledgement's Code and Message report its order
+func (e *Exchange) CancelV5BatchOrders(ctx context.Context, req *V5CancelBatchOrdersRequest) ([]V5OrderAcknowledgementResponse, error) {
 	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	var resp *V5BatchOrderResponse
+	var resp DataResponse[[]V5OrderAcknowledgementResponse]
 	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/cancel_batch_orders", nil, req, &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// CancelAllV5Orders cancels all matching USDT-margined orders.
-func (e *Exchange) CancelAllV5Orders(ctx context.Context, code currency.Pair, side, positionSide string) (*V5CancelAllOrdersResponse, error) {
+// CancelAllV5Orders cancels every open order, other than strategy orders, matching the optional contract, side and
+// position side
+func (e *Exchange) CancelAllV5Orders(ctx context.Context, code currency.Pair, side, positionSide string) ([]V5OrderAcknowledgementResponse, error) {
 	req := &V5CancelAllOrdersRequest{
 		Side:         side,
 		PositionSide: positionSide,
 	}
 	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+		codeValue, err := e.formatV5ContractCode(code)
 		if err != nil {
 			return nil, err
 		}
 		req.ContractCode = codeValue
 	}
-	var resp *V5CancelAllOrdersResponse
+	var resp DataResponse[[]V5OrderAcknowledgementResponse]
 	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/cancel_all_orders", nil, req, &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// SetV5CancelAfter enables or disables automatic order cancellation.
-func (e *Exchange) SetV5CancelAfter(ctx context.Context, req *V5CancelAfterRequest) (*V5CancelAfterResponse, error) {
+// CloseV5Position closes a position at market
+func (e *Exchange) CloseV5Position(ctx context.Context, req *V5ClosePositionRequest) (*V5OrderAcknowledgementResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
-	var resp *V5CancelAfterResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/cancel-after", nil, req, &resp)
-	return resp, err
+	if req.ContractCode == "" {
+		return nil, currency.ErrCurrencyPairEmpty
+	}
+	if req.MarginMode == "" {
+		return nil, errMarginModeUnset
+	}
+	if req.PositionSide == "" {
+		return nil, errPositionSideUnset
+	}
+	var resp DataResponse[*V5OrderAcknowledgementResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/position", nil, req, &resp)
+	return resp.Data, err
 }
 
-// CloseV5Position closes a position at market.
-func (e *Exchange) CloseV5Position(ctx context.Context, req *V5ClosePositionRequest) (*V5OrderResponse, error) {
+// CloseAllV5Positions closes every position at market; each acknowledgement's Code and Message report its position
+func (e *Exchange) CloseAllV5Positions(ctx context.Context) ([]V5OrderAcknowledgementResponse, error) {
+	var resp DataResponse[[]V5OrderAcknowledgementResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/position_all", nil, nil, &resp)
+	return resp.Data, err
+}
+
+// GetV5OpenOrders gets open USDT-margined orders, oldest first
+func (e *Exchange) GetV5OpenOrders(ctx context.Context, req *V5OpenOrdersRequest) ([]V5OrderResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
-	var resp *V5OrderResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/position", nil, req, &resp)
-	return resp, err
-}
-
-// CloseAllV5Positions closes all positions at market.
-func (e *Exchange) CloseAllV5Positions(ctx context.Context) (*V5BatchOrderResponse, error) {
-	var resp *V5BatchOrderResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/position_all", nil, nil, &resp)
-	return resp, err
-}
-
-// GetV5Order gets a USDT-margined order.
-func (e *Exchange) GetV5Order(ctx context.Context, code currency.Pair, marginMode, orderID, clientOrderID string) (*V5OrderQueryResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+	params, err := v5HistoryParams(time.Time{}, time.Time{}, v5Cursor(req.From), req.Limit, req.Direction)
 	if err != nil {
 		return nil, err
 	}
-	params := url.Values{}
-	params.Set("contract_code", codeValue)
-	if marginMode != "" {
-		params.Set("margin_mode", marginMode)
-	}
-	if orderID != "" {
-		params.Set("order_id", orderID)
-	}
-	if clientOrderID != "" {
-		params.Set("client_order_id", clientOrderID)
-	}
-	var resp *V5OrderQueryResponse
-	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order", params, nil, &resp)
-	return resp, err
-}
-
-// GetV5OpenOrders gets open USDT-margined orders.
-func (e *Exchange) GetV5OpenOrders(ctx context.Context, code currency.Pair, marginMode, orderID, clientOrderID string, from, limit uint64, direct string) (*V5OrdersQueryResponse, error) {
-	params := url.Values{}
-	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+	if !req.ContractCode.IsEmpty() {
+		codeValue, err := e.formatV5ContractCode(req.ContractCode)
 		if err != nil {
 			return nil, err
 		}
 		params.Set("contract_code", codeValue)
 	}
-	if marginMode != "" {
-		params.Set("margin_mode", marginMode)
+	if req.MarginMode != "" {
+		params.Set("margin_mode", req.MarginMode)
 	}
-	if orderID != "" {
-		params.Set("order_id", orderID)
+	if req.OrderID != "" {
+		params.Set("order_id", req.OrderID)
 	}
-	if clientOrderID != "" {
-		params.Set("client_order_id", clientOrderID)
+	if req.ClientOrderID != "" {
+		params.Set("client_order_id", req.ClientOrderID)
 	}
-	if from != 0 {
-		params.Set("from", strconv.FormatUint(from, 10))
-	}
-	if limit != 0 {
-		params.Set("limit", strconv.FormatUint(limit, 10))
-	}
-	if direct != "" {
-		params.Set("direct", direct)
-	}
-	var resp *V5OrdersQueryResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/opens", params, nil, &resp)
-	return resp, err
+	var resp DataResponse[[]V5OrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/opens", params, nil, &resp)
+	return resp.Data, err
 }
 
-// GetV5OrderHistory gets historical USDT-margined orders.
-func (e *Exchange) GetV5OrderHistory(ctx context.Context, req *V5OrderHistoryRequest) (*V5OrdersQueryResponse, error) {
+// GetV5OrderDetails gets a contract's executions of the last three days
+func (e *Exchange) GetV5OrderDetails(ctx context.Context, req *V5OrderDetailsRequest) ([]V5OrderDetailResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
-	params := url.Values{}
-	params.Set("contract_code", req.ContractCode)
+	codeValue, err := e.formatV5ContractCode(req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	params, err := v5HistoryParams(req.StartTime, req.EndTime, v5Cursor(req.From), req.Limit, req.Direction)
+	if err != nil {
+		return nil, err
+	}
+	params.Set("contract_code", codeValue)
+	if req.OrderID != "" {
+		params.Set("order_id", req.OrderID)
+	}
+	var resp DataResponse[[]V5OrderDetailResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/details", params, nil, &resp)
+	return resp.Data, err
+}
+
+// GetV5OrderHistory gets a contract's filled and cancelled orders
+func (e *Exchange) GetV5OrderHistory(ctx context.Context, req *V5OrderHistoryRequest) ([]V5OrderResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	codeValue, err := e.formatV5ContractCode(req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	if req.MarginMode == "" {
+		return nil, errMarginModeUnset
+	}
+	params, err := v5HistoryParams(req.StartTime, req.EndTime, v5Cursor(req.From), req.Limit, req.Direction)
+	if err != nil {
+		return nil, err
+	}
+	params.Set("contract_code", codeValue)
 	params.Set("margin_mode", req.MarginMode)
 	if req.States != "" {
 		params.Set("states", req.States)
@@ -178,67 +200,50 @@ func (e *Exchange) GetV5OrderHistory(ctx context.Context, req *V5OrderHistoryReq
 	if req.TimeInForce != "" {
 		params.Set("time_in_force", req.TimeInForce)
 	}
-	if !req.StartTime.IsZero() {
-		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
-	}
-	if !req.EndTime.IsZero() {
-		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
-	}
-	if req.From != 0 {
-		params.Set("from", strconv.FormatUint(req.From, 10))
-	}
-	if req.Limit != 0 {
-		params.Set("limit", strconv.FormatUint(req.Limit, 10))
-	}
-	if req.Direction != "" {
-		params.Set("direct", req.Direction)
-	}
-	var resp *V5OrdersQueryResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/history", params, nil, &resp)
-	return resp, err
+	var resp DataResponse[[]V5OrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/history", params, nil, &resp)
+	return resp.Data, err
 }
 
-// GetV5OrderDetails gets recent execution details for a USDT-margined contract.
-func (e *Exchange) GetV5OrderDetails(ctx context.Context, req *V5OrderDetailsRequest) (*V5OrderDetailsResponse, error) {
+// GetV5Order gets a USDT-margined order
+func (e *Exchange) GetV5Order(ctx context.Context, req *V5OrderInfoRequest) (*V5OrderResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
+	codeValue, err := e.formatV5ContractCode(req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	if req.OrderID == "" && req.ClientOrderID == "" {
+		return nil, order.ErrOrderIDNotSet
+	}
 	params := url.Values{}
-	params.Set("contract_code", req.ContractCode)
+	params.Set("contract_code", codeValue)
+	if req.MarginMode != "" {
+		params.Set("margin_mode", req.MarginMode)
+	}
 	if req.OrderID != "" {
 		params.Set("order_id", req.OrderID)
 	}
-	if !req.StartTime.IsZero() {
-		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
+	if req.ClientOrderID != "" {
+		params.Set("client_order_id", req.ClientOrderID)
 	}
-	if !req.EndTime.IsZero() {
-		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
-	}
-	if req.From != "" {
-		params.Set("from", req.From)
-	}
-	if req.Limit != 0 {
-		params.Set("limit", strconv.FormatUint(req.Limit, 10))
-	}
-	if req.Direction != "" {
-		params.Set("direct", req.Direction)
-	}
-	var resp *V5OrderDetailsResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order/details", params, nil, &resp)
-	return resp, err
+	var resp DataResponse[*V5OrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/order", params, nil, &resp)
+	return resp.Data, err
 }
 
-// GetV5OpenPositions gets current USDT-margined positions.
-func (e *Exchange) GetV5OpenPositions(ctx context.Context, code currency.Pair) (*V5OpenPositionsResponse, error) {
-	params := url.Values{}
-	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("contract_code", codeValue)
+// SetV5CancelAfter turns the dead man's switch on or off: while on, HTX cancels every open order unless it is set again
+// within timeout, which is 5 seconds when zero and can be no shorter
+func (e *Exchange) SetV5CancelAfter(ctx context.Context, enabled bool, timeout time.Duration) (*V5CancelAfterResponse, error) {
+	if timeout != 0 && timeout < v5CancelAfterMinimumTimeout {
+		return nil, fmt.Errorf("%w: %s is below %s", errInvalidTimeout, timeout, v5CancelAfterMinimumTimeout)
 	}
-	var resp *V5OpenPositionsResponse
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodGet, "/v5/trade/position/opens", params, nil, &resp)
-	return resp, err
+	req := &V5CancelAfterRequest{OnOff: "0", TimeOut: types.Number(timeout.Milliseconds())}
+	if enabled {
+		req.OnOff = "1"
+	}
+	var resp DataResponse[*V5CancelAfterResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestUSDTMargined, http.MethodPost, "/v5/trade/cancel-after", nil, req, &resp)
+	return resp.Data, err
 }

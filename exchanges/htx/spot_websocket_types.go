@@ -34,76 +34,62 @@ func (i *WebsocketTradeID) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// websocketSubscriptionRequest is a request to subscribe to or unsubscribe from a topic for public channels (private channels use generic websocketRequest)
-type websocketSubscriptionRequest struct {
-	ID    string `json:"id,omitempty"`
-	Sub   string `json:"sub,omitempty"`
-	Unsub string `json:"unsub,omitempty"`
+// WebsocketSubscriptionRequest subscribes to or unsubscribes from a market data topic; the private spot connection takes
+// a WebsocketRequest and the notification connections a FuturesWebsocketSubscriptionRequest instead
+type WebsocketSubscriptionRequest struct {
+	ID          string `json:"id,omitempty"`
+	Subscribe   string `json:"sub,omitempty"`
+	Unsubscribe string `json:"unsub,omitempty"`
 }
 
-// WebsocketDepth defines market depth websocket response
-type WebsocketDepth struct {
-	Channel   string             `json:"ch"`
-	Timestamp types.Time         `json:"ts"`
-	Tick      WebsocketDepthTick `json:"tick"`
+// WebsocketPongRequest answers a market data connection's heartbeat with its value
+type WebsocketPongRequest struct {
+	Pong int64 `json:"pong"` // Signed to echo the ping exactly as jsonparser.GetInt reads it.
 }
 
-// WebsocketKline defines market kline websocket response
-type WebsocketKline struct {
-	Channel   string             `json:"ch"`
-	Timestamp types.Time         `json:"ts"`
-	Tick      WebsocketKlineTick `json:"tick"`
-}
-
-// WebsocketTick stores websocket ticker data
-type WebsocketTick struct {
-	Channel   string              `json:"ch"`
-	Reply     string              `json:"rep"`
-	Timestamp types.Time          `json:"ts"`
-	Tick      WebsocketTickerTick `json:"tick"`
-}
-
-// WebsocketTrade defines market trade websocket response
-type WebsocketTrade struct {
-	Channel   string             `json:"ch"`
-	Timestamp types.Time         `json:"ts"`
-	Tick      WebsocketTradeTick `json:"tick"`
-}
-
-// WebsocketDepthTick is a spot depth snapshot with its exchange timestamp and version.
+// WebsocketDepthTick is a market depth snapshot; contract books also carry their channel, second, match ID and time
 type WebsocketDepthTick struct {
 	Bids      [][]any    `json:"bids"`
 	Asks      [][]any    `json:"asks"`
+	Channel   string     `json:"ch"`
+	ID        uint64     `json:"id"`
+	MRID      uint64     `json:"mrid"`
 	Timestamp types.Time `json:"ts"`
 	Version   uint64     `json:"version"`
 }
 
-// WebsocketKlineTick is a spot candle; ID is the start time in Unix seconds.
+// WebsocketKlineTick is a candle; ID is its start time in Unix seconds. Spot candles count Amount in the base currency
+// and Volume in the quote currency, contract candles Amount in the base currency and Volume in contracts, and
+// USDT-margined candles their quote turnover in TradeTurnover
 type WebsocketKlineTick struct {
-	ID     uint64  `json:"id"`
-	Open   float64 `json:"open"`
-	Close  float64 `json:"close"`
-	Low    float64 `json:"low"`
-	High   float64 `json:"high"`
-	Amount float64 `json:"amount"`
-	Volume float64 `json:"vol"`
-	Count  uint64  `json:"count"`
+	ID            uint64  `json:"id"`
+	MRID          uint64  `json:"mrid"`
+	Open          float64 `json:"open"`
+	Close         float64 `json:"close"`
+	Low           float64 `json:"low"`
+	High          float64 `json:"high"`
+	Amount        float64 `json:"amount"`
+	Volume        float64 `json:"vol"`
+	TradeTurnover float64 `json:"trade_turnover"`
+	Count         uint64  `json:"count"`
 }
 
-// WebsocketTickerTick is a rolling market summary that also carries the best bid and ask.
+// WebsocketTickerTick is a rolling 24 hour market summary; contract summaries also carry the best bid and ask, and
+// count Volume in contracts rather than the quote currency
 type WebsocketTickerTick struct {
-	Bid           []float64  `json:"bid"`
-	Ask           []float64  `json:"ask"`
-	Amount        float64    `json:"amount"`
-	Close         float64    `json:"close"`
-	Count         float64    `json:"count"`
-	High          float64    `json:"high"`
-	ID            float64    `json:"id"`
-	Low           float64    `json:"low"`
-	Open          float64    `json:"open"`
-	Timestamp     types.Time `json:"ts"`
-	Volume        float64    `json:"vol"`
-	TradeTurnover float64    `json:"trade_turnover"`
+	ID            uint64    `json:"id"`
+	MRID          uint64    `json:"mrid"`
+	Bid           []float64 `json:"bid"`
+	Ask           []float64 `json:"ask"`
+	Amount        float64   `json:"amount"`
+	Close         float64   `json:"close"`
+	Count         uint64    `json:"count"`
+	High          float64   `json:"high"`
+	Low           float64   `json:"low"`
+	Open          float64   `json:"open"`
+	Volume        float64   `json:"vol"`
+	TradeTurnover float64   `json:"trade_turnover"`
+	Version       uint64    `json:"version"`
 }
 
 // WebsocketTradeTick groups executions published together under one exchange update ID.
@@ -113,17 +99,19 @@ type WebsocketTradeTick struct {
 	Trades    []WebsocketTradeExecution `json:"data"`
 }
 
-// WebsocketTradeExecution accepts either id or tradeId so execution identifiers retain their exact digits.
+// WebsocketTradeExecution is a market trade. Spot trades carry their trade ID in TradeID and contract trades only an ID;
+// contract trades count Amount in contracts and Quantity in the base currency
 type WebsocketTradeExecution struct {
-	Amount    float64          `json:"amount"`
-	Timestamp types.Time       `json:"ts"`
-	ID        WebsocketTradeID `json:"id"`
-	TradeID   WebsocketTradeID `json:"tradeId"`
-	Price     float64          `json:"price"`
-	Direction string           `json:"direction"`
-}
-
-// websocketPong echoes the public feed's heartbeat timestamp.
-type websocketPong struct {
-	Pong int64 `json:"pong"` // Signed to echo the ping exactly as jsonparser.GetInt reads it.
+	Amount        float64          `json:"amount"`
+	Quantity      float64          `json:"quantity"`
+	TradeTurnover float64          `json:"trade_turnover"`
+	Timestamp     types.Time       `json:"ts"`
+	ID            WebsocketTradeID `json:"id"`
+	TradeID       WebsocketTradeID `json:"tradeId"`
+	Price         float64          `json:"price"`
+	Direction     string           `json:"direction"`
+	// IsRPITrade and IsContractRPITrade mark a retail price improvement trade, which spot and contract feeds name
+	// differently
+	IsRPITrade         bool `json:"isRpiTrade"`
+	IsContractRPITrade bool `json:"is_rpi_trade"`
 }

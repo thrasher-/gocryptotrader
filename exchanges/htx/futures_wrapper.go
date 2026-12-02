@@ -20,9 +20,30 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/types/decimal"
 )
 
-// appendFuturesCandles normalises the candlestick shape shared by HTX delivery
-// and perpetual futures while enforcing the caller's requested time window.
-func appendFuturesCandles(destination []kline.Candle, candles []FuturesKline, start, end time.Time) []kline.Candle {
+// appendSpotCandles appends the spot candles inside the caller's requested time window, with their volume in the base
+// currency and their turnover in the quote currency, which HTX names amount and vol
+func appendSpotCandles(destination []kline.Candle, candles []KlineResponse, start, end time.Time) []kline.Candle {
+	for i := range candles {
+		timestamp := candles[i].IDTimestamp.Time()
+		if timestamp.Before(start) || timestamp.After(end) {
+			continue
+		}
+		destination = append(destination, kline.Candle{
+			Time:        timestamp,
+			Open:        candles[i].Open,
+			High:        candles[i].High,
+			Low:         candles[i].Low,
+			Close:       candles[i].Close,
+			Volume:      candles[i].Amount,
+			QuoteVolume: candles[i].Volume,
+		})
+	}
+	return destination
+}
+
+// appendFuturesCandles appends the delivery or coin-margined contract candles inside the caller's requested time window,
+// with their volume in the base currency; HTX's inverse contract candles carry no quote volume
+func appendFuturesCandles(destination []kline.Candle, candles []FuturesKlineResponse, start, end time.Time) []kline.Candle {
 	for i := range candles {
 		timestamp := candles[i].IDTimestamp.Time()
 		if timestamp.Before(start) || timestamp.After(end) {
@@ -34,7 +55,28 @@ func appendFuturesCandles(destination []kline.Candle, candles []FuturesKline, st
 			High:   candles[i].High,
 			Low:    candles[i].Low,
 			Close:  candles[i].Close,
-			Volume: candles[i].Volume,
+			Volume: candles[i].Amount,
+		})
+	}
+	return destination
+}
+
+// appendLinearSwapCandles appends the USDT-margined contract candles inside the caller's requested time window, with
+// their volume in the base currency and their turnover in USDT
+func appendLinearSwapCandles(destination []kline.Candle, candles []LinearSwapKlineResponse, start, end time.Time) []kline.Candle {
+	for i := range candles {
+		timestamp := candles[i].ID.Time()
+		if timestamp.Before(start) || timestamp.After(end) {
+			continue
+		}
+		destination = append(destination, kline.Candle{
+			Time:        timestamp,
+			Open:        candles[i].Open,
+			High:        candles[i].High,
+			Low:         candles[i].Low,
+			Close:       candles[i].Close,
+			Volume:      candles[i].Amount,
+			QuoteVolume: candles[i].TradeTurnover,
 		})
 	}
 	return destination
@@ -51,10 +93,8 @@ func (e *Exchange) GetHistoricalFundingRates(ctx context.Context, r *fundingrate
 	if r.Pair.IsEmpty() {
 		return nil, currency.ErrCurrencyPairEmpty
 	}
-	if !r.StartDate.IsZero() && !r.EndDate.IsZero() {
-		if err := common.StartEndTimeCheck(r.StartDate, r.EndDate); err != nil {
-			return nil, err
-		}
+	if err := common.StartEndTimeCheckSkipZero(r.StartDate, r.EndDate); err != nil {
+		return nil, err
 	}
 	if r.IncludePayments {
 		return nil, fmt.Errorf("include payments %w", common.ErrNotYetImplemented)
@@ -69,10 +109,6 @@ func (e *Exchange) GetHistoricalFundingRates(ctx context.Context, r *fundingrate
 		EndDate:   r.EndDate,
 	}
 	if r.Asset == asset.USDTMarginedFutures {
-		codeValue, err := e.FormatSymbol(r.Pair, asset.USDTMarginedFutures)
-		if err != nil {
-			return nil, err
-		}
 		end := r.EndDate
 		if end.IsZero() {
 			end = time.Now().UTC()
@@ -88,33 +124,30 @@ func (e *Exchange) GetHistoricalFundingRates(ctx context.Context, r *fundingrate
 		var from string
 		for {
 			history, err := e.GetV5FundingRateHistory(ctx, &V5FundingRateHistoryRequest{
-				ContractCode: codeValue,
+				ContractCode: r.Pair,
 				StartTime:    start,
 				EndTime:      end,
 				From:         from,
 				Limit:        pageSize,
-				Direction:    "next",
+				Direction:    pageDirectionNext,
 			})
 			if err != nil {
 				return nil, err
 			}
-			if history == nil {
-				return nil, errEmptyResult
-			}
-			for i := range history.FundingRates {
-				rateTime := history.FundingRates[i].FundingTime.Time()
+			for i := range history {
+				rateTime := history[i].FundingTime.Time()
 				if rateTime.Before(start) || rateTime.After(end) {
 					continue
 				}
 				result.FundingRates = append(result.FundingRates, fundingrate.Rate{
-					Time: history.FundingRates[i].FundingTime.Time(),
-					Rate: decimal.MustFromFloat(history.FundingRates[i].FundingRate.Float64()),
+					Time: rateTime,
+					Rate: decimal.MustFromFloat(history[i].FundingRate.Float64()),
 				})
 			}
-			if len(history.FundingRates) < int(pageSize) {
+			if len(history) < int(pageSize) {
 				break
 			}
-			nextFrom := history.FundingRates[len(history.FundingRates)-1].ID
+			nextFrom := history[len(history)-1].ID
 			if nextFrom == from {
 				break
 			}
@@ -126,8 +159,11 @@ func (e *Exchange) GetHistoricalFundingRates(ctx context.Context, r *fundingrate
 			if err != nil {
 				return nil, err
 			}
+			if history == nil {
+				break
+			}
 			var reachedStartDate bool
-			for _, rate := range history.FundingHistory.FundingRates {
+			for _, rate := range history.Data {
 				rateTime := rate.FundingTime.Time()
 				if !r.StartDate.IsZero() && rateTime.Before(r.StartDate) {
 					reachedStartDate = true
@@ -141,7 +177,7 @@ func (e *Exchange) GetHistoricalFundingRates(ctx context.Context, r *fundingrate
 					Rate: decimal.MustFromFloat(rate.FundingRate.Float64()),
 				})
 			}
-			if reachedStartDate || history.FundingHistory.TotalPage == 0 || page >= history.FundingHistory.TotalPage {
+			if reachedStartDate || history.TotalPage == 0 || page >= history.TotalPage {
 				break
 			}
 		}
@@ -184,12 +220,14 @@ func (e *Exchange) SetLeverage(ctx context.Context, item asset.Item, pair curren
 		if marginType != margin.Isolated && marginType != margin.Unset {
 			return fmt.Errorf("%w %v", margin.ErrMarginTypeUnsupported, marginType)
 		}
-		return e.FuturesSwitchLeverage(ctx, pair.Base, leverage)
+		_, err := e.FuturesSwitchLeverage(ctx, pair.Base, leverage)
+		return err
 	case asset.CoinMarginedFutures:
 		if marginType != margin.Isolated && marginType != margin.Unset {
 			return fmt.Errorf("%w %v", margin.ErrMarginTypeUnsupported, marginType)
 		}
-		return e.SwitchCoinMarginedLeverage(ctx, pair, leverage)
+		_, err := e.SwitchCoinMarginedLeverage(ctx, pair, leverage)
+		return err
 	case asset.USDTMarginedFutures:
 		switch marginType {
 		case margin.Isolated:
@@ -257,8 +295,8 @@ func (e *Exchange) SetCollateralMode(ctx context.Context, item asset.Item, mode 
 	if resp == nil {
 		return errEmptyResult
 	}
-	if resp.Mode.AssetMode != assetMode && (mode != collateral.SingleMode || resp.Mode.AssetMode != 0) {
-		return fmt.Errorf("%w: requested %d, received %d", collateral.ErrInvalidCollateralMode, assetMode, resp.Mode.AssetMode)
+	if resp.AssetMode != assetMode && (mode != collateral.SingleMode || resp.AssetMode != 0) {
+		return fmt.Errorf("%w: requested %d, received %d", collateral.ErrInvalidCollateralMode, assetMode, resp.AssetMode)
 	}
 	return nil
 }
@@ -275,13 +313,13 @@ func (e *Exchange) GetCollateralMode(ctx context.Context, item asset.Item) (coll
 	if resp == nil {
 		return collateral.UnsetMode, errEmptyResult
 	}
-	switch resp.Mode.AssetMode {
+	switch resp.AssetMode {
 	case 1:
 		return collateral.MultiMode, nil
 	case 0, 2:
 		return collateral.SingleMode, nil
 	default:
-		return collateral.UnsetMode, fmt.Errorf("%w %d", collateral.ErrInvalidCollateralMode, resp.Mode.AssetMode)
+		return collateral.UnsetMode, fmt.Errorf("%w %d", collateral.ErrInvalidCollateralMode, resp.AssetMode)
 	}
 }
 
@@ -299,9 +337,9 @@ func (e *Exchange) GetLeverage(ctx context.Context, item asset.Item, pair curren
 		if err != nil {
 			return 0, err
 		}
-		for i := range account.Accounts {
-			if account.Accounts[i].Symbol.Equal(pair.Base) {
-				return account.Accounts[i].LeverageRate, nil
+		for i := range account {
+			if account[i].Symbol.Equal(pair.Base) {
+				return account[i].LeverageRate, nil
 			}
 		}
 	case asset.CoinMarginedFutures:
@@ -316,10 +354,10 @@ func (e *Exchange) GetLeverage(ctx context.Context, item asset.Item, pair curren
 		if err != nil {
 			return 0, err
 		}
-		for i := range account.Accounts {
-			if account.Accounts[i].ContractCode == contractCode ||
-				(account.Accounts[i].ContractCode == "" && account.Accounts[i].Symbol.Equal(pair.Base)) {
-				return account.Accounts[i].LeverageRate, nil
+		for i := range account {
+			if account[i].ContractCode == contractCode ||
+				(account[i].ContractCode == "" && account[i].Symbol.Equal(pair.Base)) {
+				return account[i].LeverageRate, nil
 			}
 		}
 	case asset.USDTMarginedFutures:
@@ -353,15 +391,15 @@ func (e *Exchange) GetLeverage(ctx context.Context, item asset.Item, pair curren
 		if err != nil {
 			return 0, err
 		}
-		for i := range leverage.Leverage {
-			if leverage.Leverage[i].ContractCode == contractCode &&
-				leverage.Leverage[i].MarginMode == marginMode &&
-				(positionSide == "" || leverage.Leverage[i].PositionSide == "both" || leverage.Leverage[i].PositionSide == positionSide) {
+		for i := range leverage {
+			if leverage[i].ContractCode == contractCode &&
+				leverage[i].MarginMode == marginMode &&
+				(positionSide == "" || leverage[i].PositionSide == "both" || leverage[i].PositionSide == positionSide) {
 				// Isolated hedge positions have a separate leverage for each side.
-				if positionSide == "" && marginMode == marginModeIsolated && leverage.Leverage[i].PositionSide != "both" {
+				if positionSide == "" && marginMode == marginModeIsolated && leverage[i].PositionSide != "both" {
 					return 0, order.ErrSideIsInvalid
 				}
-				return float64(leverage.Leverage[i].LeverageRate), nil
+				return float64(leverage[i].LeverageRate), nil
 			}
 		}
 	default:
@@ -413,7 +451,7 @@ func (e *Exchange) ChangePositionMargin(ctx context.Context, change *margin.Posi
 	if err != nil {
 		return nil, err
 	}
-	if _, err := e.AdjustV5PositionMargin(ctx, &V5AdjustPositionMarginRequest{
+	if err := e.AdjustV5PositionMargin(ctx, &V5AdjustPositionMarginRequest{
 		ContractCode: contractCode,
 		PositionSide: positionSide,
 		Type:         changeType,

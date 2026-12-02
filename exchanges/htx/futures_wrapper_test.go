@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -17,16 +16,16 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
-	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/collateral"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/fundingrate"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/futures"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/margin"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
-	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	"github.com/thrasher-corp/gocryptotrader/types"
+	"github.com/thrasher-corp/gocryptotrader/types/decimal"
 )
 
 func TestAppendFuturesCandles(t *testing.T) {
@@ -35,21 +34,21 @@ func TestAppendFuturesCandles(t *testing.T) {
 	end := time.Unix(200, 0)
 	type testCase struct {
 		name     string
-		candles  []FuturesKline
+		candles  []FuturesKlineResponse
 		expected int
 	}
 	for _, tc := range []testCase{
 		{
 			name: "inclusive range and field mapping",
-			candles: []FuturesKline{
-				{IDTimestamp: types.Time(start), Open: 1, High: 2, Low: 0.5, Close: 1.5, Volume: 3},
+			candles: []FuturesKlineResponse{
+				{IDTimestamp: types.Time(start), Open: 1, High: 2, Low: 0.5, Close: 1.5, Amount: 0.003, Volume: 3},
 				{IDTimestamp: types.Time(end), Open: 4, High: 5, Low: 3.5, Close: 4.5, Volume: 6},
 			},
 			expected: 2,
 		},
 		{
 			name: "outside range",
-			candles: []FuturesKline{
+			candles: []FuturesKlineResponse{
 				{IDTimestamp: types.Time(start.Add(-time.Second))},
 				{IDTimestamp: types.Time(end.Add(time.Second))},
 			},
@@ -67,27 +66,147 @@ func TestAppendFuturesCandles(t *testing.T) {
 			assert.Equal(t, float64(2), result[0].High, "high should map")
 			assert.Equal(t, float64(0.5), result[0].Low, "low should map")
 			assert.Equal(t, float64(1.5), result[0].Close, "close should map")
-			assert.Equal(t, float64(3), result[0].Volume, "volume should map")
+			assert.Equal(t, 0.003, result[0].Volume, "volume should be the base currency amount, not the contracts")
 		})
 	}
 }
 
+func TestAppendSpotCandles(t *testing.T) {
+	t.Parallel()
+	start, end := time.Unix(1795406940, 0), time.Unix(1795407000, 0)
+	candles := []KlineResponse{
+		{IDTimestamp: types.Time(start.Add(-time.Minute)), Open: 1},
+		{IDTimestamp: types.Time(start), Open: 61266.34, Close: 61266.34, Low: 61266.34, High: 61266.34, Amount: 1.7138285068114e-05, Volume: 1.0499999999999954, Count: 1},
+		{IDTimestamp: types.Time(end.Add(time.Minute)), Open: 1},
+	}
+	exp := []kline.Candle{{Time: start, Open: 61266.34, High: 61266.34, Low: 61266.34, Close: 61266.34, Volume: 1.7138285068114e-05, QuoteVolume: 1.0499999999999954}}
+	assert.Equal(t, exp, appendSpotCandles(nil, candles, start, end), "appendSpotCandles should keep the window's candles with their base volume and quote turnover")
+}
+
+func TestAppendLinearSwapCandles(t *testing.T) {
+	t.Parallel()
+	start, end := time.Unix(1795406640, 0), time.Unix(1795406700, 0)
+	candles := []LinearSwapKlineResponse{
+		{ID: types.Time(start.Add(-time.Minute)), Open: 1},
+		{ID: types.Time(start), Open: 61277, Close: 61246.7, High: 61281.5, Low: 61246.7, Amount: 0.57, Volume: 570, TradeTurnover: 34920.1822, Count: 17},
+		{ID: types.Time(end.Add(time.Minute)), Open: 1},
+	}
+	exp := []kline.Candle{{Time: start, Open: 61277, High: 61281.5, Low: 61246.7, Close: 61246.7, Volume: 0.57, QuoteVolume: 34920.1822}}
+	assert.Equal(t, exp, appendLinearSwapCandles(nil, candles, start, end), "appendLinearSwapCandles should keep the window's candles with their base volume and USDT turnover")
+}
+
+// fundingHistoryWindow returns the window the funding history tests ask for: the day the recordings hold in mock tests,
+// and the last day live
+func fundingHistoryWindow() (start, end time.Time) {
+	if mockTests {
+		start = time.Date(2026, time.November, 22, 0, 0, 0, 0, time.UTC)
+		return start, start.Add(24 * time.Hour)
+	}
+	end = time.Now().UTC()
+	return end.Add(-24 * time.Hour), end
+}
+
 func TestGetHistoricalFundingRates(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("nil request", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		end := time.Now().UTC()
-		rates, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, StartDate: end.Add(-24 * time.Hour), EndDate: end})
-		require.NoError(t, err, "live historical funding rates must be readable")
-		require.NotNil(t, rates, "live funding history must decode")
+		_, err := e.GetHistoricalFundingRates(t.Context(), nil)
+		require.ErrorIs(t, err, common.ErrNilPointer, "GetHistoricalFundingRates must reject a nil request")
 	})
+	t.Run("unsupported asset", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.Spot})
+		require.ErrorIs(t, err, asset.ErrNotSupported, "GetHistoricalFundingRates must reject unsupported assets")
+	})
+	t.Run("empty pair", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.CoinMarginedFutures})
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetHistoricalFundingRates must require a pair")
+	})
+	t.Run("null reply", func(t *testing.T) {
+		t.Parallel()
+		ex := newReplyServerExchange(t, http.MethodGet, "/v5/market/funding_rate_history", `null`, nil)
+		resp, err := ex.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair})
+		require.ErrorIs(t, err, errExpectedResponseBody, "GetHistoricalFundingRates must refuse a reply without its rates")
+		assert.Nil(t, resp, "GetHistoricalFundingRates should return no rates with the error")
+	})
+	start, end := fundingHistoryWindow()
+	for _, tc := range []struct {
+		a    asset.Item
+		pair currency.Pair
+		exp  *fundingrate.HistoricalRates
+	}{
+		{a: asset.CoinMarginedFutures, pair: btcusdPair, exp: &fundingrate.HistoricalRates{
+			Exchange:  e.Name,
+			Asset:     asset.CoinMarginedFutures,
+			Pair:      btcusdPair,
+			StartDate: start,
+			EndDate:   end,
+			FundingRates: []fundingrate.Rate{
+				{
+					Time: time.Unix(1795305600, 0),
+					Rate: decimal.MustFromFloat(0.0001),
+				},
+				{
+					Time: time.Unix(1795334400, 0),
+					Rate: decimal.MustFromFloat(0.0001),
+				},
+				{
+					Time: time.Unix(1795363200, 0),
+					Rate: decimal.MustFromFloat(0.0001),
+				},
+				{
+					Time: time.Unix(1795392000, 0),
+					Rate: decimal.MustFromFloat(0.0001),
+				},
+			},
+		}},
+		{a: asset.USDTMarginedFutures, pair: btcusdtPair, exp: &fundingrate.HistoricalRates{
+			Exchange:  e.Name,
+			Asset:     asset.USDTMarginedFutures,
+			Pair:      btcusdtPair,
+			StartDate: start,
+			EndDate:   end,
+			FundingRates: []fundingrate.Rate{
+				{
+					Time: time.Unix(1795305600, 0),
+					Rate: decimal.MustFromFloat(-0.00007856144917864),
+				},
+				{
+					Time: time.Unix(1795334400, 0),
+					Rate: decimal.MustFromFloat(-0.000065270746578561),
+				},
+				{
+					Time: time.Unix(1795363200, 0),
+					Rate: decimal.MustFromFloat(0.000028041759300971),
+				},
+				{
+					Time: time.Unix(1795392000, 0),
+					Rate: decimal.MustFromFloat(0.000058996903193694),
+				},
+			},
+		}},
+	} {
+		t.Run(tc.a.String(), func(t *testing.T) {
+			t.Parallel()
+			result, err := e.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: tc.a, Pair: tc.pair, StartDate: start, EndDate: end})
+			require.NoErrorf(t, err, "GetHistoricalFundingRates must not error for %s", tc.a)
+			if mockTests {
+				assert.Equal(t, tc.exp, result, "GetHistoricalFundingRates should return the window's funding rates, oldest first")
+				return
+			}
+			require.NotEmpty(t, result.FundingRates, "GetHistoricalFundingRates must return the day's funding rates")
+			for _, rate := range result.FundingRates {
+				assert.Falsef(t, rate.Time.Before(start) || rate.Time.After(end), "the funding rate at %s should be inside the window", rate.Time)
+			}
+		})
+	}
 	for _, bounded := range []bool{false, true} {
 		t.Run(fmt.Sprintf("exact millisecond bounds/%t", bounded), func(t *testing.T) {
 			t.Parallel()
 			at := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 			body := fmt.Sprintf(`{"code":200,"data":[{"id":"1","funding_time":"%d","funding_rate":"0.001"},{"id":"2","funding_time":"%d","funding_rate":"0.002"},{"id":"3","funding_time":"%d","funding_rate":"0.003"}]}`, at.UnixMilli(), at.Add(time.Second).UnixMilli(), at.Add(2*time.Second).UnixMilli())
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", body, nil)
+			h := newReplyServerExchange(t, http.MethodGet, "/v5/market/funding_rate_history", body, nil)
 			req := &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair}
 			if bounded {
 				req.StartDate = at.Add(500 * time.Millisecond)
@@ -116,7 +235,7 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var sent atomic.Int32
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[]}`, func(*http.Request) { sent.Add(1) })
+			h := newReplyServerExchange(t, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[]}`, func(*http.Request) { sent.Add(1) })
 			_, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, StartDate: tc.start, EndDate: tc.end})
 			require.ErrorIs(t, err, tc.wantErr, "invalid funding bounds must return their validation error")
 			assert.Zero(t, sent.Load(), "invalid funding bounds should not reach HTTP")
@@ -132,7 +251,7 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var sent atomic.Int32
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[`+strings.Join(rows, ",")+`]}`, func(*http.Request) {
+		h := newReplyServerExchange(t, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[`+strings.Join(rows, ",")+`]}`, func(*http.Request) {
 			if sent.Add(1) > 2 {
 				// Bound the test if cursor termination regresses.
 				cancel()
@@ -142,12 +261,6 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 		require.NoError(t, err, "repeated cursor must stop funding pagination")
 		assert.Len(t, result.FundingRates, 50, "repeated page should not duplicate funding rates")
 		assert.Equal(t, int32(2), sent.Load(), "non-advancing cursor should stop after the repeated page")
-	})
-	t.Run("null V5 response", func(t *testing.T) {
-		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", `null`, nil)
-		_, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair})
-		require.ErrorIs(t, err, errEmptyResult, "null funding history must return an error")
 	})
 	type fundingWindowCase struct {
 		name       string
@@ -164,9 +277,7 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 			before := time.Now().UTC()
 			var calls atomic.Int32
 			var cursors []string
-			h := new(Exchange)
-			require.NoError(t, testexch.Setup(h), "funding-history exchange must initialise")
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := newTestServerExchange(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				query := r.URL.Query()
 				startMillis, err := strconv.ParseInt(query.Get("start_time"), 10, 64)
 				if !assert.NoError(t, err, "funding start should be sent") {
@@ -202,8 +313,6 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 					http.Error(w, "unexpected funding page", http.StatusBadRequest)
 				}
 			}))
-			t.Cleanup(server.Close)
-			require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestUSDTMargined.String(), server.URL), "funding endpoint must be set")
 			result, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, StartDate: tc.start, EndDate: tc.end})
 			require.NoError(t, err, "funding history must support its own time range")
 			require.Len(t, result.FundingRates, 51, "every page must be retained with duplicate timestamps removed")
@@ -213,66 +322,55 @@ func TestGetHistoricalFundingRates(t *testing.T) {
 			assert.Equal(t, tc.end, result.EndDate, "request end should remain unchanged")
 		})
 	}
-
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-
-	_, err := h.GetHistoricalFundingRates(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "GetHistoricalFundingRates must reject a nil request")
-	_, err = h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.Spot})
-	require.ErrorIs(t, err, asset.ErrNotSupported, "GetHistoricalFundingRates must reject unsupported assets")
-	_, err = h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.CoinMarginedFutures})
-	require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetHistoricalFundingRates must require a pair")
-
-	const fundingTimestamp = int64(1604312615051)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"ok","data":{"total_page":1,"current_page":1,"total_size":1,"data":[{"funding_rate":"0.001","funding_time":"1604312615051","contract_code":"BTC-USD"}]}}`))
-	}))
-	t.Cleanup(server.Close)
-	require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "futures endpoint must be set")
-
-	at := time.UnixMilli(fundingTimestamp)
-	got, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{
-		Asset:     asset.CoinMarginedFutures,
-		Pair:      btcusdPair,
-		StartDate: at.Add(-time.Minute),
-		EndDate:   at.Add(time.Minute),
+	at := time.UnixMilli(1604312615051)
+	t.Run("coin margined page", func(t *testing.T) {
+		t.Parallel()
+		h := newReplyServerExchange(t, http.MethodGet, "/swap-api/v1/swap_historical_funding_rate", `{"status":"ok","data":{"total_page":1,"current_page":1,"total_size":1,"data":[{"funding_rate":"0.001","funding_time":"1604312615051","contract_code":"BTC-USD"}]}}`, nil)
+		got, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.CoinMarginedFutures, Pair: btcusdPair, StartDate: at.Add(-time.Minute), EndDate: at.Add(time.Minute)})
+		require.NoError(t, err, "GetHistoricalFundingRates must not error")
+		require.Len(t, got.FundingRates, 1, "one funding rate must be returned")
+		assert.Equal(t, at, got.FundingRates[0].Time, "funding time should match")
+		assert.Equal(t, "0.001", got.FundingRates[0].Rate.String(), "funding rate should match")
 	})
-	require.NoError(t, err, "GetHistoricalFundingRates must not error")
-	require.Len(t, got.FundingRates, 1, "one funding rate must be returned")
-	assert.Equal(t, at, got.FundingRates[0].Time, "funding time should match")
-	assert.Equal(t, "0.001", got.FundingRates[0].Rate.String(), "funding rate should match")
-
-	usdtServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/v5/market/funding_rate_history", r.URL.Path, "USDT-margined funding history should use V5")
-		assert.Equal(t, strconv.FormatInt(at.Add(-time.Minute).UnixMilli(), 10), r.URL.Query().Get("start_time"), "start time should be sent")
-		assert.Equal(t, strconv.FormatInt(at.Add(time.Minute).UnixMilli(), 10), r.URL.Query().Get("end_time"), "end time should be sent")
-		_, _ = w.Write([]byte(`{"code":200,"data":[{"id":"1","funding_rate":"0.001","funding_time":"1604312615051","contract_code":"BTC-USDT"}]}`))
-	}))
-	t.Cleanup(usdtServer.Close)
-	require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestUSDTMargined.String(), usdtServer.URL), "USDT-margined endpoint must be set")
-	got, err = h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{
-		Asset:     asset.USDTMarginedFutures,
-		Pair:      btcusdtPair,
-		StartDate: at.Add(-time.Minute),
-		EndDate:   at.Add(time.Minute),
+	t.Run("USDT margined window", func(t *testing.T) {
+		t.Parallel()
+		h := newReplyServerExchange(t, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[{"id":"1","funding_rate":"0.001","funding_time":"1604312615051","contract_code":"BTC-USDT"}]}`, func(r *http.Request) {
+			assert.Equal(t, strconv.FormatInt(at.Add(-time.Minute).UnixMilli(), 10), r.URL.Query().Get("start_time"), "start time should be sent")
+			assert.Equal(t, strconv.FormatInt(at.Add(time.Minute).UnixMilli(), 10), r.URL.Query().Get("end_time"), "end time should be sent")
+		})
+		got, err := h.GetHistoricalFundingRates(t.Context(), &fundingrate.HistoricalRatesRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, StartDate: at.Add(-time.Minute), EndDate: at.Add(time.Minute)})
+		require.NoError(t, err, "USDT-margined GetHistoricalFundingRates must not error")
+		require.Len(t, got.FundingRates, 1, "one USDT-margined funding rate must be returned")
+		assert.Equal(t, at, got.FundingRates[0].Time, "USDT-margined funding time should match")
 	})
-	require.NoError(t, err, "USDT-margined GetHistoricalFundingRates must not error")
-	require.Len(t, got.FundingRates, 1, "one USDT-margined funding rate must be returned")
-	assert.Equal(t, at, got.FundingRates[0].Time, "USDT-margined funding time should match")
 }
 
 func TestSetLeverage(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		err := h.SetLeverage(t.Context(), asset.USDTMarginedFutures, currency.NewPairWithDelimiter("INVALID", "USDT", "-"), margin.Multi, 1, order.Buy)
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "live venue must reject leverage changes for the fabricated contract")
-	})
+	for _, tc := range []struct {
+		a          asset.Item
+		pair, live currency.Pair
+		marginType margin.Type
+		leverage   float64
+		side       order.Side
+	}{
+		{a: asset.CoinMarginedFutures, pair: btcusdPair, live: invalidSwapPair, marginType: margin.Isolated, leverage: 10},
+		{a: asset.USDTMarginedFutures, pair: btcusdtPair, live: currency.NewPairWithDelimiter("INVALID", "USDT", "-"), marginType: margin.Multi, leverage: 5, side: order.Buy},
+		{a: asset.Futures, pair: documentedDeliveryContract, live: currency.NewPair(currency.NewCode("INVALID"), currency.NewCode("261127")), marginType: margin.Isolated, leverage: 20},
+	} {
+		t.Run(tc.a.String(), func(t *testing.T) {
+			t.Parallel()
+			skipLiveUnlessCanManipulate(t)
+			// The USDT-margined leverage follows the position mode the exchange keeps for its API key
+			ex := newTestExchange(t)
+			if !mockTests {
+				err := ex.SetLeverage(t.Context(), tc.a, tc.live, tc.marginType, tc.leverage, tc.side)
+				require.ErrorIs(t, err, request.ErrAuthRequestFailed, "HTX must reject leverage changes for a contract it does not list")
+				return
+			}
+			require.NoError(t, ex.SetLeverage(t.Context(), tc.a, tc.pair, tc.marginType, tc.leverage, tc.side), "SetLeverage must not error")
+		})
+	}
 	type testCase struct {
 		mode     margin.Type
 		expected string
@@ -280,18 +378,19 @@ func TestSetLeverage(t *testing.T) {
 	for _, tc := range []testCase{{margin.Unset, "cross"}, {margin.Multi, "cross"}, {margin.Isolated, "isolated"}} {
 		t.Run(tc.mode.String()+" outbound mode", func(t *testing.T) {
 			t.Parallel()
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/lever", `{"code":200,"data":{}}`, func(r *http.Request) {
+			h, reads := newPositionModeServerExchange(t, "single_side", http.MethodPost, "/v5/position/lever", `{"code":200,"data":{}}`, func(r *http.Request) {
 				var req V5SetLeverageRequest
 				if assert.NoError(t, json.NewDecoder(r.Body).Decode(&req), "leverage payload should decode") {
 					assert.Equal(t, tc.expected, req.MarginMode, "leverage mode should agree with submission defaults")
 				}
-			}, httpTestResponse{method: http.MethodGet, path: "/v5/position/mode", body: `{"code":200,"data":{"position_mode":"single_side"}}`, calls: 1})
+			})
 			require.NoError(t, h.SetLeverage(t.Context(), asset.USDTMarginedFutures, btcusdtPair, tc.mode, 5, order.UnknownSide), "leverage change must succeed")
+			assert.Equal(t, int64(1), reads.Load(), "the position mode should be read once")
 		})
 	}
 	t.Run("largest representable float below uint64 boundary", func(t *testing.T) {
 		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestFutures, http.MethodPost, "/api/v1/contract_switch_lever_rate", `{"status":"ok","data":{}}`, func(r *http.Request) {
+		h := newReplyServerExchange(t, http.MethodPost, "/api/v1/contract_switch_lever_rate", `{"status":"ok","data":{}}`, func(r *http.Request) {
 			type requestPayload struct {
 				Leverage uint64 `json:"lever_rate"`
 			}
@@ -301,10 +400,6 @@ func TestSetLeverage(t *testing.T) {
 		})
 		require.NoError(t, h.SetLeverage(t.Context(), asset.Futures, btcusdPair, margin.Isolated, math.Nextafter(math.Exp2(64), 0), order.UnknownSide), "representable leverage must pass local conversion validation")
 	})
-
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-
 	type validationCase struct {
 		name       string
 		item       asset.Item
@@ -330,21 +425,21 @@ func TestSetLeverage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := h.SetLeverage(t.Context(), tc.item, tc.pair, tc.marginType, tc.amount, order.UnknownSide)
+			err := e.SetLeverage(t.Context(), tc.item, tc.pair, tc.marginType, tc.amount, order.UnknownSide)
 			require.ErrorIs(t, err, tc.expected, "SetLeverage must return the expected validation error")
 		})
 	}
-
 	t.Run("USDT one-way position side", func(t *testing.T) {
 		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/lever", `{"code":200,"data":{"contract_code":"BTC-USDT","lever_rate":"5"}}`, func(r *http.Request) {
+		h, reads := newPositionModeServerExchange(t, "single_side", http.MethodPost, "/v5/position/lever", `{"code":200,"data":{"contract_code":"BTC-USDT","lever_rate":"5"}}`, func(r *http.Request) {
 			var request V5SetLeverageRequest
 			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request), "leverage request should decode") {
 				return
 			}
 			assert.Equal(t, "both", request.PositionSide, "one-way sell leverage should target both sides")
-		}, httpTestResponse{method: http.MethodGet, path: "/v5/position/mode", body: `{"code":200,"data":{"position_mode":"single_side"}}`, calls: 1})
+		})
 		require.NoError(t, h.SetLeverage(t.Context(), asset.USDTMarginedFutures, btcusdtPair, margin.Isolated, 5, order.Sell), "SetLeverage must use the account position mode")
+		assert.Equal(t, int64(1), reads.Load(), "the position mode should be read once")
 	})
 }
 
@@ -397,13 +492,18 @@ func TestGetCurrencyForRealisedPNL(t *testing.T) {
 
 func TestSetCollateralMode(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("unsupported asset", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		require.NoError(t, h.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, collateral.SingleMode), "live collateral mode setter must accept single-asset mode")
+		require.ErrorIs(t, e.SetCollateralMode(t.Context(), asset.Spot, collateral.MultiMode), asset.ErrNotSupported, "SetCollateralMode must reject unsupported assets")
+	})
+	t.Run("unsupported mode", func(t *testing.T) {
+		t.Parallel()
+		require.ErrorIs(t, e.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, collateral.PortfolioMode), collateral.ErrInvalidCollateralMode, "SetCollateralMode must reject unsupported modes")
+	})
+	t.Run("usdtmarginedfutures", func(t *testing.T) {
+		t.Parallel()
+		skipLiveUnlessCanManipulate(t)
+		require.NoError(t, e.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, collateral.SingleMode), "SetCollateralMode must not error")
 	})
 	type testCase struct {
 		name         string
@@ -421,7 +521,7 @@ func TestSetCollateralMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/account/asset_mode", `{"code":200,"data":{"asset_mode":`+strconv.FormatUint(tc.expectedMode, 10)+`}}`, func(r *http.Request) {
+			h := newReplyServerExchange(t, http.MethodPost, "/v5/account/asset_mode", `{"code":200,"data":{"asset_mode":`+strconv.FormatUint(tc.expectedMode, 10)+`}}`, func(r *http.Request) {
 				var req map[string]uint64
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&req), "asset-mode request must decode")
 				assert.Equal(t, map[string]uint64{"asset_mode": tc.requestMode}, req, "HTX asset-mode request should use the documented singular key")
@@ -434,23 +534,50 @@ func TestSetCollateralMode(t *testing.T) {
 			require.NoError(t, err, "SetCollateralMode must not error")
 		})
 	}
-
-	h := new(Exchange)
-	require.ErrorIs(t, h.SetCollateralMode(t.Context(), asset.Spot, collateral.MultiMode), asset.ErrNotSupported, "SetCollateralMode must reject unsupported assets")
-	require.ErrorIs(t, h.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, collateral.PortfolioMode), collateral.ErrInvalidCollateralMode, "SetCollateralMode must reject unsupported modes")
+	for _, tc := range []struct {
+		name        string
+		mode        collateral.Mode
+		requestMode uint64
+		reply       string
+		err         error
+	}{
+		{name: "multi asset legacy reply", mode: collateral.MultiMode, requestMode: 1, reply: `{"code":200,"data":{"asset_mode":0}}`, err: collateral.ErrInvalidCollateralMode},
+		{name: "multi asset unknown reply", mode: collateral.MultiMode, requestMode: 1, reply: `{"code":200,"data":{"asset_mode":3}}`, err: collateral.ErrInvalidCollateralMode},
+		{name: "single asset unknown reply", mode: collateral.SingleMode, requestMode: 2, reply: `{"code":200,"data":{"asset_mode":3}}`, err: collateral.ErrInvalidCollateralMode},
+		{name: "refused", mode: collateral.SingleMode, requestMode: 2, reply: `{"code":400,"message":"asset mode unavailable"}`, err: request.ErrAuthRequestFailed},
+		{name: "null data", mode: collateral.SingleMode, requestMode: 2, reply: `{"code":200,"data":null}`, err: errAssetModeUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ex := newAssetModeServerExchange(t, `{"asset_mode":`+strconv.FormatUint(tc.requestMode, 10)+`}`, tc.reply)
+			require.ErrorIs(t, ex.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, tc.mode), tc.err, "SetCollateralMode must return a change HTX did not make")
+		})
+	}
+	for _, a := range []asset.Item{asset.Spot, asset.CoinMarginedFutures, asset.Futures} {
+		t.Run(a.String()+" unsupported", func(t *testing.T) {
+			t.Parallel()
+			require.ErrorIs(t, e.SetCollateralMode(t.Context(), a, collateral.MultiMode), asset.ErrNotSupported, "SetCollateralMode must reject an asset without a collateral mode")
+		})
+	}
 }
 
 func TestGetCollateralMode(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("unsupported asset", func(t *testing.T) {
 		t.Parallel()
+		_, err := e.GetCollateralMode(t.Context(), asset.Spot)
+		require.ErrorIs(t, err, asset.ErrNotSupported, "GetCollateralMode must reject unsupported assets")
+	})
+	t.Run("usdtmarginedfutures", func(t *testing.T) {
+		t.Parallel()
+		skipLiveWithoutCredentials(t)
+		result, err := e.GetCollateralMode(t.Context(), asset.USDTMarginedFutures)
+		require.NoError(t, err, "GetCollateralMode must not error")
 		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
+			assert.Equal(t, collateral.MultiMode, result, "GetCollateralMode should return the account's multi-asset mode")
+			return
 		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		mode, err := h.GetCollateralMode(t.Context(), asset.USDTMarginedFutures)
-		require.NoError(t, err, "live collateral mode must be readable")
-		assert.Contains(t, []collateral.Mode{collateral.SingleMode, collateral.MultiMode}, mode, "live collateral mode should be recognised")
+		assert.Contains(t, []collateral.Mode{collateral.SingleMode, collateral.MultiMode}, result, "GetCollateralMode should return a mode HTX offers")
 	})
 	type testCase struct {
 		name      string
@@ -466,8 +593,7 @@ func TestGetCollateralMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/account/asset_mode",
-				`{"code":200,"data":{"asset_mode":`+strconv.FormatUint(tc.assetMode, 10)+`}}`, nil)
+			h := newReplyServerExchange(t, http.MethodGet, "/v5/account/asset_mode", `{"code":200,"data":{"asset_mode":`+strconv.FormatUint(tc.assetMode, 10)+`}}`, nil)
 			got, err := h.GetCollateralMode(t.Context(), asset.USDTMarginedFutures)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err, "GetCollateralMode must return the expected error")
@@ -477,35 +603,61 @@ func TestGetCollateralMode(t *testing.T) {
 			assert.Equal(t, tc.expected, got, "collateral mode should match")
 		})
 	}
-	h := new(Exchange)
-	_, err := h.GetCollateralMode(t.Context(), asset.Spot)
-	require.ErrorIs(t, err, asset.ErrNotSupported, "GetCollateralMode must reject unsupported assets")
 }
 
 func TestGetLeverage(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("unsupported asset", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		leverage, err := h.GetLeverage(t.Context(), asset.USDTMarginedFutures, btcusdtPair, margin.Multi, order.Buy)
-		require.NoError(t, err, "live leverage must be readable")
-		assert.Positive(t, leverage, "live leverage should be positive")
+		_, err := e.GetLeverage(t.Context(), asset.Spot, btcusdtPair, margin.Unset, order.UnknownSide)
+		require.ErrorIs(t, err, asset.ErrNotSupported, "GetLeverage must reject unsupported assets")
 	})
+	t.Run("empty pair", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetLeverage(t.Context(), asset.Futures, currency.EMPTYPAIR, margin.Unset, order.UnknownSide)
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetLeverage must reject empty pairs")
+	})
+	for _, tc := range []struct {
+		a          asset.Item
+		pair, live currency.Pair
+		marginType margin.Type
+		side       order.Side
+		exp        float64
+	}{
+		{a: asset.CoinMarginedFutures, pair: currency.NewPairWithDelimiter("THETA", "USD", "-"), live: btcusdPair, marginType: margin.Isolated, exp: 20},
+		{a: asset.USDTMarginedFutures, pair: btcusdtPair, live: btcusdtPair, marginType: margin.Multi, side: order.Buy, exp: 5},
+		{a: asset.Futures, pair: documentedDeliveryContract, exp: 10},
+	} {
+		t.Run(tc.a.String(), func(t *testing.T) {
+			t.Parallel()
+			skipLiveWithoutCredentials(t)
+			pair := tc.pair
+			if !mockTests {
+				pair = tc.live
+				if tc.a == asset.Futures {
+					pair = deliveryContract(t)
+				}
+			}
+			result, err := e.GetLeverage(t.Context(), tc.a, pair, tc.marginType, tc.side)
+			require.NoErrorf(t, err, "GetLeverage must not error for %s", tc.a)
+			if mockTests {
+				assert.Equal(t, tc.exp, result, "GetLeverage should return the contract's leverage")
+				return
+			}
+			assert.Positive(t, result, "GetLeverage should return the contract's leverage")
+		})
+	}
 	t.Run("null V5 response", func(t *testing.T) {
 		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/lever", `null`, nil)
+		h := newReplyServerExchange(t, http.MethodGet, "/v5/position/lever", `null`, nil)
 		_, err := h.GetLeverage(t.Context(), asset.USDTMarginedFutures, btcusdtPair, margin.Unset, order.UnknownSide)
-		require.ErrorIs(t, err, errEmptyResult, "null leverage must return an error")
+		require.ErrorIs(t, err, errExpectedResponseBody, "null leverage must return an error")
 	})
 	type testCase struct {
 		name       string
 		item       asset.Item
 		pair       currency.Pair
 		marginType margin.Type
-		endpoint   exchange.URL
 		method     string
 		path       string
 		response   string
@@ -513,23 +665,23 @@ func TestGetLeverage(t *testing.T) {
 	for _, tc := range []testCase{
 		{
 			name: "delivery futures", item: asset.Futures, pair: btccwPair, marginType: margin.Isolated,
-			endpoint: exchange.RestFutures, method: http.MethodPost, path: "/api/v1/contract_account_info",
+			method: http.MethodPost, path: "/api/v1/contract_account_info",
 			response: `{"status":"ok","data":[{"symbol":"BTC","lever_rate":5}]}`,
 		},
 		{
 			name: "coin margined futures", item: asset.CoinMarginedFutures, pair: btcusdPair, marginType: margin.Isolated,
-			endpoint: exchange.RestFutures, method: http.MethodPost, path: "/swap-api/v1/swap_account_info",
+			method: http.MethodPost, path: "/swap-api/v1/swap_account_info",
 			response: `{"status":"ok","data":[{"contract_code":"BTC-USD","lever_rate":5}]}`,
 		},
 		{
 			name: "USDT margined futures", item: asset.USDTMarginedFutures, pair: btcusdtPair, marginType: margin.Multi,
-			endpoint: exchange.RestUSDTMargined, method: http.MethodGet, path: "/v5/position/lever",
+			method: http.MethodGet, path: "/v5/position/lever",
 			response: `{"code":200,"data":[{"contract_code":"BTC-USDT","margin_mode":"cross","position_side":"both","lever_rate":5}]}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHTTPTestExchange(t, tc.endpoint, tc.method, tc.path, tc.response, nil)
+			h := newReplyServerExchange(t, tc.method, tc.path, tc.response, nil)
 			got, err := h.GetLeverage(t.Context(), tc.item, tc.pair, tc.marginType, order.UnknownSide)
 			require.NoError(t, err, "GetLeverage must not error")
 			assert.Equal(t, 5.0, got, "leverage should match")
@@ -576,7 +728,7 @@ func TestGetLeverage(t *testing.T) {
 			if tc.isolated {
 				marginType, marginMode = margin.Isolated, "isolated"
 			}
-			h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/lever", `{"code":200,"data":`+tc.data+`}`, func(r *http.Request) {
+			h := newReplyServerExchange(t, http.MethodGet, "/v5/position/lever", `{"code":200,"data":`+tc.data+`}`, func(r *http.Request) {
 				assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "query should identify the contract")
 				assert.Equal(t, marginMode, r.URL.Query().Get("margin_mode"), "query should identify the margin mode")
 				assert.NotContains(t, r.URL.Query(), "position_side", "query should allow HTX to return the account's position sides")
@@ -590,57 +742,76 @@ func TestGetLeverage(t *testing.T) {
 			assert.Equal(t, tc.want, got, "leverage should match the selected position")
 		})
 	}
-
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	_, err := h.GetLeverage(t.Context(), asset.Spot, btcusdtPair, margin.Unset, order.UnknownSide)
-	require.ErrorIs(t, err, asset.ErrNotSupported, "GetLeverage must reject unsupported assets")
-	_, err = h.GetLeverage(t.Context(), asset.Futures, currency.EMPTYPAIR, margin.Unset, order.UnknownSide)
-	require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetLeverage must reject empty pairs")
-	_, err = newHTTPTestExchange(t, exchange.RestFutures, http.MethodPost, "/api/v1/contract_account_info", `{"status":"ok","data":[]}`, nil).
-		GetLeverage(t.Context(), asset.Futures, btccwPair, margin.Isolated, order.UnknownSide)
-	require.ErrorIs(t, err, futures.ErrPositionNotFound, "GetLeverage must report missing leverage data")
+	t.Run("missing leverage data", func(t *testing.T) {
+		t.Parallel()
+		_, err := newReplyServerExchange(t, http.MethodPost, "/api/v1/contract_account_info", `{"status":"ok","data":[]}`, nil).
+			GetLeverage(t.Context(), asset.Futures, btccwPair, margin.Isolated, order.UnknownSide)
+		require.ErrorIs(t, err, futures.ErrPositionNotFound, "GetLeverage must report missing leverage data")
+	})
 }
 
 func TestChangePositionMargin(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("nil request", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		_, err := h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
-			Asset: asset.USDTMarginedFutures, Pair: currency.NewPairWithDelimiter("INVALID", "USDT", "-"),
-			MarginType: margin.Isolated, OriginalAllocatedMargin: 1, NewAllocatedMargin: 2,
+		_, err := e.ChangePositionMargin(t.Context(), nil)
+		require.ErrorIs(t, err, common.ErrNilPointer, "ChangePositionMargin must reject nil requests")
+	})
+	for _, tc := range []struct {
+		name string
+		req  *margin.PositionChangeRequest
+		err  error
+	}{
+		{name: "unsupported asset", req: &margin.PositionChangeRequest{Asset: asset.Spot}, err: asset.ErrNotSupported},
+		{name: "empty pair", req: &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures}, err: currency.ErrCurrencyPairEmpty},
+		{name: "cross margin", req: &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Multi}, err: margin.ErrMarginTypeUnsupported},
+		{name: "no new margin", req: &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated, OriginalAllocatedMargin: 2}, err: margin.ErrNewAllocatedMarginRequired},
+		{name: "no original margin", req: &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated, NewAllocatedMargin: 2}, err: margin.ErrOriginalPositionMarginRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.ChangePositionMargin(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "ChangePositionMargin must reject the request")
 		})
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "live venue must reject margin changes for the fabricated contract")
+	}
+	t.Run("unchanged margin", func(t *testing.T) {
+		t.Parallel()
+		resp, err := e.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
+			Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated,
+			OriginalAllocatedMargin: 2, NewAllocatedMargin: 2,
+		})
+		require.NoError(t, err, "ChangePositionMargin must accept a no-op adjustment")
+		assert.Equal(t, &margin.PositionChangeResponse{Exchange: e.Name, Pair: btcusdtPair, Asset: asset.USDTMarginedFutures, AllocatedMargin: 2, MarginType: margin.Isolated}, resp, "ChangePositionMargin should leave the allocated margin unchanged")
 	})
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	_, err := h.ChangePositionMargin(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "ChangePositionMargin must reject nil requests")
-	_, err = h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{Asset: asset.Spot})
-	require.ErrorIs(t, err, asset.ErrNotSupported, "ChangePositionMargin must reject unsupported assets")
-	_, err = h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures})
-	require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "ChangePositionMargin must reject empty pairs")
-	_, err = h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
-		Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Multi,
+	t.Run("usdtmarginedfutures", func(t *testing.T) {
+		t.Parallel()
+		skipLiveUnlessCanManipulate(t)
+		req := &margin.PositionChangeRequest{Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated, MarginSide: "long", OriginalAllocatedMargin: 10, NewAllocatedMargin: 20}
+		if !mockTests {
+			req.Pair = currency.NewPairWithDelimiter("INVALID", "USDT", "-")
+			_, err := e.ChangePositionMargin(t.Context(), req)
+			require.ErrorIs(t, err, request.ErrAuthRequestFailed, "HTX must reject margin changes for a contract it does not list")
+			return
+		}
+		result, err := e.ChangePositionMargin(t.Context(), req)
+		require.NoError(t, err, "ChangePositionMargin must not error")
+		exp := &margin.PositionChangeResponse{
+			Exchange:        e.Name,
+			Pair:            btcusdtPair,
+			Asset:           asset.USDTMarginedFutures,
+			AllocatedMargin: 20,
+			MarginType:      margin.Isolated,
+		}
+		assert.Equal(t, exp, result, "ChangePositionMargin should return the position's new margin")
 	})
-	require.ErrorIs(t, err, margin.ErrMarginTypeUnsupported, "ChangePositionMargin must reject cross margin")
-
-	resp, err := h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
-		Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated,
-		OriginalAllocatedMargin: 2, NewAllocatedMargin: 2,
+	t.Run("reply without data", func(t *testing.T) {
+		t.Parallel()
+		h := newReplyServerExchange(t, http.MethodPost, "/v5/position/margin", `{"code":200}`, nil)
+		resp, err := h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
+			Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated,
+			OriginalAllocatedMargin: 2, NewAllocatedMargin: 5,
+		})
+		require.NoError(t, err, "ChangePositionMargin must not error")
+		assert.Equal(t, 5.0, resp.AllocatedMargin, "allocated margin should match")
 	})
-	require.NoError(t, err, "ChangePositionMargin must accept a no-op adjustment")
-	assert.Equal(t, 2.0, resp.AllocatedMargin, "no-op allocated margin should be unchanged")
-
-	h = newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/margin", `{"code":200}`, nil)
-	resp, err = h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
-		Asset: asset.USDTMarginedFutures, Pair: btcusdtPair, MarginType: margin.Isolated,
-		OriginalAllocatedMargin: 2, NewAllocatedMargin: 5,
-	})
-	require.NoError(t, err, "ChangePositionMargin must not error")
-	assert.Equal(t, 5.0, resp.AllocatedMargin, "allocated margin should match")
 }

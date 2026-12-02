@@ -35,7 +35,7 @@ func TestWebsocketTradeUpdateJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"orderId":9007199254740993,"tradeId":102523573486,"feeCurrency":"btc","transactFee":"-0.0001"}`), &update), "trade clearing update must decode")
 	assert.Equal(t, uint64(9007199254740993), update.OrderID, "order ID should retain its exact value")
 	assert.True(t, currency.BTC.Equal(update.FeeCurrency), "fee currency should identify the single fee asset")
-	assert.Equal(t, -0.0001, update.TransactFee.Float64(), "fee rebate should retain its negative sign")
+	assert.Equal(t, -0.0001, update.TransactionFee.Float64(), "fee rebate should retain its negative sign")
 }
 
 func TestWebsocketOrderUpdateErrorCodes(t *testing.T) {

@@ -48,6 +48,9 @@ func TestMatchURLVals(t *testing.T) { //nolint:tparallel // Cases share their ur
 		{"different signs", signVal1, signVal2, true},
 		{"blank api_key against another key", apiKeyVal1, testVal, false},
 		{"blank api_key against a set one", apiKeyVal1, apiKeyVal2, true},
+		{"capitalised delta keys with different values", url.Values{"AccessKeyId": {"key"}, "Signature": {"abc"}, "Timestamp": {"2026-11-23T01:02:03"}}, url.Values{"AccessKeyId": {"key"}, "Signature": {"def"}, "Timestamp": {"2026-11-23T04:05:06"}}, true},
+		{"delta key spelt differently", url.Values{"Signature": {"abc"}}, url.Values{"signature": {"abc"}}, false},
+		{"values beside capitalised delta keys still compared", url.Values{"AccessKeyId": {"key"}, "Signature": {"abc"}}, url.Values{"AccessKeyId": {"other"}, "Signature": {"abc"}}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

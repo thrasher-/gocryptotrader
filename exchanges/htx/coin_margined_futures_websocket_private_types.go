@@ -31,7 +31,8 @@ type SwapWebsocketOrder struct {
 	OrderSource       string                        `json:"order_source"`
 	OrderType         uint64                        `json:"order_type"`
 	CreatedAt         types.Time                    `json:"created_at"`
-	CanceledAt        types.Time                    `json:"canceled_at"`
+	CancelledAt       types.Time                    `json:"canceled_at"`
+	CancelledSource   string                        `json:"canceled_source"`
 	TradeVolume       float64                       `json:"trade_volume"`
 	TradeTurnover     float64                       `json:"trade_turnover"`
 	Fee               float64                       `json:"fee"`
@@ -170,6 +171,8 @@ type SwapWebsocketPosition struct {
 	LeverageRate   float64       `json:"lever_rate"`
 	Direction      string        `json:"direction"`
 	LastPrice      float64       `json:"last_price"`
+	// ADLRiskPercent is the position's auto-deleveraging risk level, 1 to 5
+	ADLRiskPercent types.Number `json:"adl_risk_percent"`
 }
 
 // SwapWebsocketTriggerOrder contains a coin-margined perpetual trigger order update.

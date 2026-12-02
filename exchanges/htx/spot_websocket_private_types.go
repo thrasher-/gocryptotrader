@@ -6,15 +6,16 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-// websocketRequest contains authentication login fields
-type websocketRequest struct {
+// WebsocketRequest is a request on the private spot connection: an authentication with its parameters, or a
+// subscription or unsubscription
+type WebsocketRequest struct {
 	Action  string `json:"action"`
 	Channel string `json:"ch"`
-	Params  any    `json:"params"`
+	Params  any    `json:"params,omitempty"`
 }
 
-// websocketAuthenticationRequest contains authentication login fields
-type websocketAuthenticationRequest struct {
+// WebsocketAuthenticationRequest holds the private spot connection's authentication parameters
+type WebsocketAuthenticationRequest struct {
 	AuthType         string `json:"authType"`
 	AccessKey        string `json:"accessKey"`
 	SignatureMethod  string `json:"signatureMethod"`
@@ -23,92 +24,86 @@ type websocketAuthenticationRequest struct {
 	Signature        string `json:"signature"`
 }
 
-type websocketAccountUpdateMessage struct {
-	Account WebsocketAccountUpdate `json:"data"`
-}
-
-// WebsocketAccountUpdate contains account updates to balances
+// WebsocketAccountUpdate is a push of a spot or margin account's balance in one currency. Balance and Available are nil
+// when the push leaves them unchanged, as HTX sends only the one that changed when subscribed to modes 0 and 1
 type WebsocketAccountUpdate struct {
 	Currency       currency.Code       `json:"currency"`
 	AccountID      uint64              `json:"accountId"`
-	Balance        types.Number        `json:"balance"`
-	Available      types.Number        `json:"available"`
+	Balance        *types.Number       `json:"balance"`
+	Available      *types.Number       `json:"available"`
 	ChangeType     string              `json:"changeType"`
 	AccountType    string              `json:"accountType"`
 	ChangeTime     types.Time          `json:"changeTime"`
 	SequenceNumber types.PreciseNumber `json:"seqNum"`
 }
 
-type websocketOrderUpdateMessage struct {
-	Order WebsocketOrderUpdate `json:"data"`
-}
-
-// WebsocketOrderUpdate contains updates to orders
+// WebsocketOrderUpdate is a push of an order's creation, fill or cancellation, or of a conditional order's failure to
+// trigger or cancellation before triggering, which carry no order ID
 type WebsocketOrderUpdate struct {
-	EventType       string       `json:"eventType"`
-	Symbol          string       `json:"symbol"`
-	AccountID       uint64       `json:"accountId"`
-	OrderID         uint64       `json:"orderId"`
-	TradeID         uint64       `json:"tradeId"`
-	ClientOrderID   string       `json:"clientOrderId"`
-	Source          string       `json:"orderSource"`
-	Price           types.Number `json:"orderPrice"`
-	Size            types.Number `json:"orderSize"`
-	Value           types.Number `json:"orderValue"`
-	OrderType       string       `json:"type"`
-	TradePrice      types.Number `json:"tradePrice"`
-	TradeVolume     types.Number `json:"tradeVolume"`
-	RemainingAmount types.Number `json:"remainAmt"`
-	ExecutedAmount  types.Number `json:"execAmt"`
-	IsTaker         bool         `json:"aggressor"`
-	Side            order.Side   `json:"orderSide"`
-	OrderStatus     string       `json:"orderStatus"`
-	LastActTime     types.Time   `json:"lastActTime"`
-	CreateTime      types.Time   `json:"orderCreateTime"`
-	TradeTime       types.Time   `json:"tradeTime"`
-	ErrorCode       uint64       `json:"errCode"`
-	ErrorMessage    string       `json:"errMessage"`
+	EventType                  string       `json:"eventType"`
+	Symbol                     string       `json:"symbol"`
+	AccountID                  uint64       `json:"accountId"`
+	OrderID                    uint64       `json:"orderId"`
+	ClientOrderID              string       `json:"clientOrderId"`
+	OrderSource                string       `json:"orderSource"`
+	OrderPrice                 types.Number `json:"orderPrice"`
+	OrderSize                  types.Number `json:"orderSize"`
+	OrderValue                 types.Number `json:"orderValue"`
+	Type                       string       `json:"type"`
+	TradePrice                 types.Number `json:"tradePrice"`
+	TradeVolume                types.Number `json:"tradeVolume"`
+	TradeID                    uint64       `json:"tradeId"`
+	TradeTime                  types.Time   `json:"tradeTime"`
+	Aggressor                  bool         `json:"aggressor"`
+	RemainingAmount            types.Number `json:"remainAmt"`
+	ExecutedAmount             types.Number `json:"execAmt"`
+	TotalTradeAmount           types.Number `json:"totalTradeAmount"`
+	OrderSide                  order.Side   `json:"orderSide"`
+	OrderStatus                string       `json:"orderStatus"`
+	LastActivityTime           types.Time   `json:"lastActTime"`
+	OrderCreateTime            types.Time   `json:"orderCreateTime"`
+	CancelledSource            string       `json:"canceledSource"`
+	CancelledSourceDescription string       `json:"canceledSourceDesc"`
+	ErrorCode                  uint64       `json:"errCode"`
+	ErrorMessage               string       `json:"errMessage"`
 }
 
-type websocketTradeUpdateMessage struct {
-	Trade WebsocketTradeUpdate `json:"data"`
-}
-
-// WebsocketTradeUpdate contains trade updates to orders
+// WebsocketTradeUpdate is a push of an order's fill or, subscribed with mode 1, its cancellation, which carries no trade
 type WebsocketTradeUpdate struct {
-	EventType       string        `json:"eventType"`
-	Symbol          string        `json:"symbol"`
-	OrderID         uint64        `json:"orderId"`
-	TradePrice      types.Number  `json:"tradePrice"`
-	TradeVolume     types.Number  `json:"tradeVolume"`
-	Side            order.Side    `json:"orderSide"`
-	OrderType       string        `json:"orderType"`
-	IsTaker         bool          `json:"aggressor"`
-	TradeID         uint64        `json:"tradeId"`
-	TradeTime       types.Time    `json:"tradeTime"`
-	TransactFee     types.Number  `json:"transactFee"`
-	FeeCurrency     currency.Code `json:"feeCurrency"`
-	FeeDeduct       string        `json:"feeDeduct"`
-	FeeDeductType   string        `json:"feeDeductType"`
-	AccountID       uint64        `json:"accountId"`
-	Source          string        `json:"orderSource"`
-	OrderPrice      types.Number  `json:"orderPrice"`
-	OrderSize       types.Number  `json:"orderSize"`
-	Value           types.Number  `json:"orderValue"`
-	ClientOrderID   string        `json:"clientOrderId"`
-	StopPrice       string        `json:"stopPrice"`
-	Operator        string        `json:"operator"`
-	OrderCreateTime types.Time    `json:"orderCreateTime"`
-	OrderStatus     string        `json:"orderStatus"`
+	EventType        string        `json:"eventType"`
+	Symbol           string        `json:"symbol"`
+	OrderID          uint64        `json:"orderId"`
+	TradePrice       types.Number  `json:"tradePrice"`
+	TradeVolume      types.Number  `json:"tradeVolume"`
+	OrderSide        order.Side    `json:"orderSide"`
+	OrderType        string        `json:"orderType"`
+	Aggressor        bool          `json:"aggressor"`
+	TradeID          uint64        `json:"tradeId"`
+	TradeTime        types.Time    `json:"tradeTime"`
+	TransactionFee   types.Number  `json:"transactFee"`
+	FeeCurrency      currency.Code `json:"feeCurrency"`
+	FeeDeduction     types.Number  `json:"feeDeduct"`
+	FeeDeductionType string        `json:"feeDeductType"`
+	AccountID        uint64        `json:"accountId"`
+	Source           string        `json:"source"`
+	OrderPrice       types.Number  `json:"orderPrice"`
+	OrderSize        types.Number  `json:"orderSize"`
+	OrderValue       types.Number  `json:"orderValue"`
+	ClientOrderID    string        `json:"clientOrderId"`
+	StopPrice        types.Number  `json:"stopPrice"`
+	Operator         string        `json:"operator"`
+	OrderCreateTime  types.Time    `json:"orderCreateTime"`
+	OrderStatus      string        `json:"orderStatus"`
+	RemainingAmount  types.Number  `json:"remainAmt"`
 }
 
-// websocketPrivatePong echoes the private feed's nested heartbeat timestamp.
-type websocketPrivatePong struct {
+// WebsocketPrivatePongRequest answers the private spot connection's heartbeat with its timestamp
+type WebsocketPrivatePongRequest struct {
 	Action    string             `json:"action"`
-	Heartbeat websocketHeartbeat `json:"data"`
+	Heartbeat WebsocketHeartbeat `json:"data"`
 }
 
-// websocketHeartbeat contains the timestamp required by a private heartbeat.
-type websocketHeartbeat struct {
+// WebsocketHeartbeat is the timestamp a private spot heartbeat carries
+type WebsocketHeartbeat struct {
 	Timestamp int64 `json:"ts"` // Signed to echo the ping exactly as jsonparser.GetInt reads it.
 }

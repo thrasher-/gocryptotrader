@@ -30,12 +30,9 @@ const (
 	wsMarketDetailChannel = "market.%s.detail"
 )
 
-// wsHandleV1ping handles v1 style pings, currently only used with public connections
+// wsHandleV1ping answers a market data connection's heartbeat
 func (e *Exchange) wsHandleV1ping(ctx context.Context, conn websocket.Connection, pingValue int64) error {
-	if err := common.NilGuard(conn); err != nil {
-		return err
-	}
-	if err := conn.SendJSONMessage(ctx, request.Unset, &websocketPong{Pong: pingValue}); err != nil {
+	if err := conn.SendJSONMessage(ctx, request.Unset, &WebsocketPongRequest{Pong: pingValue}); err != nil {
 		return fmt.Errorf("error sending pong response: %w", err)
 	}
 	return nil
@@ -45,27 +42,35 @@ func (e *Exchange) wsHandleCandleMsg(ctx context.Context, s *subscription.Subscr
 	if len(s.Pairs) != 1 {
 		return subscription.ErrNotSinglePair
 	}
-	var c WebsocketKline
+	var c TickResponse[WebsocketKlineTick]
 	if err := json.Unmarshal(respRaw, &c); err != nil {
 		return err
 	}
 	if c.Tick.ID > math.MaxInt64 {
 		return fmt.Errorf("%w: candle timestamp exceeds the signed Unix time range", common.ErrInvalidResponse)
 	}
-
+	candle := kline.Candle{
+		Time:   time.Unix(int64(c.Tick.ID), 0).UTC(),
+		Open:   c.Tick.Open,
+		Close:  c.Tick.Close,
+		High:   c.Tick.High,
+		Low:    c.Tick.Low,
+		Volume: c.Tick.Amount,
+	}
+	// Spot counts vol in the quote currency and contracts count it in contracts; only USDT-margined contracts send
+	// their quote turnover
+	switch s.Asset {
+	case asset.Spot:
+		candle.QuoteVolume = c.Tick.Volume
+	case asset.USDTMarginedFutures:
+		candle.QuoteVolume = c.Tick.TradeTurnover
+	}
 	return e.Websocket.DataHandler.Send(ctx, kline.Item{
 		Exchange: e.Name,
 		Asset:    s.Asset,
 		Pair:     s.Pairs[0],
 		Interval: s.Interval,
-		Candles: []kline.Candle{{
-			Time:   time.Unix(int64(c.Tick.ID), 0).UTC(),
-			Open:   c.Tick.Open,
-			Close:  c.Tick.Close,
-			High:   c.Tick.High,
-			Low:    c.Tick.Low,
-			Volume: c.Tick.Volume,
-		}},
+		Candles:  []kline.Candle{candle},
 	})
 }
 
@@ -78,26 +83,30 @@ func (e *Exchange) wsHandleAllTradesMsg(ctx context.Context, s *subscription.Sub
 	if len(s.Pairs) != 1 {
 		return subscription.ErrNotSinglePair
 	}
-	var t WebsocketTrade
+	var t TickResponse[WebsocketTradeTick]
 	if err := json.Unmarshal(respRaw, &t); err != nil {
 		return err
 	}
 	trades := make([]trade.Data, 0, len(t.Tick.Trades))
 	for i := range t.Tick.Trades {
 		side := order.Buy
-		if t.Tick.Trades[i].Direction != "buy" {
+		if t.Tick.Trades[i].Direction != directionBuy {
 			side = order.Sell
 		}
 		tradeID := t.Tick.Trades[i].TradeID
 		if tradeID == "" {
 			tradeID = t.Tick.Trades[i].ID
 		}
+		amount := t.Tick.Trades[i].Amount
+		if s.Asset != asset.Spot {
+			amount = t.Tick.Trades[i].Quantity
+		}
 		trades = append(trades, trade.Data{
 			Exchange:     e.Name,
 			AssetType:    s.Asset,
 			CurrencyPair: s.Pairs[0],
 			Timestamp:    t.Tick.Trades[i].Timestamp.Time().UTC(),
-			Amount:       t.Tick.Trades[i].Amount,
+			Amount:       amount,
 			Price:        t.Tick.Trades[i].Price,
 			Side:         side,
 			TID:          string(tradeID),
@@ -120,7 +129,7 @@ func (e *Exchange) wsHandleTickerMsg(ctx context.Context, s *subscription.Subscr
 	if len(s.Pairs) != 1 {
 		return subscription.ErrNotSinglePair
 	}
-	var wsTicker WebsocketTick
+	var wsTicker TickResponse[WebsocketTickerTick]
 	if err := json.Unmarshal(respRaw, &wsTicker); err != nil {
 		return err
 	}
@@ -172,7 +181,7 @@ func (e *Exchange) wsHandleOrderbookMsg(ctx context.Context, s *subscription.Sub
 	if len(s.Pairs) != 1 {
 		return subscription.ErrNotSinglePair
 	}
-	var update WebsocketDepth
+	var update TickResponse[WebsocketDepthTick]
 	if err := json.Unmarshal(respRaw, &update); err != nil {
 		return err
 	}

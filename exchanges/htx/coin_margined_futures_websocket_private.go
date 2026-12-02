@@ -41,7 +41,7 @@ func (e *Exchange) wsHandleCoinMarginedPrivateMessage(ctx context.Context, sub *
 			feeAsset:       response.FeeAsset,
 			leverage:       float64(response.LeverageRate),
 			createdAt:      response.CreatedAt,
-			cancelledAt:    response.CanceledAt,
+			cancelledAt:    response.CancelledAt,
 			reduceOnly:     response.Offset == orderOffsetClose,
 		})
 		if err != nil {

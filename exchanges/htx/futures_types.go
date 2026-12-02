@@ -2,627 +2,251 @@ package htx
 
 import (
 	"bytes"
+	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/orderbook"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-// FuturesContractInfoResponse gets contract info data for futures
+// futuresTransferRecordTypes maps the transfer directions to the transfer types HTX's transfer records take
+var futuresTransferRecordTypes = map[string]string{
+	"master_to_sub": "34",
+	"sub_to_master": "35",
+}
+
+// FuturesContractInfoResponse holds a delivery contract's size, price tick and lifecycle
 type FuturesContractInfoResponse struct {
-	Contracts []FuturesContractInfo `json:"data"`
+	Symbol         currency.Code `json:"symbol"`
+	ContractCode   string        `json:"contract_code"`
+	ContractType   string        `json:"contract_type"`
+	ContractSize   float64       `json:"contract_size"`
+	PriceTick      float64       `json:"price_tick"`
+	DeliveryDate   types.Time    `json:"delivery_date"`
+	DeliveryTime   types.Time    `json:"delivery_time"`
+	CreateDate     types.Time    `json:"create_date"`
+	ContractStatus uint64        `json:"contract_status"`
+	SettlementTime types.Time    `json:"settlement_time"`
+	Labels         []string      `json:"labels"`
 }
 
-// FuturesContractIndexPriceInfoResponse stores contract index price
-type FuturesContractIndexPriceInfoResponse struct {
-	IndexPrices []FuturesContractIndexPriceInfo `json:"data"`
-	Timestamp   types.Time                      `json:"ts"`
+// FuturesIndexPriceResponse holds an underlying's current index price
+type FuturesIndexPriceResponse struct {
+	Symbol         currency.Code `json:"symbol"`
+	IndexPrice     float64       `json:"index_price"`
+	IndexTimestamp types.Time    `json:"index_ts"`
 }
 
-// FuturesContractOpenInterestResponse stores open interest data for futures contracts
-type FuturesContractOpenInterestResponse struct {
-	OpenInterest []FuturesContractOpenInterest `json:"data"`
-	Timestamp    types.Time                    `json:"ts"`
+// FuturesPriceLimitResponse holds the highest buy and lowest sell prices a delivery contract allows
+type FuturesPriceLimitResponse struct {
+	Symbol       currency.Code `json:"symbol"`
+	ContractCode string        `json:"contract_code"`
+	ContractType string        `json:"contract_type"`
+	HighLimit    float64       `json:"high_limit"`
+	LowLimit     float64       `json:"low_limit"`
 }
 
-// FuturesContractOpenInterest stores open interest data for futures contracts.
-type FuturesContractOpenInterest struct {
-	Volume        float64 `json:"volume"`
-	Amount        float64 `json:"amount"`
-	Symbol        string  `json:"symbol"`
-	Value         float64 `json:"value"`
-	ContractCode  string  `json:"contract_code"`
-	TradeAmount   float64 `json:"trade_amount"`
-	TradeVolume   float64 `json:"trade_volume"`
-	TradeTurnover float64 `json:"trade_turnover"`
-	BusinessType  string  `json:"business_type"`
-	Pair          string  `json:"pair"`
-	ContractType  string  `json:"contract_type"`
-}
-
-// FuturesEstimatedDeliveryPriceResponse stores estimated delivery price data for futures
-type FuturesEstimatedDeliveryPriceResponse struct {
-	DeliveryPrice FuturesEstimatedDeliveryPrice `json:"data"`
-	Timestamp     types.Time                    `json:"ts"`
-}
-
-// FuturesMarketDepthResponse gets orderbook data for futures
-type FuturesMarketDepthResponse struct {
-	Channel   string                 `json:"ch"`
-	Timestamp types.Time             `json:"ts"`
-	Tick      FuturesMarketDepthTick `json:"tick"`
-}
-
-// FuturesOrderbook stores market depth data
-type FuturesOrderbook struct {
-	Symbol string
-	Asks   []obItem
-	Bids   []obItem
-}
-
-type obItem struct {
-	Price    float64
-	Quantity float64
-}
-
-// FuturesKlineResponse stores kline data for futures
-type FuturesKlineResponse struct {
-	Channel   string         `json:"ch"`
-	Candles   []FuturesKline `json:"data"`
-	Timestamp types.Time     `json:"ts"`
-}
-
-// FuturesKline stores the common delivery and perpetual futures candlestick fields.
-type FuturesKline struct {
-	Volume      float64    `json:"vol"`
-	Close       float64    `json:"close"`
-	Count       float64    `json:"count"`
-	High        float64    `json:"high"`
-	IDTimestamp types.Time `json:"id"`
-	Low         float64    `json:"low"`
-	Open        float64    `json:"open"`
-	Amount      float64    `json:"amount"`
-}
-
-// FuturesMarketOverviewResponse stores overview data for futures
-type FuturesMarketOverviewResponse struct {
-	Channel   string                    `json:"ch"`
-	Tick      FuturesMarketOverviewTick `json:"tick"`
-	Timestamp types.Time                `json:"ts"`
-}
-
-// FuturesLastTradeResponse stores last trade's data for a contract
-type FuturesLastTradeResponse struct {
-	Channel   string               `json:"ch"`
-	Tick      FuturesLastTradeTick `json:"tick"`
-	Timestamp types.Time           `json:"ts"`
-}
-
-// FuturesBatchTradesForContractResponse stores batch of trades data for a contract
-type FuturesBatchTradesForContractResponse struct {
-	Channel      string                          `json:"ch"`
-	Timestamp    types.Time                      `json:"ts"`
-	TradeBatches []FuturesBatchTradesForContract `json:"data"`
-}
-
-// FuturesTrade is futures trade data
-type FuturesTrade struct {
-	Amount    float64    `json:"amount"`
-	Direction string     `json:"direction"`
-	ID        uint64     `json:"id"`
-	Price     float64    `json:"price"`
-	Timestamp types.Time `json:"ts"`
-}
-
-// FuturesTieredAdjustmentFactorInfoResponse stores info on adjustment factor for futures
-type FuturesTieredAdjustmentFactorInfoResponse struct {
-	AdjustmentFactors []FuturesTieredAdjustmentFactorInfo `json:"data"`
-	Timestamp         types.Time                          `json:"ts"`
-}
-
-// FuturesOpenInterestResponse gets oi data on futures
+// FuturesOpenInterestResponse holds a delivery contract's open interest and 24 hour volume
 type FuturesOpenInterestResponse struct {
-	OpenInterest FuturesOpenInterest `json:"data"`
-	Timestamp    types.Time          `json:"ts"`
-}
-
-// FuturesTopAccountsLongShortRatioResponse stores long/short ratio for top futures accounts
-type FuturesTopAccountsLongShortRatioResponse struct {
-	Ratios    FuturesTopAccountsLongShortRatio `json:"data"`
-	Timestamp types.Time                       `json:"ts"`
-}
-
-// FuturesTopPositionsLongShortRatioResponse stores long short ratio for top futures positions
-type FuturesTopPositionsLongShortRatioResponse struct {
-	Ratios    FuturesTopPositionsLongShortRatio `json:"data"`
-	Timestamp types.Time                        `json:"timestamp"`
-}
-
-// FuturesIndexKlineResponse stores index kline data for futures
-type FuturesIndexKlineResponse struct {
-	Channel   string              `json:"ch"`
-	Candles   []FuturesIndexKline `json:"data"`
-	Timestamp types.Time          `json:"ts"`
-}
-
-// FuturesBasisResponse stores basis data for futures
-type FuturesBasisResponse struct {
-	Channel   string         `json:"ch"`
-	Basis     []FuturesBasis `json:"data"`
-	Timestamp types.Time     `json:"ts"`
-}
-
-// FuturesUserAccountResponse stores user account data info for futures
-type FuturesUserAccountResponse struct {
-	Accounts  []FuturesUserAccount `json:"data"`
-	Timestamp types.Time           `json:"ts"`
-}
-
-// FuturesUsersPositionsInfoResponse stores positions data for futures
-type FuturesUsersPositionsInfoResponse struct {
-	Positions []FuturesPosition `json:"data"`
-	Timestamp types.Time        `json:"ts"`
-}
-
-// FuturesSubAccountAssetsInfoResponse gets subaccounts asset data
-type FuturesSubAccountAssetsInfoResponse struct {
-	Timestamp types.Time                    `json:"ts"`
-	Assets    []FuturesSubAccountAssetsInfo `json:"data"`
-}
-
-// FuturesSingleSubAccountAssetsInfoResponse stores futures assets info for a single subaccount
-type FuturesSingleSubAccountAssetsInfoResponse struct {
-	Assets    []FuturesSingleSubAccountAsset `json:"data"`
-	Timestamp types.Time                     `json:"ts"`
-}
-
-// FuturesSingleSubAccountPositionsInfoResponse stores futures positions' info for a single subaccount
-type FuturesSingleSubAccountPositionsInfoResponse struct {
-	Positions []FuturesSingleSubAccountPosition `json:"data"`
-	Timestamp types.Time                        `json:"ts"`
-}
-
-// FuturesFinancialRecord stores a financial record entry for futures.
-type FuturesFinancialRecord struct {
-	QueryID      uint64     `json:"query_id"`
-	ID           uint64     `json:"id"`
-	Timestamp    types.Time `json:"ts"`
-	Symbol       string     `json:"symbol"`
-	ContractCode string     `json:"contract_code"`
-	RecordType   uint64     `json:"type"`
-	Amount       float64    `json:"amount"`
-}
-
-// FuturesFinancialRecords stores financial record data and legacy pagination values.
-type FuturesFinancialRecords struct {
-	Records     []FuturesFinancialRecord `json:"financial_record"`
-	TotalPage   uint64                   `json:"total_page"`
-	CurrentPage uint64                   `json:"current_page"`
-	TotalSize   uint64                   `json:"total_size"`
-}
-
-// FuturesFinancialRecordsResponse stores financial records data for futures.
-type FuturesFinancialRecordsResponse struct {
-	FinancialRecords FuturesFinancialRecords `json:"data"`
-	Timestamp        types.Time              `json:"ts"`
-}
-
-// UnmarshalJSON supports the documented v3 array response while preserving the
-// legacy paged-object shape used by older responses.
-func (f *FuturesFinancialRecordsResponse) UnmarshalJSON(data []byte) error {
-	var response FuturesFinancialRecordsResponse
-	if err := unmarshalV3FuturesResponse(data, &response.Timestamp, &response.FinancialRecords.Records, &response.FinancialRecords); err != nil {
-		return err
-	}
-	*f = response
-	return nil
-}
-
-// FuturesSettlementRecordsResponse stores user's futures settlement records
-type FuturesSettlementRecordsResponse struct {
-	SettlementRecords FuturesSettlementRecords `json:"data"`
-	Timestamp         types.Time               `json:"ts"`
-}
-
-// FuturesContractOrderLimitResponse stores contract info on futures order limit
-type FuturesContractOrderLimitResponse struct {
-	OrderLimits []FuturesContractOrderLimit `json:"data"`
-	Timestamp   types.Time                  `json:"ts"`
-}
-
-// FuturesContractTradingFeeResponse stores contract trading fee data
-type FuturesContractTradingFeeResponse struct {
-	TradingFees []FuturesContractTradingFee `json:"data"`
-	Timestamp   types.Time                  `json:"ts"`
-}
-
-// FuturesTransferLimitResponse stores transfer limit data for futures
-type FuturesTransferLimitResponse struct {
-	TransferLimits []FuturesTransferLimit `json:"data"`
-	Timestamp      types.Time             `json:"ts"`
-}
-
-// FuturesPositionLimitResponse stores information on futures positions limit
-type FuturesPositionLimitResponse struct {
-	PositionLimits []FuturesPositionLimit `json:"data"`
-	Timestamp      types.Time             `json:"ts"`
-}
-
-// FuturesAssetsAndPositionsResponse stores assets and positions data for futures
-type FuturesAssetsAndPositionsResponse struct {
-	AssetsAndPositions []FuturesAssetsAndPositions `json:"data"`
-}
-
-// FuturesAccountTransferResponse stores internal transfer data for futures
-type FuturesAccountTransferResponse struct {
-	Status    string                 `json:"status"`
-	Timestamp types.Time             `json:"ts"`
-	Transfer  FuturesAccountTransfer `json:"data"`
-}
-
-// FuturesTransferRecordsResponse gets transfer records data
-type FuturesTransferRecordsResponse struct {
-	Timestamp types.Time             `json:"ts"`
-	Transfers FuturesTransferRecords `json:"data"`
-}
-
-// FuturesAvailableLeverageResponse stores available leverage data for futures
-type FuturesAvailableLeverageResponse struct {
-	Leverage  []FuturesAvailableLeverage `json:"data"`
-	Timestamp types.Time                 `json:"timestamp"`
-}
-
-// FuturesSwitchLeverageRequest defines a delivery-contract leverage change.
-type FuturesSwitchLeverageRequest struct {
-	Symbol       string `json:"symbol"`
-	LeverageRate uint64 `json:"lever_rate"`
-}
-
-// FuturesSwitchLeverageResponse contains the leverage accepted by HTX.
-type FuturesSwitchLeverageResponse struct {
-	Response
-	Leverage FuturesLeverage `json:"data"`
-}
-
-// FuturesOrderResponse stores order data for futures
-type FuturesOrderResponse struct {
-	Order     FuturesOrder `json:"data"`
-	Timestamp types.Time   `json:"ts"`
-}
-
-// FuturesBatchOrderRequest contains one order in HTX's batch placement request.
-type FuturesBatchOrderRequest struct {
-	Symbol         string  `json:"symbol"`
-	ContractType   string  `json:"contract_type"`
-	ContractCode   string  `json:"contract_code"`
-	ClientOrderID  string  `json:"client_order_id"`
-	Price          float64 `json:"price"`
-	Volume         float64 `json:"volume"`
-	Direction      string  `json:"direction"`
-	Offset         string  `json:"offset"`
-	LeverageRate   uint64  `json:"lever_rate"`
-	OrderPriceType string  `json:"order_price_type"`
-}
-
-// FuturesBatchOrderResponse stores batch order data
-type FuturesBatchOrderResponse struct {
-	Results   SwapBatchOrderResult `json:"data"`
-	Timestamp types.Time           `json:"ts"`
-}
-
-// FuturesCancelOrderResponse stores cancel order data
-type FuturesCancelOrderResponse struct {
-	Cancellations FuturesCancelOrder `json:"data"`
-	Timestamp     types.Time         `json:"ts"`
-}
-
-// FuturesOrderInfoResponse stores order info
-type FuturesOrderInfoResponse struct {
-	Orders    []FuturesOrderInfo `json:"data"`
-	Timestamp types.Time         `json:"timestamp"`
-}
-
-// FuturesOrderDetailsResponse stores order details for futures orders
-type FuturesOrderDetailsResponse struct {
-	Order     FuturesOrderDetails `json:"data"`
-	Timestamp types.Time          `json:"ts"`
-}
-
-// FuturesOpenOrdersResponse stores open orders data for futures
-type FuturesOpenOrdersResponse struct {
-	OpenOrders FuturesOpenOrders `json:"data"`
-	Timestamp  types.Time        `json:"ts"`
-}
-
-// FuturesOrderHistoryEntry stores an order history entry for futures.
-type FuturesOrderHistoryEntry struct {
-	QueryID           uint64               `json:"query_id"`
-	Symbol            string               `json:"symbol"`
-	ContractType      string               `json:"contract_type"`
-	ContractCode      string               `json:"contract_code"`
-	Volume            float64              `json:"volume"`
-	Price             float64              `json:"price"`
-	OrderPriceType    LegacyOrderPriceType `json:"order_price_type"`
-	Direction         string               `json:"direction"`
-	Offset            string               `json:"offset"`
-	LeverageRate      uint64               `json:"lever_rate"`
-	OrderID           uint64               `json:"order_id"`
-	OrderIDString     string               `json:"order_id_str"`
-	OrderSource       string               `json:"order_source"`
-	CreateDate        types.Time           `json:"create_date"`
-	UpdateTime        types.Time           `json:"update_time"`
-	TradeVolume       float64              `json:"trade_volume"`
-	TradeTurnover     float64              `json:"trade_turnover"`
-	Fee               float64              `json:"fee"`
-	TradeAveragePrice float64              `json:"trade_avg_price"`
-	MarginFrozen      float64              `json:"margin_frozen"`
-	Profit            float64              `json:"profit"`
-	Status            uint64               `json:"status"`
-	OrderType         uint64               `json:"order_type"`
-	FeeAsset          currency.Code        `json:"fee_asset"`
-	LiquidationType   types.Number         `json:"liquidation_type"`
-}
-
-// FuturesOrderHistory stores order history data and legacy pagination values.
-type FuturesOrderHistory struct {
-	Orders      []FuturesOrderHistoryEntry `json:"orders"`
-	TotalPage   uint64                     `json:"total_page"`
-	CurrentPage uint64                     `json:"current_page"`
-	TotalSize   uint64                     `json:"total_size"`
-}
-
-// FuturesOrderHistoryResponse stores order history data.
-type FuturesOrderHistoryResponse struct {
-	OrderHistory FuturesOrderHistory `json:"data"`
-	Timestamp    types.Time          `json:"ts"`
-}
-
-// UnmarshalJSON supports the documented v3 array response while preserving the
-// legacy paged-object shape used by older responses.
-func (f *FuturesOrderHistoryResponse) UnmarshalJSON(data []byte) error {
-	var response FuturesOrderHistoryResponse
-	if err := unmarshalV3FuturesResponse(data, &response.Timestamp, &response.OrderHistory.Orders, &response.OrderHistory); err != nil {
-		return err
-	}
-	*f = response
-	return nil
-}
-
-// FuturesTradeHistoryEntry stores a trade history entry for futures.
-type FuturesTradeHistoryEntry struct {
-	QueryID       uint64        `json:"query_id"`
-	ID            string        `json:"id"`
-	ContractCode  string        `json:"contract_code"`
+	Symbol        currency.Code `json:"symbol"`
 	ContractType  string        `json:"contract_type"`
-	CreateDate    types.Time    `json:"create_date"`
-	Direction     string        `json:"direction"`
-	MatchID       uint64        `json:"match_id"`
-	Offset        string        `json:"offset"`
-	OffsetPNL     float64       `json:"offset_profitloss"`
-	OrderID       uint64        `json:"order_id"`
-	OrderIDString string        `json:"order_id_str"`
-	Symbol        string        `json:"symbol"`
-	OrderSource   string        `json:"order_source"`
-	TradeFee      float64       `json:"trade_fee"`
-	TradePrice    float64       `json:"trade_price"`
-	TradeTurnover float64       `json:"trade_turnover"`
+	ContractCode  string        `json:"contract_code"`
+	Volume        float64       `json:"volume"`
+	Amount        float64       `json:"amount"`
+	TradeAmount   float64       `json:"trade_amount"`
 	TradeVolume   float64       `json:"trade_volume"`
-	Role          string        `json:"role"`
-	FeeAsset      currency.Code `json:"fee_asset"`
+	TradeTurnover float64       `json:"trade_turnover"`
 }
 
-// FuturesTradeHistory stores trade history data and legacy pagination values.
-type FuturesTradeHistory struct {
-	TotalPage   uint64                     `json:"total_page"`
-	CurrentPage uint64                     `json:"current_page"`
-	TotalSize   uint64                     `json:"total_size"`
-	Trades      []FuturesTradeHistoryEntry `json:"trades"`
-}
-
-// FuturesTradeHistoryResponse stores trade history data for futures.
-type FuturesTradeHistoryResponse struct {
-	TradeHistory FuturesTradeHistory `json:"data"`
-	Timestamp    types.Time          `json:"ts"`
-}
-
-// UnmarshalJSON supports the documented v3 array response while preserving the
-// legacy paged-object shape used by older responses.
-func (f *FuturesTradeHistoryResponse) UnmarshalJSON(data []byte) error {
-	var response FuturesTradeHistoryResponse
-	if err := unmarshalV3FuturesResponse(data, &response.Timestamp, &response.TradeHistory.Trades, &response.TradeHistory); err != nil {
-		return err
-	}
-	*f = response
-	return nil
-}
-
-// unmarshalV3FuturesResponse preserves HTX's legacy paginated response shape
-// while accepting the array and empty-data forms returned by current V3 APIs.
-func unmarshalV3FuturesResponse[T, P any](data []byte, timestamp *types.Time, arrayResponse *[]T, legacyResponse *P) error {
-	response := futuresV3Response[T, P]{Records: futuresV3Records[T, P]{Array: arrayResponse, Page: legacyResponse}}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return err
-	}
-	*timestamp = response.Timestamp
-	return nil
-}
-
-// FuturesTriggerOrderResponse stores trigger order data
-type FuturesTriggerOrderResponse struct {
-	Order     FuturesTriggerOrder `json:"data"`
-	Timestamp types.Time          `json:"ts"`
-}
-
-// FuturesTriggerOpenOrdersResponse stores trigger open orders data
-type FuturesTriggerOpenOrdersResponse struct {
-	OpenOrders FuturesTriggerOpenOrders `json:"data"`
-	Timestamp  types.Time               `json:"ts"`
-}
-
-// FuturesTriggerOrderHistoryResponse stores trigger order history for futures
-type FuturesTriggerOrderHistoryResponse struct {
-	OrderHistory FuturesTriggerOrderHistory `json:"data"`
-	Timestamp    types.Time                 `json:"ts"`
-}
-
-// FuturesContractInfo describes the size, price tick and lifecycle of a delivery contract.
-type FuturesContractInfo struct {
-	Symbol         string     `json:"symbol"`
-	ContractCode   string     `json:"contract_code"`
-	ContractType   string     `json:"contract_type"`
-	ContractSize   float64    `json:"contract_size"`
-	PriceTick      float64    `json:"price_tick"`
-	DeliveryDate   types.Time `json:"delivery_date"`
-	DeliveryTime   types.Time `json:"delivery_time"`
-	CreateDate     types.Time `json:"create_date"`
-	ContractStatus uint64     `json:"contract_status"`
-	SettlementTime types.Time `json:"settlement_time"`
-}
-
-// FuturesContractIndexPriceInfo pairs an underlying symbol with its current index price.
-type FuturesContractIndexPriceInfo struct {
-	Symbol     string  `json:"symbol"`
-	IndexPrice float64 `json:"index_price"`
-}
-
-// FuturesEstimatedDeliveryPrice is the estimated settlement price as a contract approaches delivery.
-type FuturesEstimatedDeliveryPrice struct {
+// FuturesEstimatedDeliveryPriceResponse holds an underlying's estimated delivery price
+type FuturesEstimatedDeliveryPriceResponse struct {
 	DeliveryPrice float64 `json:"delivery_price"`
 }
 
-// FuturesMarketDepthTick is a depth snapshot whose levels contain price and contract quantity.
-type FuturesMarketDepthTick struct {
-	MRID      uint64       `json:"mrid"`
-	ID        uint64       `json:"id"`
-	Bids      [][2]float64 `json:"bids"`
-	Asks      [][2]float64 `json:"asks"`
-	Timestamp types.Time   `json:"ts"`
-	Version   uint64       `json:"version"`
-	Channel   string       `json:"ch"`
+// FuturesMarketDepthResponse holds a delivery contract's order book
+type FuturesMarketDepthResponse struct {
+	Asks      orderbook.LevelsArrayPriceAmount `json:"asks"`
+	Bids      orderbook.LevelsArrayPriceAmount `json:"bids"`
+	Channel   string                           `json:"ch"`
+	ID        uint64                           `json:"id"`
+	MRID      uint64                           `json:"mrid"`
+	Timestamp types.Time                       `json:"ts"`
+	Version   uint64                           `json:"version"`
 }
 
-// FuturesMarketOverviewTick combines the rolling delivery summary with the best bid and ask.
-type FuturesMarketOverviewTick struct {
-	Volume    types.Number `json:"vol"`
+// FuturesKlineRequest holds the filters for a delivery contract's candles
+type FuturesKlineRequest struct {
+	Symbol    currency.Pair
+	Period    string
+	Size      uint64
+	StartTime time.Time
+	EndTime   time.Time
+}
+
+// FuturesKlineResponse holds a candle of a delivery contract, an index or a coin-margined swap
+type FuturesKlineResponse struct {
+	IDTimestamp types.Time `json:"id"`
+	Open        float64    `json:"open"`
+	Close       float64    `json:"close"`
+	High        float64    `json:"high"`
+	Low         float64    `json:"low"`
+	Amount      float64    `json:"amount"`
+	Volume      float64    `json:"vol"`
+	Count       uint64     `json:"count"`
+}
+
+// FuturesMarketOverviewResponse holds a delivery contract's rolling 24 hour summary and its best bid and ask
+type FuturesMarketOverviewResponse struct {
+	ID        uint64       `json:"id"`
+	Amount    types.Number `json:"amount"`
 	Ask       []float64    `json:"ask"`
 	Bid       []float64    `json:"bid"`
-	Close     types.Number `json:"close"`
-	Count     float64      `json:"count"`
-	High      types.Number `json:"high"`
-	ID        uint64       `json:"id"`
-	Low       types.Number `json:"low"`
 	Open      types.Number `json:"open"`
-	Timestamp types.Time   `json:"ts"`
-	Amount    types.Number `json:"amount"`
-}
-
-// FuturesLastTrade is a recent delivery execution; quoted and bare prices are both accepted.
-type FuturesLastTrade struct {
-	Amount    types.Number `json:"amount"`
-	Direction string       `json:"direction"`
-	ID        uint64       `json:"id"`
-	Price     types.Number `json:"price"`
+	Close     types.Number `json:"close"`
+	High      types.Number `json:"high"`
+	Low       types.Number `json:"low"`
+	Count     uint64       `json:"count"`
+	Volume    types.Number `json:"vol"`
 	Timestamp types.Time   `json:"ts"`
 }
 
-// FuturesLastTradeTick groups recent executions under their exchange update ID.
-type FuturesLastTradeTick struct {
-	Trades    []FuturesLastTrade `json:"data"`
-	ID        uint64             `json:"id"`
-	Timestamp types.Time         `json:"ts"`
-}
-
-// FuturesBatchTradesForContract groups the delivery executions published at one exchange timestamp.
-type FuturesBatchTradesForContract struct {
+// FuturesTradeBatchResponse holds delivery trades HTX published together
+type FuturesTradeBatchResponse struct {
 	ID        uint64         `json:"id"`
 	Timestamp types.Time     `json:"ts"`
 	Trades    []FuturesTrade `json:"data"`
 }
 
-// FuturesTieredAdjustmentFactorInfoLadders defines the position-size interval for one margin adjustment factor.
-type FuturesTieredAdjustmentFactorInfoLadders struct {
-	Ladder       uint64  `json:"ladder"`
-	MinSize      float64 `json:"min_size"`
-	MaxSize      float64 `json:"max_size"`
+// FuturesTrade holds a delivery trade; Symbol is set by the latest trade endpoint only
+type FuturesTrade struct {
+	ID        uint64       `json:"id"`
+	Timestamp types.Time   `json:"ts"`
+	Symbol    string       `json:"symbol"`
+	Direction string       `json:"direction"`
+	Price     types.Number `json:"price"`
+	Amount    types.Number `json:"amount"`
+	Quantity  types.Number `json:"quantity"`
+}
+
+// FuturesTieredAdjustmentFactorResponse holds an underlying's margin adjustment factors for each leverage rate
+type FuturesTieredAdjustmentFactorResponse struct {
+	Symbol        currency.Code                      `json:"symbol"`
+	LeverageTiers []FuturesLeverageAdjustmentFactors `json:"list"`
+}
+
+// FuturesLeverageAdjustmentFactors holds the adjustment factor ladders of a leverage rate
+type FuturesLeverageAdjustmentFactors struct {
+	LeverageRate float64                         `json:"lever_rate"`
+	Ladders      []FuturesAdjustmentFactorLadder `json:"ladders"`
+}
+
+// FuturesAdjustmentFactorLadder holds the adjustment factor of a net position size range
+type FuturesAdjustmentFactorLadder struct {
+	Ladder      uint64  `json:"ladder"`
+	MinimumSize float64 `json:"min_size"`
+	// MaximumSize is zero on the last ladder, which has no maximum
+	MaximumSize  float64 `json:"max_size"`
 	AdjustFactor float64 `json:"adjust_factor"`
 }
 
-// FuturesTieredAdjustmentFactorInfoList groups margin adjustment tiers by leverage.
-type FuturesTieredAdjustmentFactorInfoList struct {
-	LeverageRate float64                                    `json:"lever_rate"`
-	Ladders      []FuturesTieredAdjustmentFactorInfoLadders `json:"ladders"`
+// FuturesHistoricalOpenInterestRequest holds the filters for an underlying's historical open interest
+type FuturesHistoricalOpenInterestRequest struct {
+	Symbol       currency.Code
+	ContractType string
+	Period       string
+	Size         uint64
+	AmountType   string
 }
 
-// FuturesTieredAdjustmentFactorInfo groups the available margin adjustment tiers for an underlying symbol.
-type FuturesTieredAdjustmentFactorInfo struct {
-	Symbol        string                                  `json:"symbol"`
-	LeverageTiers []FuturesTieredAdjustmentFactorInfoList `json:"list"`
+// FuturesHistoricalOpenInterestResponse holds the historical open interest of an underlying's contract type
+type FuturesHistoricalOpenInterestResponse struct {
+	Symbol       currency.Code             `json:"symbol"`
+	ContractType string                    `json:"contract_type"`
+	Ticks        []FuturesOpenInterestTick `json:"tick"`
 }
 
-// FuturesOpenInterestTick records outstanding contract volume at an exchange timestamp.
+// FuturesOpenInterestTick holds a contract type's open interest at a time
 type FuturesOpenInterestTick struct {
 	Volume     types.Number `json:"volume"`
 	AmountType uint64       `json:"amount_type"`
 	Timestamp  types.Time   `json:"ts"`
 }
 
-// FuturesOpenInterest groups historical open interest by symbol and expiry type.
-type FuturesOpenInterest struct {
-	Symbol       string                    `json:"symbol"`
-	ContractType string                    `json:"contract_type"`
-	Tick         []FuturesOpenInterestTick `json:"tick"`
+// FuturesSystemStatusResponse holds the operations an underlying's delivery contracts allow
+type FuturesSystemStatusResponse struct {
+	Symbol            currency.Code `json:"symbol"`
+	Open              types.Boolean `json:"open"`
+	Close             types.Boolean `json:"close"`
+	Cancel            types.Boolean `json:"cancel"`
+	TransferIn        types.Boolean `json:"transfer_in"`
+	TransferOut       types.Boolean `json:"transfer_out"`
+	MasterTransferSub types.Boolean `json:"master_transfer_sub"`
+	SubTransferMaster types.Boolean `json:"sub_transfer_master"`
 }
 
-// FuturesTopAccountsLongShortRatioList records the proportions of long, short and locked accounts at a sample time.
-type FuturesTopAccountsLongShortRatioList struct {
+// FuturesTopAccountsRatioResponse holds the long/short ratios of an underlying's elite trader accounts
+type FuturesTopAccountsRatioResponse struct {
+	Symbol    currency.Code             `json:"symbol"`
+	Snapshots []FuturesTopAccountsRatio `json:"list"`
+}
+
+// FuturesTopAccountsRatio holds the shares of elite trader accounts net long, net short and locked at a time
+type FuturesTopAccountsRatio struct {
 	BuyRatio    float64    `json:"buy_ratio"`
 	SellRatio   float64    `json:"sell_ratio"`
 	LockedRatio float64    `json:"locked_ratio"`
 	Timestamp   types.Time `json:"ts"`
 }
 
-// FuturesTopAccountsLongShortRatio groups account sentiment samples for an underlying symbol.
-type FuturesTopAccountsLongShortRatio struct {
-	Snapshots []FuturesTopAccountsLongShortRatioList `json:"list"`
-	Symbol    string                                 `json:"symbol"`
+// FuturesTopPositionsRatioResponse holds the long/short ratios of an underlying's elite trader positions
+type FuturesTopPositionsRatioResponse struct {
+	Symbol    currency.Code              `json:"symbol"`
+	Snapshots []FuturesTopPositionsRatio `json:"list"`
 }
 
-// FuturesTopPositionsLongShortRatioList records long and short position proportions at a sample time.
-type FuturesTopPositionsLongShortRatioList struct {
+// FuturesTopPositionsRatio holds the shares of elite trader positions long and short at a time
+type FuturesTopPositionsRatio struct {
 	BuyRatio  float64    `json:"buy_ratio"`
 	SellRatio float64    `json:"sell_ratio"`
-	Timestamp types.Time `json:"timestamp"`
+	Timestamp types.Time `json:"ts"`
 }
 
-// FuturesTopPositionsLongShortRatio groups position sentiment samples for an underlying symbol.
-type FuturesTopPositionsLongShortRatio struct {
-	Symbol    string                                  `json:"symbol"`
-	Snapshots []FuturesTopPositionsLongShortRatioList `json:"list"`
+// FuturesLiquidationOrdersRequest holds the filters for an underlying's liquidation orders
+type FuturesLiquidationOrdersRequest struct {
+	Symbol    currency.Code
+	TradeType string
+	StartTime time.Time
+	EndTime   time.Time
+	Direction string
+	FromID    uint64
 }
 
-// FuturesIndexKline is an index-price candle whose ID is its start time in Unix seconds.
-type FuturesIndexKline struct {
-	Volume float64 `json:"vol"`
-	Close  float64 `json:"close"`
-	Count  float64 `json:"count"`
-	High   float64 `json:"high"`
-	ID     uint64  `json:"id"`
-	Low    float64 `json:"low"`
-	Open   float64 `json:"open"`
-	Amount float64 `json:"amount"`
+// FuturesLiquidationOrderResponse holds a delivery liquidation order
+type FuturesLiquidationOrderResponse struct {
+	QueryID      uint64        `json:"query_id"`
+	Symbol       currency.Code `json:"symbol"`
+	ContractCode string        `json:"contract_code"`
+	Direction    string        `json:"direction"`
+	Offset       string        `json:"offset"`
+	Volume       float64       `json:"volume"`
+	Amount       float64       `json:"amount"`
+	Price        float64       `json:"price"`
+	CreatedAt    types.Time    `json:"created_at"`
 }
 
-// FuturesBasis compares the delivery contract price with its index; basis values may be negative.
-type FuturesBasis struct {
+// FuturesBasisResponse holds a delivery contract's basis for a period
+type FuturesBasisResponse struct {
+	ID            uint64       `json:"id"`
+	ContractPrice types.Number `json:"contract_price"`
+	IndexPrice    types.Number `json:"index_price"`
 	Basis         types.Number `json:"basis"`
 	BasisRate     types.Number `json:"basis_rate"`
-	ContractPrice types.Number `json:"contract_price"`
-	ID            uint64       `json:"id"`
-	IndexPrice    types.Number `json:"index_price"`
 }
 
-// FuturesUserAccount reports margin, available collateral and profit for a delivery settlement currency.
-type FuturesUserAccount struct {
+// FuturesAccountInfoResponse holds a delivery account's balance, margin and profit in an underlying
+type FuturesAccountInfoResponse struct {
 	Symbol            currency.Code `json:"symbol"`
 	MarginBalance     float64       `json:"margin_balance"`
 	MarginPosition    float64       `json:"margin_position"`
@@ -631,6 +255,8 @@ type FuturesUserAccount struct {
 	ProfitReal        float64       `json:"profit_real"`
 	ProfitUnreal      float64       `json:"profit_unreal"`
 	RiskRate          float64       `json:"risk_rate"`
+	NewRiskRate       types.Number  `json:"new_risk_rate"`
+	TradePartition    string        `json:"trade_partition"`
 	LiquidationPrice  float64       `json:"liquidation_price"`
 	WithdrawAvailable float64       `json:"withdraw_available"`
 	LeverageRate      float64       `json:"lever_rate"`
@@ -638,93 +264,88 @@ type FuturesUserAccount struct {
 	MarginStatic      float64       `json:"margin_static"`
 }
 
-// FuturesPosition describes a delivery position with its entry costs, margin and available contracts.
-type FuturesPosition struct {
-	Symbol         string  `json:"symbol"`
-	ContractCode   string  `json:"contract_code"`
-	ContractType   string  `json:"contract_type"`
-	Volume         float64 `json:"volume"`
-	Available      float64 `json:"available"`
-	Frozen         float64 `json:"frozen"`
-	CostOpen       float64 `json:"cost_open"`
-	CostHold       float64 `json:"cost_hold"`
-	ProfitUnreal   float64 `json:"profit_unreal"`
-	ProfitRate     float64 `json:"profit_rate"`
-	Profit         float64 `json:"profit"`
-	PositionMargin float64 `json:"position_margin"`
-	LeverageRate   uint64  `json:"lever_rate"`
-	Direction      string  `json:"direction"`
-	LastPrice      float64 `json:"last_price"`
+// FuturesPositionResponse holds a delivery position
+type FuturesPositionResponse struct {
+	Symbol           currency.Code `json:"symbol"`
+	ContractCode     string        `json:"contract_code"`
+	ContractType     string        `json:"contract_type"`
+	Volume           float64       `json:"volume"`
+	Available        float64       `json:"available"`
+	Frozen           float64       `json:"frozen"`
+	CostOpen         float64       `json:"cost_open"`
+	CostHold         float64       `json:"cost_hold"`
+	ProfitUnreal     float64       `json:"profit_unreal"`
+	ProfitRate       float64       `json:"profit_rate"`
+	Profit           float64       `json:"profit"`
+	PositionMargin   float64       `json:"position_margin"`
+	LeverageRate     uint64        `json:"lever_rate"`
+	Direction        string        `json:"direction"`
+	LastPrice        float64       `json:"last_price"`
+	ADLRiskPercent   types.Number  `json:"adl_risk_percent"`
+	LiquidationPrice types.Number  `json:"liq_px"`
+	NewRiskRate      types.Number  `json:"new_risk_rate"`
+	TradePartition   string        `json:"trade_partition"`
 }
 
-// FuturesSubAccountAsset reports a subaccount balance and liquidation risk for one settlement currency.
-type FuturesSubAccountAsset struct {
-	Symbol           string  `json:"symbol"`
-	MarginBalance    float64 `json:"margin_balance"`
-	LiquidationPrice float64 `json:"liquidation_price"`
-	RiskRate         float64 `json:"risk_rate"`
-}
-
-// FuturesSubAccountAssetsInfo groups balances by subaccount identifier.
-type FuturesSubAccountAssetsInfo struct {
+// FuturesSubAccountAssetsResponse holds a sub-account's delivery balances
+type FuturesSubAccountAssetsResponse struct {
 	SubUID   uint64                   `json:"sub_uid"`
 	Balances []FuturesSubAccountAsset `json:"list"`
 }
 
-// FuturesSingleSubAccountAsset reports the collateral and profit components of a subaccount balance.
-type FuturesSingleSubAccountAsset struct {
-	Symbol            currency.Code `json:"symbol"`
-	MarginBalance     float64       `json:"margin_balance"`
-	MarginPosition    float64       `json:"margin_position"`
-	MarginFrozen      float64       `json:"margin_frozen"`
-	MarginAvailable   float64       `json:"margin_available"`
-	ProfitReal        float64       `json:"profit_real"`
-	ProfitUnreal      float64       `json:"profit_unreal"`
-	WithdrawAvailable float64       `json:"withdraw_available"`
-	RiskRate          float64       `json:"risk_rate"`
-	LiquidationPrice  float64       `json:"liquidation_price"`
-	AdjustFactor      float64       `json:"adjust_factor"`
-	LeverageRate      float64       `json:"lever_rate"`
-	MarginStatic      float64       `json:"margin_static"`
+// FuturesSubAccountAsset holds a sub-account's balance and risk in an underlying
+type FuturesSubAccountAsset struct {
+	Symbol           currency.Code `json:"symbol"`
+	MarginBalance    float64       `json:"margin_balance"`
+	LiquidationPrice float64       `json:"liquidation_price"`
+	RiskRate         float64       `json:"risk_rate"`
+	QueryID          uint64        `json:"query_id"`
 }
 
-// FuturesSingleSubAccountPosition describes one subaccount delivery position.
-type FuturesSingleSubAccountPosition struct {
-	Symbol         string  `json:"symbol"`
-	ContractCode   string  `json:"contract_code"`
-	ContractType   string  `json:"contract_type"`
-	Volume         float64 `json:"volume"`
-	Available      float64 `json:"available"`
-	Frozen         float64 `json:"frozen"`
-	CostOpen       float64 `json:"cost_open"`
-	CostHold       float64 `json:"cost_hold"`
-	ProfitUnreal   float64 `json:"profit_unreal"`
-	ProfitRate     float64 `json:"profit_rate"`
-	Profit         float64 `json:"profit"`
-	PositionMargin float64 `json:"position_margin"`
-	LeverageRate   uint64  `json:"lever_rate"`
-	Direction      string  `json:"direction"`
-	LastPrice      float64 `json:"last_price"`
+// FuturesFinancialRecordsRequest holds the filters for an underlying's financial records
+type FuturesFinancialRecordsRequest struct {
+	Symbol currency.Code
+	// RecordType names one of the record types; empty for every type
+	RecordType string
+	StartTime  time.Time
+	EndTime    time.Time
+	Direction  string
+	FromID     uint64
+	Limit      uint64
 }
 
-// FuturesSettlementPosition records position costs and profit at an account settlement.
-type FuturesSettlementPosition struct {
-	Symbol                 string  `json:"symbol"`
-	ContractCode           string  `json:"contract_code"`
-	Direction              string  `json:"direction"`
-	Volume                 float64 `json:"volume"`
-	CostOpen               float64 `json:"cost_open"`
-	CostHoldPre            float64 `json:"cost_hold_pre"`
-	CostHold               float64 `json:"cost_hold"`
-	SettlementProfitUnreal float64 `json:"settlement_profit_unreal"`
-	SettlementPrice        float64 `json:"settlement_price"`
-	SettlmentType          string  `json:"settlement_type"`
+// FuturesFinancialRecordResponse holds a delivery financial record
+type FuturesFinancialRecordResponse struct {
+	QueryID      uint64        `json:"query_id"`
+	ID           uint64        `json:"id"`
+	Timestamp    types.Time    `json:"ts"`
+	Symbol       currency.Code `json:"symbol"`
+	ContractCode string        `json:"contract_code"`
+	Type         uint64        `json:"type"`
+	Amount       float64       `json:"amount"`
 }
 
-// FuturesSettlementRecord records the balance and position values used for one account settlement.
+// FuturesSettlementRecordsRequest holds the filters for an underlying's settlement records
+type FuturesSettlementRecordsRequest struct {
+	Symbol    currency.Code
+	StartTime time.Time
+	EndTime   time.Time
+	PageIndex uint64
+	PageSize  uint64
+}
+
+// FuturesSettlementRecordsResponse holds a page of an account's settlements
+type FuturesSettlementRecordsResponse struct {
+	SettlementRecords []FuturesSettlementRecord `json:"settlement_records"`
+	TotalPage         uint64                    `json:"total_page"`
+	CurrentPage       uint64                    `json:"current_page"`
+	TotalSize         uint64                    `json:"total_size"`
+}
+
+// FuturesSettlementRecord holds an account's balance and positions at a settlement
 type FuturesSettlementRecord struct {
-	Symbol               string                      `json:"symbol"`
-	MarginBalanceInit    float64                     `json:"margin_balance_init"`
+	Symbol               currency.Code               `json:"symbol"`
+	MarginBalanceInitial float64                     `json:"margin_balance_init"`
 	MarginBalance        float64                     `json:"margin_balance"`
 	SettlementProfitReal float64                     `json:"settlement_profit_real"`
 	SettlementTime       types.Time                  `json:"settlement_time"`
@@ -736,299 +357,505 @@ type FuturesSettlementRecord struct {
 	Positions            []FuturesSettlementPosition `json:"positions"`
 }
 
-// FuturesSettlementRecords is a page of account settlements with the server pagination totals.
-type FuturesSettlementRecords struct {
-	SettlementRecords []FuturesSettlementRecord `json:"settlement_records"`
-	CurrentPage       uint64                    `json:"current_page"`
-	TotalPage         uint64                    `json:"total_page"`
-	TotalSize         uint64                    `json:"total_size"`
+// FuturesSettlementPosition holds a position's costs and profit at a settlement
+type FuturesSettlementPosition struct {
+	Symbol                 currency.Code `json:"symbol"`
+	ContractCode           string        `json:"contract_code"`
+	Direction              string        `json:"direction"`
+	Volume                 float64       `json:"volume"`
+	CostOpen               float64       `json:"cost_open"`
+	CostHoldPre            float64       `json:"cost_hold_pre"`
+	CostHold               float64       `json:"cost_hold"`
+	SettlementProfitUnreal float64       `json:"settlement_profit_unreal"`
+	SettlementPrice        float64       `json:"settlement_price"`
+	SettlementType         string        `json:"settlement_type"`
 }
 
-// FuturesContractTypeOrderLimit sets opening and closing order limits for an expiry type.
+// FuturesOrderLimitsResponse holds the most contracts an order of a price type can open or close
+type FuturesOrderLimitsResponse struct {
+	OrderPriceType string                    `json:"order_price_type"`
+	SymbolLimits   []FuturesSymbolOrderLimit `json:"list"`
+}
+
+// FuturesSymbolOrderLimit holds the order limits of an underlying's contract types
+type FuturesSymbolOrderLimit struct {
+	Symbol        currency.Code                   `json:"symbol"`
+	ContractTypes []FuturesContractTypeOrderLimit `json:"types"`
+}
+
+// FuturesContractTypeOrderLimit holds the most contracts an order of a contract type can open or close
 type FuturesContractTypeOrderLimit struct {
 	ContractType string `json:"contract_type"`
 	OpenLimit    uint64 `json:"open_limit"`
 	CloseLimit   uint64 `json:"close_limit"`
 }
 
-// FuturesSymbolOrderLimit groups expiry-specific order limits for an underlying symbol.
-type FuturesSymbolOrderLimit struct {
-	Symbol        string                          `json:"symbol"`
-	ContractTypes []FuturesContractTypeOrderLimit `json:"types"`
-}
-
-// FuturesContractOrderLimit groups order limits by price instruction.
-type FuturesContractOrderLimit struct {
-	OrderPriceType string                    `json:"order_price_type"`
-	SymbolLimits   []FuturesSymbolOrderLimit `json:"list"`
-}
-
-// FuturesContractTradingFee lists maker, taker and delivery fees in their settlement currency.
-type FuturesContractTradingFee struct {
-	Symbol        string        `json:"symbol"`
+// FuturesTradingFeeResponse holds an underlying's delivery fee rates
+type FuturesTradingFeeResponse struct {
+	Symbol        currency.Code `json:"symbol"`
+	FeeAsset      currency.Code `json:"fee_asset"`
 	OpenMakerFee  types.Number  `json:"open_maker_fee"`
 	OpenTakerFee  types.Number  `json:"open_taker_fee"`
 	CloseMakerFee types.Number  `json:"close_maker_fee"`
 	CloseTakerFee types.Number  `json:"close_taker_fee"`
 	DeliveryFee   types.Number  `json:"delivery_fee"`
-	FeeAsset      currency.Code `json:"fee_asset"`
 }
 
-// FuturesTransferLimit sets per-transfer and daily limits for moving delivery collateral.
-type FuturesTransferLimit struct {
-	Symbol                 string  `json:"symbol"`
-	MaxTransferIn          float64 `json:"transfer_in_max_each"`
-	MinTransferIn          float64 `json:"transfer_in_min_each"`
-	MaxTransferOut         float64 `json:"transfer_out_max_each"`
-	MinTransferOut         float64 `json:"transfer_out_min_each"`
-	MaxTransferInDaily     float64 `json:"transfer_in_max_daily"`
-	MaxTransferOutDaily    float64 `json:"transfer_out_max_daily"`
-	NetTransferInMaxDaily  float64 `json:"net_transfer_in_max_daily"`
-	NetTransferOutMaxDaily float64 `json:"net_transfer_out_max_daily"`
+// FuturesTransferLimitResponse holds the limits on transfers of an underlying in and out of a delivery account
+type FuturesTransferLimitResponse struct {
+	Symbol                     currency.Code `json:"symbol"`
+	TransferInMaximumEach      float64       `json:"transfer_in_max_each"`
+	TransferInMinimumEach      float64       `json:"transfer_in_min_each"`
+	TransferOutMaximumEach     float64       `json:"transfer_out_max_each"`
+	TransferOutMinimumEach     float64       `json:"transfer_out_min_each"`
+	TransferInMaximumDaily     float64       `json:"transfer_in_max_daily"`
+	TransferOutMaximumDaily    float64       `json:"transfer_out_max_daily"`
+	NetTransferInMaximumDaily  float64       `json:"net_transfer_in_max_daily"`
+	NetTransferOutMaximumDaily float64       `json:"net_transfer_out_max_daily"`
 }
 
-// FuturesContractPositionLimit sets long and short position limits for an expiry type.
+// FuturesPositionLimitResponse holds the largest positions an underlying's contract types allow
+type FuturesPositionLimitResponse struct {
+	Symbol         currency.Code                  `json:"symbol"`
+	ContractLimits []FuturesContractPositionLimit `json:"list"`
+}
+
+// FuturesContractPositionLimit holds the largest long and short positions of a contract type, in contracts
 type FuturesContractPositionLimit struct {
 	ContractType string  `json:"contract_type"`
 	BuyLimit     float64 `json:"buy_limit"`
 	SellLimit    float64 `json:"sell_limit"`
 }
 
-// FuturesPositionLimit groups expiry-specific position limits for an underlying symbol.
-type FuturesPositionLimit struct {
-	Symbol         string                         `json:"symbol"`
-	ContractLimits []FuturesContractPositionLimit `json:"list"`
+// FuturesAssetsAndPositionsResponse holds a delivery account's balance in an underlying and its positions
+type FuturesAssetsAndPositionsResponse struct {
+	FuturesAccountInfoResponse
+	Positions []FuturesPositionResponse `json:"positions"`
 }
 
-// FuturesAssetsAndPositions reports collateral, margin and profit totals for a delivery account.
-type FuturesAssetsAndPositions struct {
-	Symbol            string  `json:"symbol"`
-	MarginBalance     float64 `json:"margin_balance"`
-	MarginPosition    float64 `json:"margin_position"`
-	MarginFrozen      float64 `json:"margin_frozen"`
-	MarginAvailable   float64 `json:"margin_available"`
-	ProfitReal        float64 `json:"profit_real"`
-	ProfitUnreal      float64 `json:"profit_unreal"`
-	RiskRate          float64 `json:"risk_rate"`
-	WithdrawAvailable float64 `json:"withdraw_available"`
+// FuturesTransferRequest holds a transfer between the master account and a sub-account
+type FuturesTransferRequest struct {
+	SubUID uint64
+	Symbol currency.Code
+	Amount float64
+	// Type is master_to_sub or sub_to_master
+	Type          string
+	ClientOrderID string
 }
 
-// FuturesAccountTransfer identifies a transfer between a master account and subaccount.
-type FuturesAccountTransfer struct {
-	OrderID string `json:"order_id"`
+// FuturesTransferResponse holds the order IDs of a transfer
+type FuturesTransferResponse struct {
+	OrderID       string `json:"order_id"`
+	ClientOrderID uint64 `json:"client_order_id"`
 }
 
-// FuturesTransferRecord records a collateral transfer and its participating subaccount.
+// FuturesTransferRecordsRequest holds the filters for transfers between the master account and sub-accounts
+type FuturesTransferRecordsRequest struct {
+	Symbol currency.Code
+	// TransferType is master_to_sub or sub_to_master; empty for both
+	TransferType string
+	// CreateDate is the number of days to look back, from 1 to 90
+	CreateDate uint64
+	PageIndex  uint64
+	PageSize   uint64
+}
+
+// FuturesTransferRecordsResponse holds a page of transfers between the master account and sub-accounts
+type FuturesTransferRecordsResponse struct {
+	TransferRecords []FuturesTransferRecord `json:"transfer_record"`
+	TotalPage       uint64                  `json:"total_page"`
+	CurrentPage     uint64                  `json:"current_page"`
+	TotalSize       uint64                  `json:"total_size"`
+}
+
+// FuturesTransferRecord holds a transfer between the master account and a sub-account
 type FuturesTransferRecord struct {
-	ID             uint64     `json:"id"`
-	Timestamp      types.Time `json:"ts"`
-	Symbol         string     `json:"symbol"`
-	SubUID         uint64     `json:"sub_uid"`
-	SubAccountName string     `json:"sub_account_name"`
-	TransferType   uint64     `json:"transfer_type"`
-	Amount         float64    `json:"amount"`
+	ID             uint64        `json:"id"`
+	Timestamp      types.Time    `json:"ts"`
+	Symbol         currency.Code `json:"symbol"`
+	SubUID         string        `json:"sub_uid"`
+	SubAccountName string        `json:"sub_account_name"`
+	TransferType   uint64        `json:"transfer_type"`
+	Amount         float64       `json:"amount"`
 }
 
-// FuturesTransferRecords is a page of collateral transfers with the server pagination totals.
-type FuturesTransferRecords struct {
-	TransferRecord []FuturesTransferRecord `json:"transfer_record"`
-	TotalPage      uint64                  `json:"total_page"`
-	CurrentPage    uint64                  `json:"current_page"`
-	TotalSize      uint64                  `json:"total_size"`
-}
-
-// FuturesAvailableLeverage lists the leverage levels available for an underlying symbol.
-type FuturesAvailableLeverage struct {
-	Symbol                string `json:"symbol"`
+// FuturesAvailableLeverageResponse holds the leverage rates an underlying's delivery contracts allow
+type FuturesAvailableLeverageResponse struct {
+	Symbol currency.Code `json:"symbol"`
+	// AvailableLeverageRate lists the rates separated by commas
 	AvailableLeverageRate string `json:"available_level_rate"`
 }
 
-// FuturesLeverage reports the leverage selected for an underlying symbol.
-type FuturesLeverage struct {
+// FuturesSwitchLeverageRequest holds the leverage rate to switch an underlying's delivery contracts to
+type FuturesSwitchLeverageRequest struct {
 	Symbol       string `json:"symbol"`
 	LeverageRate uint64 `json:"lever_rate"`
 }
 
-// FuturesOrder identifies an accepted delivery order using exchange and client identifiers.
-type FuturesOrder struct {
+// FuturesSwitchLeverageResponse holds the leverage rate HTX switched an underlying's delivery contracts to
+type FuturesSwitchLeverageResponse struct {
+	Symbol       currency.Code `json:"symbol"`
+	LeverageRate uint64        `json:"lever_rate"`
+}
+
+// FuturesOrderRequest holds a delivery order; ContractCode, or Symbol and ContractType, choose the contract
+type FuturesOrderRequest struct {
+	ContractCode   currency.Pair
+	Symbol         currency.Code
+	ContractType   string
+	ClientOrderID  string
+	Price          float64
+	Volume         float64
+	Direction      string
+	Offset         string
+	LeverageRate   uint64
+	OrderPriceType string
+}
+
+// FuturesOrderResponse holds the IDs of a delivery order HTX accepted
+type FuturesOrderResponse struct {
 	OrderID       uint64 `json:"order_id"`
 	OrderIDString string `json:"order_id_str"`
 	ClientOrderID uint64 `json:"client_order_id"`
 }
 
-// FuturesCancelOrderError identifies an order rejected within a cancellation request.
+// FuturesBatchOrderResponse holds the orders of a delivery batch HTX accepted and those it rejected
+type FuturesBatchOrderResponse struct {
+	Errors  []BatchOrderError   `json:"errors"`
+	Success []BatchOrderSuccess `json:"success"`
+}
+
+// FuturesCancelOrderResponse holds the orders a cancellation cancelled and those it failed to
+type FuturesCancelOrderResponse struct {
+	Errors []FuturesCancelOrderError `json:"errors"`
+	// Successes lists the IDs of the orders cancelled, separated by commas
+	Successes string `json:"successes"`
+}
+
+// FuturesCancelOrderError holds an order a cancellation failed to cancel
 type FuturesCancelOrderError struct {
 	OrderID      uint64 `json:"order_id,string"`
 	ErrorCode    uint64 `json:"err_code"`
 	ErrorMessage string `json:"err_msg"`
 }
 
-// FuturesCancelOrder retains successful identifiers and individual failures from a cancellation request.
-type FuturesCancelOrder struct {
-	Errors    []FuturesCancelOrderError `json:"errors"`
-	Successes string                    `json:"successes"`
+// FuturesCancelAllOrdersRequest holds the filters for cancelling an underlying's delivery orders
+type FuturesCancelAllOrdersRequest struct {
+	Symbol       currency.Code
+	ContractCode currency.Pair
+	ContractType string
+	Direction    string
+	Offset       string
 }
 
-// FuturesOrderInfo combines delivery order state with its execution and fee totals.
-type FuturesOrderInfo struct {
-	ClientOrderID     uint64        `json:"client_order_id"`
-	ContractCode      string        `json:"contract_code"`
+// FuturesFlashCloseOrderRequest holds an order closing a delivery position at the best prices available
+type FuturesFlashCloseOrderRequest struct {
+	ContractCode   currency.Pair
+	Symbol         currency.Code
+	ContractType   string
+	Direction      string
+	Volume         float64
+	ClientOrderID  string
+	OrderPriceType string
+}
+
+// FuturesOrderInfoResponse holds a delivery order
+type FuturesOrderInfoResponse struct {
+	Symbol            currency.Code `json:"symbol"`
 	ContractType      string        `json:"contract_type"`
-	CreatedAt         types.Time    `json:"created_at"`
-	CanceledAt        types.Time    `json:"canceled_at"`
+	ContractCode      string        `json:"contract_code"`
+	Volume            float64       `json:"volume"`
+	Price             float64       `json:"price"`
+	OrderPriceType    string        `json:"order_price_type"`
+	OrderType         uint64        `json:"order_type"`
 	Direction         string        `json:"direction"`
-	Fee               float64       `json:"fee"`
-	FeeAsset          currency.Code `json:"fee_asset"`
-	LeverageRate      uint64        `json:"lever_rate"`
-	MarginFrozen      float64       `json:"margin_frozen"`
 	Offset            string        `json:"offset"`
+	LeverageRate      uint64        `json:"lever_rate"`
 	OrderID           uint64        `json:"order_id"`
 	OrderIDString     string        `json:"order_id_str"`
-	OrderPriceType    string        `json:"order_price_type"`
-	OrderSource       string        `json:"order_source"`
-	OrderType         uint64        `json:"order_type"`
-	Price             float64       `json:"price"`
-	Profit            float64       `json:"profit"`
-	Status            uint64        `json:"status"`
-	Symbol            string        `json:"symbol"`
-	TradeAveragePrice float64       `json:"trade_avg_price"`
-	TradeTurnover     float64       `json:"trade_turnover"`
+	ClientOrderID     uint64        `json:"client_order_id"`
+	CreatedAt         types.Time    `json:"created_at"`
+	CanceledAt        types.Time    `json:"canceled_at"`
+	UpdateTime        types.Time    `json:"update_time"`
 	TradeVolume       float64       `json:"trade_volume"`
-	Volume            float64       `json:"volume"`
+	TradeTurnover     float64       `json:"trade_turnover"`
+	Fee               float64       `json:"fee"`
+	TradeAveragePrice float64       `json:"trade_avg_price"`
+	MarginFrozen      float64       `json:"margin_frozen"`
+	Profit            float64       `json:"profit"`
+	RealProfit        float64       `json:"real_profit"`
+	Status            uint64        `json:"status"`
+	OrderSource       string        `json:"order_source"`
+	FeeAsset          currency.Code `json:"fee_asset"`
 	LiquidationType   types.Number  `json:"liquidation_type"`
+	IsTPSL            types.Boolean `json:"is_tpsl"`
+	CanceledSource    string        `json:"canceled_source"`
+	SelfMatchPrevent  uint64        `json:"self_match_prevent"`
 }
 
-// FuturesOrderTrade records an individual fill and its fee within a delivery order.
-type FuturesOrderTrade struct {
-	ID            string     `json:"id"`
-	TradeID       uint64     `json:"trade_id"`
-	TradeVolume   float64    `json:"trade_volume"`
-	TradePrice    float64    `json:"trade_price"`
-	TradeFee      float64    `json:"trade_fee"`
-	TradeTurnover float64    `json:"trade_turnover"`
-	Role          string     `json:"role"`
-	CreatedAt     types.Time `json:"created_at"`
+// FuturesOrderDetailsRequest holds the filters for a delivery order's details and fills
+type FuturesOrderDetailsRequest struct {
+	Symbol    currency.Code
+	OrderID   uint64
+	CreatedAt time.Time
+	// OrderType names the order type: quotation, cancelledOrder, forcedLiquidation or deliveryOrder
+	OrderType string
+	PageIndex uint64
+	PageSize  uint64
 }
 
-// FuturesOrderDetails combines a delivery order with its individual fills and pagination totals.
-type FuturesOrderDetails struct {
-	Symbol            string              `json:"symbol"`
+// FuturesOrderDetailsResponse holds a delivery order and a page of its fills
+type FuturesOrderDetailsResponse struct {
+	Symbol            currency.Code       `json:"symbol"`
 	ContractType      string              `json:"contract_type"`
 	ContractCode      string              `json:"contract_code"`
-	Volume            float64             `json:"volume"`
-	Price             float64             `json:"price"`
-	OrderPriceType    string              `json:"order_price_type"`
+	LeverageRate      uint64              `json:"lever_rate"`
 	Direction         string              `json:"direction"`
 	Offset            string              `json:"offset"`
-	LeverageRate      uint64              `json:"lever_rate"`
-	MarginFrozen      float64             `json:"margin_frozen"`
-	Profit            float64             `json:"profit"`
-	OrderSource       string              `json:"order_source"`
-	OrderID           uint64              `json:"order_id"`
-	OrderIDString     string              `json:"order_id_str"`
-	ClientOrderID     uint64              `json:"client_order_id"`
-	OrderType         uint64              `json:"order_type"`
-	Status            uint64              `json:"status"`
-	TradeVolume       float64             `json:"trade_volume"`
-	TradeTurnover     float64             `json:"trade_turnover"`
-	TradeAveragePrice float64             `json:"trade_avg_price"`
-	Fee               float64             `json:"fee"`
+	Volume            float64             `json:"volume"`
+	Price             float64             `json:"price"`
 	CreatedAt         types.Time          `json:"created_at"`
 	CanceledAt        types.Time          `json:"canceled_at"`
+	OrderSource       string              `json:"order_source"`
+	OrderPriceType    string              `json:"order_price_type"`
+	MarginFrozen      float64             `json:"margin_frozen"`
+	Profit            float64             `json:"profit"`
+	RealProfit        float64             `json:"real_profit"`
+	CanceledSource    string              `json:"canceled_source"`
+	TotalPage         uint64              `json:"total_page"`
+	CurrentPage       uint64              `json:"current_page"`
+	TotalSize         uint64              `json:"total_size"`
+	InstrumentPrice   float64             `json:"instrument_price"`
 	FinalInterest     float64             `json:"final_interest"`
 	AdjustValue       float64             `json:"adjust_value"`
 	FeeAsset          currency.Code       `json:"fee_asset"`
+	LiquidationType   types.Number        `json:"liquidation_type"`
+	OrderID           uint64              `json:"order_id"`
+	OrderIDString     string              `json:"order_id_str"`
+	ClientOrderID     uint64              `json:"client_order_id"`
+	TradeVolume       float64             `json:"trade_volume"`
+	TradeTurnover     float64             `json:"trade_turnover"`
+	Fee               float64             `json:"fee"`
+	TradeAveragePrice float64             `json:"trade_avg_price"`
+	Status            uint64              `json:"status"`
+	OrderType         types.Number        `json:"order_type"`
+	IsTPSL            types.Boolean       `json:"is_tpsl"`
+	SelfMatchPrevent  uint64              `json:"self_match_prevent"`
 	Trades            []FuturesOrderTrade `json:"trades"`
-	TotalPage         uint64              `json:"total_page"`
-	TotalSize         uint64              `json:"total_size"`
-	CurrentPage       uint64              `json:"current_page"`
 }
 
-// FuturesOpenOrder describes an unfilled or partially filled delivery order.
-type FuturesOpenOrder struct {
-	Symbol            string        `json:"symbol"`
-	ContractType      string        `json:"contract_type"`
-	ContractCode      string        `json:"contract_code"`
-	Volume            float64       `json:"volume"`
-	Price             float64       `json:"price"`
-	OrderPriceType    string        `json:"order_price_type"`
-	OrderType         uint64        `json:"order_type"`
-	Direction         string        `json:"direction"`
-	Offset            string        `json:"offset"`
-	LeverageRate      uint64        `json:"lever_rate"`
-	OrderID           uint64        `json:"order_id"`
-	OrderIDString     string        `json:"order_id_str"`
-	ClientOrderID     uint64        `json:"client_order_id"`
-	OrderSource       string        `json:"order_source"`
-	CreatedAt         types.Time    `json:"created_at"`
-	TradeVolume       float64       `json:"trade_volume"`
-	Fee               float64       `json:"fee"`
-	TradeAveragePrice float64       `json:"trade_avg_price"`
-	MarginFrozen      float64       `json:"margin_frozen"`
-	Profit            float64       `json:"profit"`
-	Status            uint64        `json:"status"`
-	FeeAsset          currency.Code `json:"fee_asset"`
+// FuturesOrderTrade holds a fill of a delivery order
+type FuturesOrderTrade struct {
+	ID            string     `json:"id"`
+	TradeID       uint64     `json:"trade_id"`
+	TradePrice    float64    `json:"trade_price"`
+	TradeVolume   float64    `json:"trade_volume"`
+	TradeTurnover float64    `json:"trade_turnover"`
+	TradeFee      float64    `json:"trade_fee"`
+	Role          string     `json:"role"`
+	CreatedAt     types.Time `json:"created_at"`
+	RealProfit    float64    `json:"real_profit"`
+	Profit        float64    `json:"profit"`
 }
 
-// FuturesOpenOrders is a page of unfilled or partially filled delivery orders.
-type FuturesOpenOrders struct {
-	Orders      []FuturesOpenOrder `json:"orders"`
-	TotalPage   uint64             `json:"total_page"`
-	CurrentPage uint64             `json:"current_page"`
-	TotalSize   uint64             `json:"total_size"`
+// FuturesOpenOrdersResponse holds a page of an account's open delivery orders
+type FuturesOpenOrdersResponse struct {
+	Orders      []FuturesOrderInfoResponse `json:"orders"`
+	TotalPage   uint64                     `json:"total_page"`
+	CurrentPage uint64                     `json:"current_page"`
+	TotalSize   uint64                     `json:"total_size"`
 }
 
-// FuturesTriggerOrder identifies an accepted trigger order before it creates a regular order.
-type FuturesTriggerOrder struct {
+// FuturesOrderHistoryRequest holds the filters for an account's delivery order history
+type FuturesOrderHistoryRequest struct {
+	Symbol       currency.Code
+	ContractCode currency.Pair
+	// TradeType names the trade type, such as all, openLong or closeShort
+	TradeType string
+	// Type is all, for every order, or finishedStatus, for finished orders only
+	Type string
+	// OrderType names the order type, such as limit or opponent; empty for every type
+	OrderType string
+	// Statuses holds the order statuses to return; empty for every status
+	Statuses  []order.Status
+	StartTime time.Time
+	EndTime   time.Time
+	Direction string
+	FromID    uint64
+	Limit     uint64
+}
+
+// FuturesOrderHistoryResponse holds a delivery order from the account's order history
+type FuturesOrderHistoryResponse struct {
+	QueryID           uint64               `json:"query_id"`
+	OrderID           uint64               `json:"order_id"`
+	OrderIDString     string               `json:"order_id_str"`
+	Symbol            currency.Code        `json:"symbol"`
+	ContractCode      string               `json:"contract_code"`
+	ContractType      string               `json:"contract_type"`
+	LeverageRate      uint64               `json:"lever_rate"`
+	Direction         string               `json:"direction"`
+	Offset            string               `json:"offset"`
+	Volume            float64              `json:"volume"`
+	Price             float64              `json:"price"`
+	CreateDate        types.Time           `json:"create_date"`
+	UpdateTime        types.Time           `json:"update_time"`
+	OrderSource       string               `json:"order_source"`
+	OrderPriceType    LegacyOrderPriceType `json:"order_price_type"`
+	MarginFrozen      float64              `json:"margin_frozen"`
+	Profit            float64              `json:"profit"`
+	RealProfit        float64              `json:"real_profit"`
+	TradeVolume       float64              `json:"trade_volume"`
+	TradeTurnover     float64              `json:"trade_turnover"`
+	Fee               float64              `json:"fee"`
+	TradeAveragePrice float64              `json:"trade_avg_price"`
+	Status            uint64               `json:"status"`
+	OrderType         uint64               `json:"order_type"`
+	FeeAsset          currency.Code        `json:"fee_asset"`
+	LiquidationType   types.Number         `json:"liquidation_type"`
+	IsTPSL            types.Boolean        `json:"is_tpsl"`
+	CanceledSource    string               `json:"canceled_source"`
+	SelfMatchPrevent  uint64               `json:"self_match_prevent"`
+}
+
+// FuturesTradeHistoryRequest holds the filters for an account's delivery fills
+type FuturesTradeHistoryRequest struct {
+	Symbol       currency.Code
+	ContractCode currency.Pair
+	// TradeType names the trade type, such as all, openLong or closeShort
+	TradeType string
+	StartTime time.Time
+	EndTime   time.Time
+	Direction string
+	FromID    uint64
+	Limit     uint64
+}
+
+// FuturesTradeHistoryResponse holds a delivery fill from the account's trade history
+type FuturesTradeHistoryResponse struct {
+	QueryID          uint64        `json:"query_id"`
+	ID               string        `json:"id"`
+	MatchID          uint64        `json:"match_id"`
+	OrderID          uint64        `json:"order_id"`
+	OrderIDString    string        `json:"order_id_str"`
+	Symbol           currency.Code `json:"symbol"`
+	ContractType     string        `json:"contract_type"`
+	ContractCode     string        `json:"contract_code"`
+	Direction        string        `json:"direction"`
+	Offset           string        `json:"offset"`
+	TradeVolume      float64       `json:"trade_volume"`
+	TradePrice       float64       `json:"trade_price"`
+	TradeTurnover    float64       `json:"trade_turnover"`
+	CreateDate       types.Time    `json:"create_date"`
+	OffsetProfitLoss float64       `json:"offset_profitloss"`
+	TradeFee         float64       `json:"trade_fee"`
+	Role             string        `json:"role"`
+	RealProfit       float64       `json:"real_profit"`
+	FeeAsset         currency.Code `json:"fee_asset"`
+	OrderSource      string        `json:"order_source"`
+}
+
+// FuturesTriggerOrderRequest holds a delivery trigger order; ContractCode, or Symbol and ContractType, choose the
+// contract
+type FuturesTriggerOrderRequest struct {
+	ContractCode currency.Pair
+	Symbol       currency.Code
+	ContractType string
+	// TriggerType is greaterOrEqual or smallerOrEqual
+	TriggerType    string
+	TriggerPrice   float64
+	OrderPrice     float64
+	OrderPriceType string
+	Volume         float64
+	Direction      string
+	Offset         string
+	LeverageRate   uint64
+}
+
+// FuturesTriggerOrderResponse holds the IDs of a delivery trigger order HTX accepted
+type FuturesTriggerOrderResponse struct {
 	OrderID       uint64 `json:"order_id"`
 	OrderIDString string `json:"order_id_str"`
 }
 
-// FuturesOpenTriggerOrder describes a trigger order still awaiting its price condition.
-type FuturesOpenTriggerOrder struct {
-	Symbol         string     `json:"symbol"`
-	ContractCode   string     `json:"contract_code"`
-	ContractType   string     `json:"contract_type"`
-	TriggerType    string     `json:"trigger_type"`
-	Volume         float64    `json:"volume"`
-	OrderType      uint64     `json:"order_type"`
-	Direction      string     `json:"direction"`
-	Offset         string     `json:"offset"`
-	LeverageRate   uint64     `json:"lever_rate"`
-	OrderID        uint64     `json:"order_id"`
-	OrderIDString  string     `json:"order_id_str"`
-	OrderSource    string     `json:"order_source"`
-	TriggerPrice   float64    `json:"trigger_price"`
-	OrderPrice     float64    `json:"order_price"`
-	CreatedAt      types.Time `json:"created_at"`
-	OrderPriceType string     `json:"order_price_type"`
-	Status         uint64     `json:"status"`
+// FuturesTriggerOpenOrdersRequest holds the filters for an underlying's open delivery trigger orders
+type FuturesTriggerOpenOrdersRequest struct {
+	Symbol       currency.Code
+	ContractCode currency.Pair
+	// TradeType names the trade type, such as all, openLong or closeShort; empty for every type
+	TradeType string
+	PageIndex uint64
+	PageSize  uint64
 }
 
-// FuturesTriggerOpenOrders is a page of trigger orders still awaiting their price conditions.
-type FuturesTriggerOpenOrders struct {
-	Orders      []FuturesOpenTriggerOrder `json:"orders"`
+// FuturesTriggerOpenOrdersResponse holds a page of an account's open delivery trigger orders
+type FuturesTriggerOpenOrdersResponse struct {
+	Orders      []FuturesTriggerOpenOrder `json:"orders"`
 	TotalPage   uint64                    `json:"total_page"`
 	CurrentPage uint64                    `json:"current_page"`
 	TotalSize   uint64                    `json:"total_size"`
 }
 
-// FuturesTriggerOrderHistoryEntry records a trigger lifecycle and any resulting order or failure.
-type FuturesTriggerOrderHistoryEntry struct {
-	Symbol          string     `json:"symbol"`
-	ContractCode    string     `json:"contract_code"`
-	ContractType    string     `json:"contract_type"`
-	TriggerType     string     `json:"trigger_type"`
-	Volume          float64    `json:"volume"`
-	OrderType       uint64     `json:"order_type"`
-	Direction       string     `json:"direction"`
-	Offset          string     `json:"offset"`
-	LeverageRate    uint64     `json:"lever_rate"`
-	OrderID         uint64     `json:"order_id"`
-	OrderIDString   string     `json:"order_id_str"`
+// FuturesTriggerOpenOrder holds a delivery trigger order waiting for its trigger price
+type FuturesTriggerOpenOrder struct {
+	Symbol         currency.Code `json:"symbol"`
+	ContractCode   string        `json:"contract_code"`
+	ContractType   string        `json:"contract_type"`
+	TriggerType    string        `json:"trigger_type"`
+	Volume         float64       `json:"volume"`
+	OrderType      uint64        `json:"order_type"`
+	Direction      string        `json:"direction"`
+	Offset         string        `json:"offset"`
+	LeverageRate   uint64        `json:"lever_rate"`
+	OrderID        uint64        `json:"order_id"`
+	OrderIDString  string        `json:"order_id_str"`
+	OrderSource    string        `json:"order_source"`
+	TriggerPrice   float64       `json:"trigger_price"`
+	OrderPrice     float64       `json:"order_price"`
+	CreatedAt      types.Time    `json:"created_at"`
+	OrderPriceType string        `json:"order_price_type"`
+	Status         uint64        `json:"status"`
+}
+
+// FuturesTriggerOrderHistoryRequest holds the filters for an underlying's finished delivery trigger orders
+type FuturesTriggerOrderHistoryRequest struct {
+	Symbol       currency.Code
+	ContractCode currency.Pair
+	// TradeType names the trade type, such as all, openLong or closeShort
+	TradeType string
+	// Status is all, success, failed or cancelled
+	Status string
+	// CreateDate is the number of days to look back, from 1 to 90
+	CreateDate uint64
+	PageIndex  uint64
+	PageSize   uint64
+}
+
+// FuturesTriggerOrderHistoryResponse holds a page of an account's finished delivery trigger orders
+type FuturesTriggerOrderHistoryResponse struct {
+	Orders      []FuturesTriggerHistoryOrder `json:"orders"`
+	TotalPage   uint64                       `json:"total_page"`
+	CurrentPage uint64                       `json:"current_page"`
+	TotalSize   uint64                       `json:"total_size"`
+}
+
+// FuturesTriggerHistoryOrder holds a finished delivery trigger order and the order it placed
+type FuturesTriggerHistoryOrder struct {
+	Symbol        currency.Code `json:"symbol"`
+	ContractCode  string        `json:"contract_code"`
+	ContractType  string        `json:"contract_type"`
+	TriggerType   string        `json:"trigger_type"`
+	Volume        float64       `json:"volume"`
+	OrderType     uint64        `json:"order_type"`
+	Direction     string        `json:"direction"`
+	Offset        string        `json:"offset"`
+	LeverageRate  uint64        `json:"lever_rate"`
+	OrderID       uint64        `json:"order_id"`
+	OrderIDString string        `json:"order_id_str"`
+	// RelationOrderID is the ID of the order the trigger placed, or -1 before it triggers
 	RelationOrderID string     `json:"relation_order_id"`
 	OrderPriceType  string     `json:"order_price_type"`
-	Status          string     `json:"status"`
+	Status          uint64     `json:"status"`
 	OrderSource     string     `json:"order_source"`
 	TriggerPrice    float64    `json:"trigger_price"`
 	TriggeredPrice  float64    `json:"triggered_price"`
@@ -1036,32 +863,25 @@ type FuturesTriggerOrderHistoryEntry struct {
 	CreatedAt       types.Time `json:"created_at"`
 	TriggeredAt     types.Time `json:"triggered_at"`
 	OrderInsertAt   types.Time `json:"order_insert_at"`
-	CancelledAt     types.Time `json:"canceled_at"`
+	CanceledAt      types.Time `json:"canceled_at"`
+	UpdateTime      types.Time `json:"update_time"`
 	FailCode        uint64     `json:"fail_code"`
 	FailReason      string     `json:"fail_reason"`
 }
 
-// FuturesTriggerOrderHistory is a page of completed or cancelled trigger orders.
-type FuturesTriggerOrderHistory struct {
-	Orders      []FuturesTriggerOrderHistoryEntry `json:"orders"`
-	TotalPage   uint64                            `json:"total_page"`
-	CurrentPage uint64                            `json:"current_page"`
-	TotalSize   uint64                            `json:"total_size"`
-}
-
-// futuresV3Response decodes both current arrays and older paginated responses.
+// futuresV3Response decodes a V3 history reply whose records are an array or, from older endpoints, a page object
 type futuresV3Response[T, P any] struct {
 	Records   futuresV3Records[T, P] `json:"data"`
 	Timestamp types.Time             `json:"ts"`
 }
 
-// futuresV3Records selects a concrete response type for the documented API generation.
+// futuresV3Records decodes V3 history records as an array or as a page object
 type futuresV3Records[T, P any] struct {
 	Array *[]T
 	Page  *P
 }
 
-// UnmarshalJSON accepts empty V3 results, record arrays and older page objects.
+// UnmarshalJSON accepts empty V3 results, record arrays and older page objects
 func (r *futuresV3Records[T, P]) UnmarshalJSON(payload []byte) error {
 	if isEmptyHTXData(payload) {
 		return nil
@@ -1070,4 +890,14 @@ func (r *futuresV3Records[T, P]) UnmarshalJSON(payload []byte) error {
 		return json.Unmarshal(payload, r.Array)
 	}
 	return json.Unmarshal(payload, r.Page)
+}
+
+// unmarshalV3FuturesResponse decodes a V3 history reply into its array or page form and its timestamp
+func unmarshalV3FuturesResponse[T, P any](data []byte, timestamp *types.Time, arrayResponse *[]T, legacyResponse *P) error {
+	response := futuresV3Response[T, P]{Records: futuresV3Records[T, P]{Array: arrayResponse, Page: legacyResponse}}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return err
+	}
+	*timestamp = response.Timestamp
+	return nil
 }

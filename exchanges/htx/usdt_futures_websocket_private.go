@@ -51,16 +51,16 @@ func (e *Exchange) wsHandleUSDTMarginedPrivateMessage(ctx context.Context, sub *
 		if err := json.Unmarshal(raw, response); err != nil {
 			return err
 		}
-		changes := make([]accounts.Change, 0, len(response.Balance.CurrencyBalances))
-		for i := range response.Balance.CurrencyBalances {
-			free := v5FreeMargin(&response.Balance.CurrencyBalances[i])
+		changes := make([]accounts.Change, 0, len(response.Balance.Details))
+		for i := range response.Balance.Details {
+			free := v5FreeMargin(&response.Balance.Details[i])
 			changes = append(changes, accounts.Change{
 				AssetType: sub.Asset,
 				Balance: accounts.Balance{
-					Currency:  response.Balance.CurrencyBalances[i].Currency,
-					Total:     (response.Balance.CurrencyBalances[i].Equity.Float64() + response.Balance.CurrencyBalances[i].IsolatedEquity.Float64()),
+					Currency:  response.Balance.Details[i].Currency,
+					Total:     (response.Balance.Details[i].Equity.Float64() + response.Balance.Details[i].IsolatedEquity.Float64()),
 					Free:      free,
-					Hold:      (response.Balance.CurrencyBalances[i].Equity.Float64() + response.Balance.CurrencyBalances[i].IsolatedEquity.Float64()) - free,
+					Hold:      (response.Balance.Details[i].Equity.Float64() + response.Balance.Details[i].IsolatedEquity.Float64()) - free,
 					UpdatedAt: response.Timestamp.Time(),
 				},
 			})
@@ -80,10 +80,11 @@ func (e *Exchange) wsHandleUSDTMarginedPrivateMessage(ctx context.Context, sub *
 			if contractCode == "" {
 				contractCode = response.ContractCode
 			}
-			match.V5WebsocketOrder.TradeVolume = match.TotalTradeVolume
-			match.V5WebsocketOrder.TradeAveragePrice = match.TradePrice
-			match.V5WebsocketOrder.UpdatedTime = match.MatchTime
-			if err := e.sendV5WSOrderUpdate(ctx, sub, contractCode, &match.V5WebsocketOrder); err != nil {
+			detail, err := e.v5WebsocketMatchDetail(sub, contractCode, match)
+			if err != nil {
+				return err
+			}
+			if err := e.Websocket.DataHandler.Send(ctx, detail); err != nil {
 				return err
 			}
 		}
@@ -101,7 +102,43 @@ func (e *Exchange) wsHandleUSDTMarginedPrivateMessage(ctx context.Context, sub *
 
 // sendV5WSOrderUpdate converts each V5 order-notification variant into the canonical order type.
 func (e *Exchange) sendV5WSOrderUpdate(ctx context.Context, sub *subscription.Subscription, contractCode string, data *V5WebsocketOrder) error {
-	detail, err := e.formatV5OrderDetail(&V5Order{
+	detail, err := e.v5WebsocketOrderDetail(sub, contractCode, data)
+	if err != nil {
+		return err
+	}
+	return e.Websocket.DataHandler.Send(ctx, detail)
+}
+
+// v5WebsocketMatchDetail converts a match push into its order's update carrying the match; trade_price and
+// trade_turnover describe the match alone, so they are the order's average price and cost only when the match is its
+// sole fill
+func (e *Exchange) v5WebsocketMatchDetail(sub *subscription.Subscription, contractCode string, match *V5WebsocketMatchOrder) (*order.Detail, error) {
+	data := match.V5WebsocketOrder
+	data.TradeVolume, data.TradeAveragePrice, data.UpdatedTime = match.TotalTradeVolume, match.TradePrice, match.MatchTime
+	detail, err := e.v5WebsocketOrderDetail(sub, contractCode, &data)
+	if err != nil {
+		return nil, err
+	}
+	if match.TradeVolume.Float64() != match.TotalTradeVolume.Float64() {
+		detail.AverageExecutedPrice, detail.Cost = 0, 0
+	}
+	detail.Trades = []order.TradeHistory{{
+		Price:     match.TradePrice.Float64(),
+		Amount:    match.TradeVolume.Float64(),
+		Exchange:  e.Name,
+		TID:       match.TradeID,
+		Type:      detail.Type,
+		Side:      detail.Side,
+		Timestamp: match.MatchTime.Time(),
+		IsMaker:   match.Role == "maker",
+		Total:     match.TradeTurnover.Float64(),
+	}}
+	return detail, nil
+}
+
+// v5WebsocketOrderDetail converts a V5 order push into the canonical order type
+func (e *Exchange) v5WebsocketOrderDetail(sub *subscription.Subscription, contractCode string, data *V5WebsocketOrder) (*order.Detail, error) {
+	detail, err := e.formatV5OrderDetail(&V5OrderResponse{
 		ContractCode:      contractCode,
 		Side:              data.Side,
 		PositionSide:      data.PositionSide,
@@ -124,9 +161,9 @@ func (e *Exchange) sendV5WSOrderUpdate(ctx context.Context, sub *subscription.Su
 		UpdatedTime:       data.UpdatedTime,
 	}, sub.Asset)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return e.Websocket.DataHandler.Send(ctx, &detail)
+	return &detail, nil
 }
 
 // WebsocketPlaceV5Order places an order through the dedicated V5 trade connection.

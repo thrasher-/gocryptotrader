@@ -41,10 +41,7 @@ func TestV5WebsocketRateLimitUnmarshalJSON(t *testing.T) {
 				assert.Equal(t, V5WebsocketRateLimit{}, state, "null should clear state")
 				return
 			}
-			assert.Equal(t, types.Number(24), state.Limit)
-			assert.Equal(t, types.Number(3000), state.Interval)
-			assert.Equal(t, types.Number(19), state.Remaining)
-			assert.Equal(t, time.UnixMilli(1772779491561), state.Reset.Time())
+			assert.Equal(t, documentedRateLimit, state, "rate limit should decode every field")
 			var response V5WebsocketOrderResponse
 			require.NoError(t, json.Unmarshal([]byte(`{"rate_limit":`+tc.raw+`}`), &response), "embedded trade response must decode")
 			assert.Equal(t, state, response.RateLimit, "embedded rate limit should match standalone state")
@@ -154,7 +151,7 @@ func TestV5WebsocketAlgoOrderUpdate(t *testing.T) {
 	assert.Equal(t, "1457768739645739008", algo.AlgoID, "algo identifier should retain its precision")
 	assert.Equal(t, "ETH-USDT", algo.ContractCode, "algo contract should decode")
 	assert.Equal(t, "trailing_stop", algo.Type, "algo type should decode")
-	assert.Equal(t, types.Number(100500), algo.ActivationPrice, "activation price should decode")
+	assert.Equal(t, types.Number(100500), algo.ActivePrice, "activation price should decode")
 	assert.Equal(t, types.Number(0.05), algo.CallbackRate, "callback rate should decode")
 	assert.True(t, algo.ReduceOnly.Bool(), "reduce-only flag should decode")
 	assert.Equal(t, time.UnixMilli(1767600751565), algo.CreatedTime.Time(), "quoted timestamp should retain milliseconds")

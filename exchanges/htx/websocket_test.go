@@ -1,10 +1,16 @@
 package htx
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,68 +20,276 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
+	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	testsubs "github.com/thrasher-corp/gocryptotrader/internal/testing/subscriptions"
 	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 )
 
-func TestStringToOrderSide(t *testing.T) {
-	t.Parallel()
-	type TestCases struct {
-		Case   string
-		Result order.Side
+// websocketEndpoints are the endpoints of HTX's websocket connections
+var websocketEndpoints = []exchange.URL{
+	exchange.WebsocketSpot, exchange.WebsocketPrivate,
+	exchange.WebsocketFutures, exchange.WebsocketFuturesPrivate,
+	exchange.WebsocketCoinMargined, exchange.WebsocketCoinMarginedPrivate,
+	exchange.WebsocketUSDTMargined, exchange.WebsocketUSDTMarginedPrivate,
+	exchange.WebsocketTrade,
+}
+
+// setupWebsocketTestExchange sets an exchange up from its test config as testexch.Setup does, with authenticated
+// websocket support when creds are set, which the trade connection needs when it is set up, and each websocket
+// endpoint's URL rewritten by rewrite when it is given
+func setupWebsocketTestExchange(ex *Exchange, creds *accounts.Credentials, rewrite func(endpoint string) (string, error)) error {
+	if err := testexch.Setup(ex); err != nil {
+		return err
 	}
-	testCases := []TestCases{
-		{Case: "buy-limit", Result: order.Buy},
-		{Case: "sell-limit", Result: order.Sell},
-		{Case: "woah-nelly", Result: order.UnknownSide},
+	authenticated := creds != nil && creds.Key != "" && creds.Secret != ""
+	cfg := ex.Config
+	cfg.API.AuthenticatedSupport = authenticated
+	cfg.API.AuthenticatedWebsocketSupport = authenticated
+	// Setup can run only once on a manager, and adds the connections with the URLs it finds
+	ex.SetDefaults()
+	ex.Websocket = sharedtestvalues.NewTestWebsocket()
+	ex.Accounts = accounts.MustNewAccounts(ex)
+	if rewrite != nil {
+		for _, endpoint := range websocketEndpoints {
+			u, err := ex.API.Endpoints.GetURL(endpoint)
+			if err != nil {
+				return err
+			}
+			if u, err = rewrite(u); err != nil {
+				return err
+			}
+			if err := ex.API.Endpoints.SetRunningURL(endpoint.String(), u); err != nil {
+				return err
+			}
+			// Setup applies the config's endpoints over the running ones
+			if _, ok := cfg.API.Endpoints[endpoint.String()]; ok {
+				cfg.API.Endpoints[endpoint.String()] = u
+			}
+		}
 	}
-	for i := range testCases {
-		result, _ := stringToOrderSide(testCases[i].Case)
-		if result != testCases[i].Result {
-			t.Errorf("Expected: %v, received: %v", testCases[i].Result, result)
+	if err := ex.Setup(cfg); err != nil {
+		return err
+	}
+	if authenticated {
+		setTestCredentials(ex, creds)
+	}
+	return nil
+}
+
+// websocketPath returns the path of a websocket endpoint's URL
+func websocketPath(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return ""
+	}
+	return u.Path
+}
+
+// connectWebsocketTestExchange connects an exchange's websocket with subs subscribed, or none
+func connectWebsocketTestExchange(t *testing.T, ex *Exchange, subs subscription.List) {
+	t.Helper()
+	require.NoError(t, dialWebsocketTestExchange(t, ex, subs), "Connect must not error")
+}
+
+// dialWebsocketTestExchange connects an exchange's websocket as connectWebsocketTestExchange does, returning Connect's
+// error. What it relays is recorded until the test ends, and its websocket is then disabled and shut down, so that its
+// connection monitor does not redial
+func dialWebsocketTestExchange(t *testing.T, ex *Exchange, subs subscription.List) error {
+	t.Helper()
+	ex.Features.Subscriptions = subs
+	ex.Websocket.SetCanUseAuthenticatedEndpoints(ex.API.AuthenticatedWebsocketSupport)
+	startRelayRecorder(t, ex)
+	t.Cleanup(func() { stopWebsocketTestExchange(t, ex) })
+	return ex.Websocket.Connect(t.Context())
+}
+
+// stopWebsocketTestExchange disables an exchange's websocket, so its connection monitor stops, then shuts it down
+func stopWebsocketTestExchange(t *testing.T, ex *Exchange) {
+	t.Helper()
+	if ex.Websocket.IsEnabled() {
+		assert.NoError(t, ex.Websocket.Disable(), "Disable should not error")
+	}
+	if err := ex.Websocket.Shutdown(); err != nil {
+		assert.ErrorIs(t, err, websocket.ErrNotConnected, "Shutdown should only fail when the connection monitor has shut the connection down first")
+	}
+}
+
+// relayRecorder keeps what a connected exchange relays, draining its data handler from before it connects, as a live
+// feed fills the handler's buffer in seconds
+type relayRecorder struct {
+	mu       sync.Mutex
+	payloads []any
+}
+
+// relayRecorders holds each connected test exchange's recorder
+var relayRecorders sync.Map
+
+// startRelayRecorder records what an exchange relays until the test ends
+func startRelayRecorder(t *testing.T, ex *Exchange) {
+	t.Helper()
+	r := new(relayRecorder)
+	relayRecorders.Store(ex, r)
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case p := <-ex.Websocket.DataHandler.C:
+				r.mu.Lock()
+				r.payloads = append(r.payloads, p.Data)
+				r.mu.Unlock()
+			case <-done:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		<-stopped
+		relayRecorders.Delete(ex)
+	})
+}
+
+// relayed returns what a connected exchange has relayed, in order
+func relayed(t *testing.T, ex *Exchange) []any {
+	t.Helper()
+	stored, ok := relayRecorders.Load(ex)
+	require.True(t, ok, "the exchange must be connected with a relay recorder")
+	r, ok := stored.(*relayRecorder)
+	require.True(t, ok, "the relay recorder must be stored")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.payloads)
+}
+
+// relayedErrors returns the errors a connected exchange has relayed, in order
+func relayedErrors(t *testing.T, ex *Exchange) []error {
+	t.Helper()
+	var errs []error
+	for _, p := range relayed(t, ex) {
+		if err, ok := p.(error); ok {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// relayedPayloads drains what an exchange that is not connected has relayed so far
+func relayedPayloads(ex *Exchange) []any {
+	var got []any
+	for {
+		select {
+		case p := <-ex.Websocket.DataHandler.C:
+			got = append(got, p.Data)
+		default:
+			return got
 		}
 	}
 }
 
-func TestStringToOrderType(t *testing.T) {
-	t.Parallel()
-	type testCase struct {
-		input    string
-		expected order.Type
-	}
-	for _, tc := range []testCase{
-		{"buy-limit", order.Limit}, {"sell-market", order.Market}, {"buy-stop-limit", order.StopLimit}, {"sell-stop-limit-fok", order.StopLimit}, {"buy-ioc", order.Limit}, {"sell-ioc", order.Limit}, {"woah-nelly", order.UnknownType},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			t.Parallel()
-			result, err := stringToOrderType(tc.input)
-			if tc.expected == order.UnknownType {
-				require.ErrorIs(t, err, errUnrecognisedOrderType, "unknown type must fail")
-			} else {
-				require.NoError(t, err, "documented type must decode")
+// websocketFixtures are the testdata files recording websocket frames, one a line: wsPublic.jsonl trimmed from live
+// market data, the others HTX's documented examples of each endpoint's private pushes
+var websocketFixtures = []string{"wsPublic.jsonl", "wsSpotPrivate.jsonl", "wsDeliveryPrivate.jsonl", "wsCoinMarginedPrivate.jsonl", "wsUSDTMarginedPrivate.jsonl"}
+
+// recordedFrames holds each websocket fixture's frames by file name
+var recordedFrames = sync.OnceValues(func() (map[string][][]byte, error) {
+	frames := make(map[string][][]byte, len(websocketFixtures))
+	for _, name := range websocketFixtures {
+		recorded, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			return nil, err
+		}
+		for line := range bytes.Lines(recorded) {
+			if frame := bytes.TrimSpace(line); len(frame) != 0 {
+				frames[name] = append(frames[name], frame)
 			}
-			assert.Equal(t, tc.expected, result, "order type should match")
-		})
+		}
+	}
+	return frames, nil
+})
+
+// fixtureFrames returns the frames a websocket fixture recorded on a channel, or notification topic, in order
+func fixtureFrames(tb testing.TB, fixture, channel string) [][]byte {
+	tb.Helper()
+	frames, err := recordedFrames()
+	require.NoError(tb, err, "recordedFrames must not error")
+	var got [][]byte
+	for _, frame := range frames[fixture] {
+		if frameChannel(frame) == channel {
+			got = append(got, frame)
+		}
+	}
+	require.NotEmptyf(tb, got, "fixture %s must record channel %s", fixture, channel)
+	return got
+}
+
+// frameChannel returns a frame's channel, or its topic for a notification
+func frameChannel(frame []byte) string {
+	if channel, err := jsonparser.GetString(frame, "ch"); err == nil {
+		return channel
+	}
+	topic, _ := jsonparser.GetString(frame, "topic")
+	return topic
+}
+
+// topicMatches reports whether a notification on topic reaches a subscription to subscribed, which names the topic or,
+// ending in *, every contract's
+func topicMatches(subscribed, topic string) bool {
+	if prefix, ok := strings.CutSuffix(subscribed, "*"); ok {
+		return strings.HasPrefix(topic, prefix)
+	}
+	return topic == subscribed
+}
+
+// newChannelTestExchange returns an exchange named after the test, with placeholder credentials and its trade feed on,
+// and a connection to an endpoint that its manager created and tracks, not dialled, for handling frames as they arrive
+// on it
+func newChannelTestExchange(t *testing.T, endpoint exchange.URL) (*Exchange, websocket.Connection) {
+	t.Helper()
+	ex := newTestExchange(t)
+	setTestCredentials(ex, &accounts.Credentials{Key: testAPIKey, Secret: testAPISecret})
+	ex.Features.Enabled.TradeFeed = true
+	conn, err := ex.Websocket.CreateTestConnection(endpoint)
+	require.NoError(t, err, "CreateTestConnection must not error")
+	require.NoError(t, ex.Websocket.TrackTestConnection(endpoint, conn), "TrackTestConnection must not error")
+	return ex, conn
+}
+
+// subscribeTestChannel holds a subscription on a connection, as the manager does once HTX acknowledges it
+func subscribeTestChannel(t *testing.T, ex *Exchange, conn websocket.Connection, s *subscription.Subscription) *subscription.Subscription {
+	t.Helper()
+	s.SetKey(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: s}, connection: conn})
+	require.NoError(t, ex.Websocket.AddSuccessfulSubscriptions(conn, s), "AddSuccessfulSubscriptions must not error")
+	return s
+}
+
+// matchedResponse returns the one response a request awaiting a match received
+func matchedResponse(t *testing.T, responses <-chan websocket.MatchedResponse) []byte {
+	t.Helper()
+	select {
+	case r := <-responses:
+		require.NoError(t, r.Err, "the matched response must not error")
+		require.Len(t, r.Responses, 1, "one response must be matched")
+		return r.Responses[0]
+	case <-time.After(time.Second):
+		require.Fail(t, "a response must be matched")
+		return nil
 	}
 }
 
-func TestGetSubscriptionTemplate(t *testing.T) {
-	t.Parallel()
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	tmpl, err := h.GetSubscriptionTemplate(&subscription.Subscription{})
-	require.NoError(t, err, "GetSubscriptionTemplate must not error")
-	assert.NotNil(t, tmpl, "subscription template should be returned")
-}
-
+// wsFixture answers a request with HTX's documented acknowledgement, for local test servers whose handlers stand in
+// for HTX where the mock of its websocket cannot, such as rejections and held replies
 func wsFixture(tb testing.TB, msg []byte, w *gws.Conn) error {
 	tb.Helper()
 	operation, _ := jsonparser.GetString(msg, "op")
@@ -154,114 +368,181 @@ func TestWebsocketFixture(t *testing.T) {
 	})
 }
 
+func TestStringToOrderSide(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		input string
+		want  order.Side
+		err   error
+	}{
+		{input: "buy-limit", want: order.Buy},
+		{input: "sell-limit", want: order.Sell},
+		{input: "woah-nelly", want: order.UnknownSide, err: errUnrecognisedOrderSide},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+			got, err := stringToOrderSide(tc.input)
+			require.ErrorIs(t, err, tc.err, "stringToOrderSide must return the expected error")
+			assert.Equal(t, tc.want, got, "stringToOrderSide should return the order type's side")
+		})
+	}
+}
+
+func TestStringToOrderType(t *testing.T) {
+	t.Parallel()
+	type testCase struct {
+		input    string
+		expected order.Type
+	}
+	for _, tc := range []testCase{
+		{"buy-limit", order.Limit}, {"sell-market", order.Market}, {"buy-stop-limit", order.StopLimit}, {"sell-stop-limit-fok", order.StopLimit}, {"buy-ioc", order.Limit}, {"sell-ioc", order.Limit}, {"woah-nelly", order.UnknownType},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+			result, err := stringToOrderType(tc.input)
+			if tc.expected == order.UnknownType {
+				require.ErrorIs(t, err, errUnrecognisedOrderType, "unknown type must fail")
+			} else {
+				require.NoError(t, err, "documented type must decode")
+			}
+			assert.Equal(t, tc.expected, result, "order type should match")
+		})
+	}
+}
+
+func TestGetSubscriptionTemplate(t *testing.T) {
+	t.Parallel()
+	tmpl, err := e.GetSubscriptionTemplate(&subscription.Subscription{})
+	require.NoError(t, err, "GetSubscriptionTemplate must not error")
+	assert.NotNil(t, tmpl, "subscription template should be returned")
+}
+
 func TestWebsocketHandleData(t *testing.T) {
 	t.Parallel()
-	t.Run("futures private notification", func(t *testing.T) {
+	t.Run("nil connection", func(t *testing.T) {
 		t.Parallel()
-		h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-		conn, err := h.Websocket.GetConnection(exchange.WebsocketCoinMarginedPrivate)
-		require.NoError(t, err, "coin-margined private websocket connection must be available")
-		sub := &subscription.Subscription{
-			Key:              "positions.*",
-			Asset:            asset.CoinMarginedFutures,
-			Channel:          wsPositionsChannel,
-			Authenticated:    true,
-			QualifiedChannel: "positions.*",
-		}
+		ex, _ := newChannelTestExchange(t, exchange.WebsocketSpot)
+		// Held by its channel name and no connection, as a single connection exchange holds its subscriptions
+		unscoped := &subscription.Subscription{Key: "market.btcusdt.detail", Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{btcusdtPair}, QualifiedChannel: "market.btcusdt.detail"}
+		require.NoError(t, ex.Websocket.AddSuccessfulSubscriptions(nil, unscoped), "AddSuccessfulSubscriptions must not error")
+		err := ex.wsHandleData(t.Context(), nil, fixtureFrames(t, "wsPublic.jsonl", "market.btcusdt.detail")[0])
+		require.ErrorIs(t, err, common.ErrNilPointer, "wsHandleData must require the connection the message arrived on")
+		assert.Empty(t, relayedPayloads(ex), "wsHandleData should relay nothing for a message on no connection")
+	})
+	t.Run("unhandled message", func(t *testing.T) {
+		t.Parallel()
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		raw := []byte(`{"unexpected":true}`)
+		require.NoError(t, ex.wsHandleData(t.Context(), conn, raw), "wsHandleData must not error for an unhandled message")
+		assert.Equal(t, []any{websocket.UnhandledMessageWarning{Message: ex.Name + websocket.UnhandledMessage + string(raw)}}, relayedPayloads(ex), "wsHandleData should relay a warning for an unhandled message")
+	})
+	t.Run("error reply", func(t *testing.T) {
+		t.Parallel()
+		_, conn := newChannelTestExchange(t, exchange.WebsocketUSDTMarginedPrivate)
+		// Recorded live from the trade endpoint, for an operation on an unauthenticated connection
+		err := e.wsHandleData(t.Context(), conn, []byte(`{"ts":1795405976194,"err-code":2002,"err-msg":"invalid.auth.state"}`))
+		require.ErrorIs(t, err, errAPIResponse, "wsHandleData must return HTX's error")
+		assert.ErrorContains(t, err, "invalid.auth.state (2002)", "wsHandleData should return HTX's error message and code")
+	})
+	t.Run("push without a subscription", func(t *testing.T) {
+		t.Parallel()
+		_, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		err := e.wsHandleData(t.Context(), conn, fixtureFrames(t, "wsPublic.jsonl", "market.btcusdt.detail")[0])
+		require.ErrorIs(t, err, subscription.ErrNotFound, "wsHandleData must refuse a push for no subscription on its connection")
+		_, conn = newChannelTestExchange(t, exchange.WebsocketFuturesPrivate)
+		err = e.wsHandleData(t.Context(), conn, fixtureFrames(t, "wsDeliveryPrivate.jsonl", "orders.ada")[0])
+		require.ErrorIs(t, err, subscription.ErrNotFound, "wsHandleData must refuse a notification for no subscription on its connection")
+	})
+	t.Run("push on another connection", func(t *testing.T) {
+		t.Parallel()
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		subscribeTestChannel(t, ex, conn, &subscription.Subscription{Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{btcusdtPair}, QualifiedChannel: "market.btcusdt.detail"})
+		other, err := ex.Websocket.CreateTestConnection(exchange.WebsocketSpot)
+		require.NoError(t, err, "CreateTestConnection must not error")
+		require.NoError(t, ex.Websocket.TrackTestConnection(exchange.WebsocketSpot, other), "TrackTestConnection must not error")
+		err = ex.wsHandleData(t.Context(), other, fixtureFrames(t, "wsPublic.jsonl", "market.btcusdt.detail")[0])
+		require.ErrorIs(t, err, subscription.ErrNotFound, "wsHandleData must not route a push to another connection's subscription")
+		assert.Empty(t, relayedPayloads(ex), "wsHandleData should relay nothing for a push on another connection")
+	})
+	t.Run("push before its acknowledgement completes the batch", func(t *testing.T) {
+		t.Parallel()
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		sub := &subscription.Subscription{Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{btcusdtPair}, QualifiedChannel: "market.btcusdt.detail"}
 		sub.SetKey(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: sub}, connection: conn})
-		require.NoError(t, h.Websocket.AddSubscriptions(conn, sub), "wildcard subscription must be registered")
-		raw := []byte(`{"op":"notify","topic":"positions.BTC-USD","ts":1603878749908,"event":"order.match","data":[]}`)
-		require.NoError(t, h.wsHandleData(t.Context(), conn, raw), "wsHandleData must route a concrete private derivative topic")
-		require.Len(t, h.Websocket.DataHandler.C, 1, "handler must dispatch one message")
-		message := <-h.Websocket.DataHandler.C
-		assert.IsType(t, &SwapWebsocketPositionUpdates{}, message.Data, "notification should be decoded using its subscription")
+		require.NoError(t, ex.Websocket.AddSubscriptions(conn, sub), "AddSubscriptions must not error")
+		assert.Empty(t, conn.Subscriptions().List(), "the connection should not hold the subscription until its batch completes")
+		require.NoError(t, ex.wsHandleData(t.Context(), conn, fixtureFrames(t, "wsPublic.jsonl", "market.btcusdt.detail")[0]), "wsHandleData must route a push to its pending subscription")
+		stored, err := ticker.GetTicker(ex.Name, btcusdtPair, asset.Spot)
+		require.NoError(t, err, "GetTicker must find the pushed ticker")
+		assert.Equal(t, 61291.15, stored.Last, "the pushed ticker should be stored")
 	})
-	t.Run("futures subscription response", func(t *testing.T) {
+	for _, raw := range []string{`{"action":"sub"}`, `{"action":"unsub"}`, `{"action":"req"}`, `{"op":"sub"}`, `{"op":"unsub"}`, `{"op":"notify"}`} {
+		t.Run("missing channel "+raw, func(t *testing.T) {
+			t.Parallel()
+			_, conn := newChannelTestExchange(t, exchange.WebsocketPrivate)
+			require.ErrorIs(t, e.wsHandleData(t.Context(), conn, []byte(raw)), common.ErrParsingWSField, "wsHandleData must refuse a reply without its channel or topic")
+		})
+	}
+	t.Run("replies reach their requests", func(t *testing.T) {
 		t.Parallel()
-		h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-		conn, err := h.Websocket.GetConnection(exchange.WebsocketFuturesPrivate)
-		require.NoError(t, err, "delivery private websocket connection must be available")
-		err = h.wsHandleData(t.Context(), conn, []byte(`{"op":"sub"}`))
-		require.ErrorIs(t, err, common.ErrParsingWSField, "derivative acknowledgement must require a topic")
-	})
-	t.Run("spot subscription response", func(t *testing.T) {
-		t.Parallel()
-		h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-		conn, err := h.Websocket.GetConnection(exchange.WebsocketPrivate)
-		require.NoError(t, err, "private spot websocket connection must be available")
-		require.ErrorIs(t, h.wsHandleData(t.Context(), conn, []byte(`{"action":"sub"}`)), common.ErrParsingWSField, "subscription response must require a channel")
-	})
-	t.Run("early setup lookup", func(t *testing.T) {
-		t.Parallel()
-		h := new(Exchange)
-		require.NoError(t, testexch.Setup(h), "exchange setup must succeed")
-		h.Name = t.Name()
-		conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
-		require.NoError(t, err, "spot test connection must be created")
-		require.NoError(t, h.Websocket.TrackTestConnection(exchange.WebsocketSpot, conn), "connection must belong to setup")
-		sub := &subscription.Subscription{Key: "market.btcusdt.detail", QualifiedChannel: "market.btcusdt.detail", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.TickerChannel}
-		sub.SetKey(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: sub}, connection: conn})
-		require.NoError(t, h.Websocket.AddSubscriptions(conn, sub), "pending subscription must enter setup store")
-		assert.Empty(t, conn.Subscriptions().List(), "local store should still await batch completion")
-		require.NoError(t, h.wsHandleData(t.Context(), conn, []byte(`{"ch":"market.btcusdt.detail","tick":{"close":100}}`)), "early ticker must resolve acknowledged subscription")
-		stored, err := ticker.GetTicker(h.Name, btcusdtPair, asset.Spot)
-		require.NoError(t, err, "early ticker must reach store")
-		assert.Equal(t, 100.0, stored.Last)
-	})
-
-	t.Run("connection matcher isolation", func(t *testing.T) {
-		t.Parallel()
-		h := new(Exchange)
-		require.NoError(t, testexch.Setup(h), "exchange setup must succeed")
-		conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
-		require.NoError(t, err, "test connection must be created")
-		local, err := conn.MatchReturnResponses(t.Context(), "same-id", 1)
-		require.NoError(t, err, "connection matcher must register")
-		global, err := h.Websocket.Match.Set("same-id", 1)
-		require.NoError(t, err, "manager matcher must register")
-		defer h.Websocket.Match.RemoveSignature("same-id")
-		raw := []byte(`{"id":"same-id","status":"ok"}`)
-		require.NoError(t, h.wsHandleData(t.Context(), conn, raw), "response must route to its connection")
-		select {
-		case response := <-local:
-			require.NoError(t, response.Err, "connection matcher must complete")
-			require.Len(t, response.Responses, 1, "one connection response must arrive")
-			assert.Equal(t, raw, response.Responses[0])
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "connection response missing")
-		}
-		assert.Empty(t, global, "connection response should leave manager matcher untouched")
-		require.NoError(t, h.wsHandleData(t.Context(), nil, raw), "legacy response must route to manager")
-		select {
-		case data := <-global:
-			assert.Equal(t, raw, data)
-		default:
-			require.FailNow(t, "manager response missing")
+		for _, tc := range []struct {
+			name, signature, raw string
+		}{
+			{name: "request ID", signature: "1", raw: `{"id":"1","status":"ok"}`},
+			{name: "client ID", signature: "40sG903yz80oDFWr", raw: `{"code":200,"message":"Success","data":{"order_id":"1358750089008340992","client_order_id":"2025010000011"},"ts":1743992865586,"cid":"40sG903yz80oDFWr"}`},
+			{name: "private spot authentication", signature: wsAuthChannel, raw: `{"action":"req","code":200,"ch":"auth","data":{}}`},
+			{name: "contract authentication", signature: wsAuthChannel, raw: `{"op":"auth","type":"api","ts":1489474081631,"err-code":0,"data":{"user-id":"12345678"}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ex, conn := newChannelTestExchange(t, exchange.WebsocketPrivate)
+				responses, err := conn.MatchReturnResponses(t.Context(), tc.signature, 1)
+				require.NoError(t, err, "MatchReturnResponses must not error")
+				require.NoError(t, ex.wsHandleData(t.Context(), conn, []byte(tc.raw)), "wsHandleData must not error for an awaited reply")
+				assert.Equal(t, tc.raw, string(matchedResponse(t, responses)), "wsHandleData should pass the reply to its request")
+				assert.Empty(t, relayedPayloads(ex), "wsHandleData should relay nothing for an awaited reply")
+			})
 		}
 	})
-
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	require.NoError(t, h.wsHandleData(t.Context(), nil, []byte(`{"unexpected":true}`)), "unmatched websocket data must be forwarded")
-	require.Len(t, h.Websocket.DataHandler.C, 1, "handler must dispatch one message")
-	message := <-h.Websocket.DataHandler.C
-	assert.IsType(t, websocket.UnhandledMessageWarning{}, message.Data, "unmatched websocket data should produce a warning")
-	require.ErrorIs(t, h.wsHandleData(t.Context(), nil, []byte(`{"ping":123}`)), common.ErrNilPointer, "websocket ping data must require a connection")
+	t.Run("heartbeats reach their handlers", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			raw, err string
+		}{
+			{raw: `{"ping":1795405851619}`, err: "error sending pong response"},
+			{raw: `{"action":"ping","data":{"ts":1575537778295}}`, err: "error sending auth pong response"},
+			{raw: `{"op":"ping","ts":"1795405895829"}`, err: "error sending futures pong response"},
+		} {
+			t.Run(tc.raw, func(t *testing.T) {
+				t.Parallel()
+				_, conn := newChannelTestExchange(t, exchange.WebsocketPrivate)
+				// The connection is not dialled, so answering fails, naming the handler that answered
+				assert.ErrorContains(t, e.wsHandleData(t.Context(), conn, []byte(tc.raw)), tc.err, "wsHandleData should pass a heartbeat to its handler")
+			})
+		}
+	})
 }
 
 func TestWebsocketHandleChannelMsgs(t *testing.T) {
 	t.Parallel()
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	sub := &subscription.Subscription{
-		Asset:            asset.Spot,
-		Channel:          subscription.CandlesChannel,
-		Pairs:            currency.Pairs{currency.NewBTCUSDT()},
-		Interval:         kline.OneMin,
-		QualifiedChannel: "market.btcusdt.kline.1min",
-	}
-	testexch.FixtureToDataHandler(t, "testdata/wsCandles.jsonl", func(ctx context.Context, data []byte) error {
-		return h.wsHandleChannelMsgs(ctx, sub, data)
+	t.Run("candles", func(t *testing.T) {
+		t.Parallel()
+		ex, _ := newChannelTestExchange(t, exchange.WebsocketSpot)
+		sub := &subscription.Subscription{Asset: asset.Spot, Channel: subscription.CandlesChannel, Pairs: currency.Pairs{btcusdtPair}, Interval: kline.OneMin}
+		require.NoError(t, ex.wsHandleChannelMsgs(t.Context(), sub, fixtureFrames(t, "wsPublic.jsonl", "market.btcusdt.kline.1min")[0]), "wsHandleChannelMsgs must not error for a candle")
+		relayedCandles := relayedPayloads(ex)
+		require.Len(t, relayedCandles, 1, "wsHandleChannelMsgs must relay the candle")
+		assert.IsType(t, kline.Item{}, relayedCandles[0], "wsHandleChannelMsgs should pass a candle to its handler")
+	})
+	t.Run("private contract channel", func(t *testing.T) {
+		t.Parallel()
+		err := e.wsHandleChannelMsgs(t.Context(), &subscription.Subscription{Asset: asset.Binary, Channel: subscription.MyOrdersChannel, Authenticated: true}, []byte(`{}`))
+		assert.ErrorIs(t, err, asset.ErrNotSupported, "wsHandleChannelMsgs should pass a private contract channel to the contract handler")
+	})
+	t.Run("unsupported channel", func(t *testing.T) {
+		t.Parallel()
+		err := e.wsHandleChannelMsgs(t.Context(), &subscription.Subscription{Asset: asset.Spot, Channel: "unsupported"}, []byte(`{}`))
+		assert.ErrorIs(t, err, common.ErrNotYetImplemented, "wsHandleChannelMsgs should refuse a channel it has no handler for")
 	})
 }
 
@@ -319,216 +600,197 @@ func TestManageSubs(t *testing.T) {
 	})
 	t.Run("expired delivery unregisters without sending", func(t *testing.T) {
 		t.Parallel()
-		h := new(Exchange)
-		require.NoError(t, testexch.Setup(h), "HTX setup must succeed")
-		conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketFutures)
-		require.NoError(t, err, "delivery test connection must be created")
-		require.NoError(t, h.Websocket.TrackTestConnection(exchange.WebsocketFutures, conn), "delivery connection must be tracked")
-		sub := &subscription.Subscription{Asset: asset.Futures, Channel: subscription.TickerChannel, QualifiedChannel: "market.BTC200101.detail", Pairs: currency.Pairs{currency.NewPair(currency.BTC, currency.NewCode("200101"))}}
-		require.NoError(t, h.Websocket.AddSubscriptions(conn, sub), "expired registration must be seeded")
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketFutures)
+		ex.now = func() time.Time { return time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC) }
+		sub := &subscription.Subscription{Asset: asset.Futures, Channel: subscription.TickerChannel, QualifiedChannel: "market.BTC291228.detail", Pairs: currency.Pairs{currency.NewPair(currency.BTC, currency.NewCode("291228"))}}
+		require.NoError(t, ex.Websocket.AddSubscriptions(conn, sub), "expired registration must be seeded")
 		require.NoError(t, sub.SetState(subscription.SubscribedState), "seeded subscription must be active")
-		require.NoError(t, h.manageSubs(t.Context(), conn, wsUnsubOp, subscription.List{sub}), "expired topic must be removed without using the disconnected socket")
-		assert.Empty(t, h.Websocket.GetSubscriptions(), "expired registration should be removed")
+		require.NoError(t, ex.manageSubs(t.Context(), conn, wsUnsubOp, subscription.List{sub}), "expired topic must be removed without using the disconnected socket")
+		assert.Empty(t, ex.Websocket.GetSubscriptions(), "expired registration should be removed")
 	})
 	t.Run("failed subscription removes registration", func(t *testing.T) {
 		t.Parallel()
-		h := new(Exchange)
-		require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-		conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
-		require.NoError(t, err, "spot connection must be created")
-		require.NoError(t, h.Websocket.TrackTestConnection(exchange.WebsocketSpot, conn), "spot connection must be tracked")
-		sub := &subscription.Subscription{
-			Asset:            asset.Spot,
-			Channel:          subscription.TickerChannel,
-			QualifiedChannel: "market.btcusdt.detail",
-			Pairs:            currency.Pairs{btcusdtPair},
-		}
-		require.ErrorContains(t, h.manageSubs(t.Context(), conn, wsSubOp, subscription.List{sub}), "websocket connection is disconnected", "subscription must fail on a disconnected socket")
-		assert.Empty(t, h.Websocket.GetSubscriptions(), "failed subscription should leave no registration")
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		sub := &subscription.Subscription{Asset: asset.Spot, Channel: subscription.TickerChannel, QualifiedChannel: "market.btcusdt.detail", Pairs: currency.Pairs{btcusdtPair}}
+		require.ErrorContains(t, ex.manageSubs(t.Context(), conn, wsSubOp, subscription.List{sub}), "websocket connection is disconnected", "subscription must fail on a disconnected socket")
+		assert.Empty(t, ex.Websocket.GetSubscriptions(), "failed subscription should leave no registration")
 	})
-	type testCase struct {
-		name         string
-		channel      string
-		topic        string
-		contractCode string
+	t.Run("several subscriptions", func(t *testing.T) {
+		t.Parallel()
+		require.ErrorIs(t, e.manageSubs(t.Context(), nil, wsSubOp, nil), subscription.ErrBatchingNotSupported, "empty subscription batches must be rejected")
+		require.ErrorIs(t, e.manageSubs(t.Context(), nil, wsSubOp, subscription.List{{}, {}}), subscription.ErrBatchingNotSupported, "subscription batches must be rejected")
+	})
+}
+
+// subscriptionRequestCase is a subscription on one of HTX's websocket endpoints and the request that subscribes to it
+type subscriptionRequestCase struct {
+	name             string
+	endpoint         exchange.URL
+	url              string
+	sub              *subscription.Subscription
+	subscribe        string
+	unsubscribe      string
+	requiresLiveKeys bool
+}
+
+// subscriptionRequestCases covers each kind of subscription request: a market data topic, the private spot channels and
+// the contract notification topics, the USDT-margined account topic taking no contract code
+func subscriptionRequestCases() []subscriptionRequestCase {
+	return []subscriptionRequestCase{
+		{
+			name: "market data", endpoint: exchange.WebsocketSpot, url: wsSpotURL + wsPublicPath,
+			sub:         &subscription.Subscription{Enabled: true, Asset: asset.Spot, Channel: subscription.AllTradesChannel},
+			subscribe:   `{"id":"sub:market.btcusdt.trade.detail","sub":"market.btcusdt.trade.detail"}`,
+			unsubscribe: `{"id":"unsub:market.btcusdt.trade.detail","unsub":"market.btcusdt.trade.detail"}`,
+		},
+		{
+			name: "private spot", endpoint: exchange.WebsocketPrivate, url: wsSpotURL + wsPrivatePath, requiresLiveKeys: true,
+			sub:       &subscription.Subscription{Enabled: true, Asset: asset.Spot, Channel: subscription.MyTradesChannel, Authenticated: true},
+			subscribe: `{"action":"sub","ch":"trade.clearing#*#1"}`, unsubscribe: `{"action":"unsub","ch":"trade.clearing#*#1"}`,
+		},
+		{
+			name: "delivery notification", endpoint: exchange.WebsocketFuturesPrivate, url: wsFuturesPrivateURL, requiresLiveKeys: true,
+			sub:       &subscription.Subscription{Enabled: true, Asset: asset.Futures, Channel: subscription.MyAccountChannel, Authenticated: true},
+			subscribe: `{"op":"sub","topic":"accounts.*"}`, unsubscribe: `{"op":"unsub","topic":"accounts.*"}`,
+		},
+		{
+			name: "coin-margined notification", endpoint: exchange.WebsocketCoinMarginedPrivate, url: wsCoinMarginedPrivateURL, requiresLiveKeys: true,
+			sub:       &subscription.Subscription{Enabled: true, Asset: asset.CoinMarginedFutures, Channel: wsPositionsChannel, Authenticated: true},
+			subscribe: `{"op":"sub","topic":"positions.*"}`, unsubscribe: `{"op":"unsub","topic":"positions.*"}`,
+		},
+		{
+			name: "USDT-margined notification", endpoint: exchange.WebsocketUSDTMarginedPrivate, url: wsUSDTMarginedPrivateURL, requiresLiveKeys: true,
+			sub:       &subscription.Subscription{Enabled: true, Asset: asset.USDTMarginedFutures, Channel: subscription.MyOrdersChannel, Authenticated: true},
+			subscribe: `{"op":"sub","topic":"orders","contract_code":"*"}`, unsubscribe: `{"op":"unsub","topic":"orders","contract_code":"*"}`,
+		},
+		{
+			name: "USDT-margined account notification", endpoint: exchange.WebsocketUSDTMarginedPrivate, url: wsUSDTMarginedPrivateURL, requiresLiveKeys: true,
+			sub:       &subscription.Subscription{Enabled: true, Asset: asset.USDTMarginedFutures, Channel: subscription.MyAccountChannel, Authenticated: true},
+			subscribe: `{"op":"sub","topic":"account"}`, unsubscribe: `{"op":"unsub","topic":"account"}`,
+		},
 	}
-	for _, tc := range []testCase{
-		{name: "orders", channel: subscription.MyOrdersChannel, topic: "orders", contractCode: "*"},
-		{name: "account", channel: subscription.MyAccountChannel, topic: "account"},
-	} {
+}
+
+// connectedSubscriptionTestExchange returns an exchange connected to an endpoint with a subscription on it, as the
+// manager connects only an endpoint with something to subscribe to, and the connection
+func connectedSubscriptionTestExchange(t *testing.T, tc *subscriptionRequestCase) (*Exchange, *websocketVenue, websocket.Connection) {
+	t.Helper()
+	ex, venue := newWebsocketTestExchange(t)
+	require.NoError(t, ex.SetPairs(currency.Pairs{btcusdtPair}, asset.Spot, true), "SetPairs must not error")
+	seed := &subscription.Subscription{Enabled: true, Asset: tc.sub.Asset, Channel: subscription.TickerChannel}
+	if tc.sub.Authenticated {
+		seed = &subscription.Subscription{Enabled: true, Asset: tc.sub.Asset, Channel: subscription.MyOrdersChannel, Authenticated: true}
+		if tc.sub.Channel == subscription.MyOrdersChannel {
+			seed.Channel = subscription.MyAccountChannel
+		}
+	}
+	connectWebsocketTestExchange(t, ex, subscription.List{seed})
+	conn, err := ex.Websocket.GetConnection(tc.endpoint)
+	require.NoError(t, err, "GetConnection must not error")
+	return ex, venue, conn
+}
+
+// subscriptionOn returns the subscription held to a channel of an asset
+func subscriptionOn(ex *Exchange, a asset.Item, channel string) *subscription.Subscription {
+	for _, s := range ex.Websocket.GetSubscriptions() {
+		if s.Asset == a && s.Channel == channel {
+			return s
+		}
+	}
+	return nil
+}
+
+func TestSubscribeConnection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range subscriptionRequestCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, func(tb testing.TB, msg []byte, w *gws.Conn) error {
-				tb.Helper()
-				operation, err := jsonparser.GetString(msg, "op")
-				require.NoError(t, err, "subscription operation must decode")
-				topic, err := jsonparser.GetString(msg, "topic")
-				require.NoError(t, err, "subscription topic must decode")
-				contractCode, _ := jsonparser.GetString(msg, "contract_code")
-				assert.Equal(t, tc.topic, topic, "V5 subscription topic should match")
-				assert.Equal(t, tc.contractCode, contractCode, "V5 subscription contract code should match")
-				return w.WriteMessage(gws.TextMessage, []byte(`{"op":"`+operation+`","topic":"`+topic+`","ts":1489474081631,"err-code":0}`))
-			}))
-			conn, err := h.Websocket.GetConnection(exchange.WebsocketUSDTMarginedPrivate)
-			require.NoError(t, err, "private USDT-margined websocket connection must be available")
-			sub := &subscription.Subscription{
-				Asset:            asset.USDTMarginedFutures,
-				Channel:          tc.channel,
-				Authenticated:    true,
-				QualifiedChannel: tc.topic,
+			if tc.requiresLiveKeys {
+				skipLiveWithoutCredentials(t)
 			}
-			require.NoError(t, h.manageSubs(t.Context(), conn, wsSubOp, subscription.List{sub}), "V5 subscription must not error")
-			assert.Equal(t, subscription.SubscribedState, sub.State(), "V5 subscription should be active")
+			ex, venue, conn := connectedSubscriptionTestExchange(t, &tc)
+			require.NoError(t, ex.subscribeConnection(t.Context(), conn, subscription.List{tc.sub.Clone()}), "subscribeConnection must not error")
+			s := subscriptionOn(ex, tc.sub.Asset, tc.sub.Channel)
+			require.NotNil(t, s, "subscribeConnection must hold the subscription")
+			assert.Equal(t, subscription.SubscribedState, s.State(), "subscribeConnection should hold the subscription as subscribed once HTX acknowledges it")
+			if mockTests {
+				requests := venue.received(websocketPath(tc.url))
+				require.NotEmpty(t, requests, "the endpoint must receive the subscription")
+				assert.JSONEq(t, tc.subscribe, string(requests[len(requests)-1]), "subscribeConnection should send HTX's subscription request")
+			}
+			assert.Empty(t, relayedErrors(t, ex), "the subscription's pushes should be handled without error")
 		})
 	}
-
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	require.ErrorIs(t, h.manageSubs(t.Context(), nil, wsSubOp, nil), subscription.ErrBatchingNotSupported, "empty subscription batches must be rejected")
-}
-
-// TestSubscribe exercises public subscriptions against the deterministic websocket fixture.
-func TestSubscribe(t *testing.T) {
-	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("market data pushes", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true, websocket: true})
-		pair, err := h.FormatExchangeCurrency(btcusdtPair, asset.Spot)
-		require.NoError(t, err, "live subscription pair must use the spot wire format")
-		initial := subscription.List{{Enabled: true, Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{pair}}}
-		connectHTXLiveWebsocket(t, h, initial)
-		subs, err := (subscription.List{{Enabled: true, Asset: asset.Spot, Channel: subscription.AllTradesChannel, Pairs: currency.Pairs{pair}}}).ExpandTemplates(h)
-		require.NoError(t, err, "live subscription must expand to its wire topic")
-		require.NoError(t, h.Subscribe(subs), "live public subscription must be acknowledged")
-		for _, sub := range subs {
-			assert.Equal(t, subscription.SubscribedState, sub.State(), "live subscription should be tracked as subscribed")
-		}
-	})
-	t.Run("authenticated derivatives", func(t *testing.T) {
-		t.Parallel()
-		h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-		h.Websocket.SetCanUseAuthenticatedEndpoints(true)
-		h.Features.Subscriptions = defaultFuturesSubscriptions.Clone()
-		for _, sub := range h.Features.Subscriptions {
-			if sub.Authenticated {
-				sub.Enabled = true
-			}
-		}
-		type testCase struct {
-			a     asset.Item
-			pairs currency.Pairs
-		}
-		for _, tt := range []testCase{
-			{a: asset.Futures, pairs: currency.Pairs{currency.NewPairWithDelimiter("BTC", "CW", "_")}},
-			{a: asset.CoinMarginedFutures, pairs: currency.Pairs{btcusdPair}},
-			{a: asset.USDTMarginedFutures, pairs: currency.Pairs{btcusdtPair}},
-		} {
-			require.NoErrorf(t, h.SetPairs(tt.pairs, tt.a, false), "%s available pairs must be set", tt.a)
-			require.NoErrorf(t, h.SetPairs(tt.pairs, tt.a, true), "%s enabled pairs must be set", tt.a)
-		}
-		var all subscription.List
-		type privateSubscriptionCase struct {
-			a        asset.Item
-			endpoint exchange.URL
-			count    int
-		}
-		for _, tt := range []privateSubscriptionCase{
-			{a: asset.Futures, endpoint: exchange.WebsocketFuturesPrivate, count: 5},
-			{a: asset.CoinMarginedFutures, endpoint: exchange.WebsocketCoinMarginedPrivate, count: 5},
-			{a: asset.USDTMarginedFutures, endpoint: exchange.WebsocketUSDTMarginedPrivate, count: 7},
-		} {
-			subs, err := h.generateSubscriptionsForAsset(tt.a, true)
-			require.NoErrorf(t, err, "%s private subscriptions must be generated", tt.a)
-			require.Lenf(t, subs, tt.count, "%s must include every documented private topic", tt.a)
-			all = append(all, subs...)
-		}
-		require.NoError(t, h.Subscribe(all), "all private derivative subscriptions must succeed")
-		type subscriptionCountCase struct {
-			endpoint exchange.URL
-			asset    asset.Item
-			count    int
-		}
-		for _, tt := range []subscriptionCountCase{
-			{endpoint: exchange.WebsocketFuturesPrivate, asset: asset.Futures, count: 5},
-			{endpoint: exchange.WebsocketCoinMarginedPrivate, asset: asset.CoinMarginedFutures, count: 5},
-			{endpoint: exchange.WebsocketUSDTMarginedPrivate, asset: asset.USDTMarginedFutures, count: 7},
-		} {
-			_, err := h.Websocket.GetConnection(tt.endpoint)
-			require.NoError(t, err, "private derivative websocket connection must be available")
-			count := 0
-			for _, sub := range h.Websocket.GetSubscriptions() {
-				if sub.Asset == tt.asset && sub.Authenticated {
-					count++
+		tc := subscriptionRequestCases()[0]
+		ex, _, conn := connectedSubscriptionTestExchange(t, &tc)
+		require.NoError(t, ex.subscribeConnection(t.Context(), conn, subscription.List{tc.sub.Clone()}), "subscribeConnection must not error")
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var trades int
+			for _, p := range relayed(t, ex) {
+				if d, ok := p.(trade.Data); ok && d.CurrencyPair.Equal(btcusdtPair) {
+					trades++
 				}
 			}
-			assert.Equal(t, tt.count, count, "manager should contain every authenticated subscription")
-		}
+			assert.Positive(c, trades, "the subscribed trades should be relayed")
+		}, 30*time.Second, 50*time.Millisecond, "the subscription must deliver HTX's pushes")
+		assert.Empty(t, relayedErrors(t, ex), "the subscription's pushes should be handled without error")
 	})
-	t.Run("authenticated spot", func(t *testing.T) {
+	t.Run("refused topic", func(t *testing.T) {
 		t.Parallel()
-		subCfg := defaultSubscriptions.Clone()
-		h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-		h.Websocket.SetCanUseAuthenticatedEndpoints(true)
-		subs, err := subCfg.ExpandTemplates(h)
-		require.NoError(t, err, "ExpandTemplates must not error")
-		err = h.Subscribe(subs)
-		require.NoError(t, err, "Subscribe must not error")
-		_, err = h.Websocket.GetConnection(exchange.WebsocketSpot)
-		require.NoError(t, err, "spot public websocket connection must be available")
-		_, err = h.Websocket.GetConnection(exchange.WebsocketPrivate)
-		require.NoError(t, err, "spot private websocket connection must be available")
-		got := h.Websocket.GetSubscriptions()
-		require.Equal(t, 11, len(got), "Must get correct number of subscriptions")
-		for _, s := range got {
-			assert.Equal(t, subscription.SubscribedState, s.State())
+		tc := subscriptionRequestCases()[0]
+		ex, _, conn := connectedSubscriptionTestExchange(t, &tc)
+		unlisted := &subscription.Subscription{
+			Enabled: true, Asset: asset.Spot, Channel: subscription.TickerChannel, QualifiedChannel: "market.notapair.detail",
+			Pairs: currency.Pairs{currency.NewPair(currency.NewCode("NOTAPAIR"), currency.USDT)},
 		}
+		err := ex.subscribeConnection(t.Context(), conn, subscription.List{unlisted})
+		require.ErrorIs(t, err, errAPIResponse, "subscribeConnection must return HTX's refusal")
+		assert.ErrorContains(t, err, "invalid symbol notapair (bad-request)", "subscribeConnection should return HTX's reason")
+		assert.Nil(t, ex.Websocket.GetSubscription(unlisted), "a refused subscription should not be held")
 	})
-	e := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-	subs, err := defaultSubscriptions.ExpandTemplates(e)
-	require.NoError(t, err, "ExpandTemplates must not error")
-	err = e.Subscribe(subs)
-	require.NoError(t, err, "Subscribe must not error")
-	_, err = e.Websocket.GetConnection(exchange.WebsocketSpot)
-	require.NoError(t, err, "spot websocket connection must be available")
-	got := e.Websocket.GetSubscriptions()
-	require.Equal(t, 8, len(got), "Must get correct number of subscriptions")
-	for _, s := range got {
-		assert.Equal(t, subscription.SubscribedState, s.State())
-	}
 }
 
-func TestUnsubscribe(t *testing.T) {
+func TestUnsubscribeConnection(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true, websocket: true})
-		pair, err := h.FormatExchangeCurrency(btcusdtPair, asset.Spot)
-		require.NoError(t, err, "live subscription pair must use the spot wire format")
-		initial := subscription.List{{Enabled: true, Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{pair}}}
-		connectHTXLiveWebsocket(t, h, initial)
-		subs := h.Websocket.GetSubscriptions()
-		require.NotEmpty(t, subs, "live connection must have its initial subscription")
-		require.NoError(t, h.Unsubscribe(subs), "live public unsubscription must be acknowledged")
-		assert.Empty(t, h.Websocket.GetSubscriptions(), "live unsubscription should remove the tracked topic")
-	})
-	h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-	subs, err := defaultSubscriptions.ExpandTemplates(h)
-	require.NoError(t, err, "ExpandTemplates must not error")
-	require.NoError(t, h.Subscribe(subs), "Subscribe must not error")
-	require.NoError(t, h.Unsubscribe(subs), "Unsubscribe must not error")
-	for _, endpoint := range []exchange.URL{exchange.WebsocketSpot, exchange.WebsocketPrivate} {
-		conn, err := h.Websocket.GetConnection(endpoint)
-		require.NoErrorf(t, err, "%s connection must be available", endpoint)
-		assert.Emptyf(t, conn.Subscriptions().List(), "%s subscriptions should be empty", endpoint)
+	for _, tc := range subscriptionRequestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.requiresLiveKeys {
+				skipLiveWithoutCredentials(t)
+			}
+			ex, venue, conn := connectedSubscriptionTestExchange(t, &tc)
+			require.NoError(t, ex.subscribeConnection(t.Context(), conn, subscription.List{tc.sub.Clone()}), "subscribeConnection must not error")
+			s := subscriptionOn(ex, tc.sub.Asset, tc.sub.Channel)
+			require.NotNil(t, s, "subscribeConnection must hold the subscription")
+			require.NoError(t, ex.unsubscribeConnection(t.Context(), conn, subscription.List{s}), "unsubscribeConnection must not error")
+			assert.Nil(t, subscriptionOn(ex, tc.sub.Asset, tc.sub.Channel), "unsubscribeConnection should forget the subscription once HTX acknowledges it")
+			assert.Equal(t, subscription.UnsubscribedState, s.State(), "unsubscribeConnection should mark the subscription unsubscribed")
+			if mockTests {
+				requests := venue.received(websocketPath(tc.url))
+				require.NotEmpty(t, requests, "the endpoint must receive the unsubscription")
+				assert.JSONEq(t, tc.unsubscribe, string(requests[len(requests)-1]), "unsubscribeConnection should send HTX's unsubscription request")
+			}
+		})
 	}
+	t.Run("topic not subscribed", func(t *testing.T) {
+		t.Parallel()
+		tc := subscriptionRequestCases()[0]
+		ex, _, conn := connectedSubscriptionTestExchange(t, &tc)
+		unsubscribed := &subscription.Subscription{Enabled: true, Asset: asset.Spot, Channel: subscription.AllTradesChannel, Pairs: currency.Pairs{btcusdtPair}, QualifiedChannel: "market.btcusdt.trade.detail"}
+		err := ex.unsubscribeConnection(t.Context(), conn, subscription.List{unsubscribed})
+		require.ErrorIs(t, err, errAPIResponse, "unsubscribeConnection must return HTX's refusal")
+		assert.ErrorContains(t, err, "unsub with not subbed topic (bad-request)", "unsubscribeConnection should return HTX's reason")
+	})
 }
 
 func TestChannelName(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, "market.BTC-USD.kline", channelName(&subscription.Subscription{Channel: subscription.CandlesChannel}, btcusdPair))
+	assert.Equal(t, "market.BTC-USD.kline", channelName(&subscription.Subscription{Channel: subscription.CandlesChannel}, btcusdPair), "candles should expand to the kline topic")
 	assert.Equal(t, "public.BTC-USD.funding_rate", channelName(&subscription.Subscription{Channel: wsFundingRateChannel}, btcusdPair), "funding-rate channel should expand to the HTX topic")
 	assert.Equal(t, "public.BTC-USD.funding_rate", channelName(&subscription.Subscription{Channel: wsFundingRateTopic}, btcusdPair), "saved funding-rate subscriptions should still expand")
-	assert.Equal(t, "trade.clearing#*#1", channelName(&subscription.Subscription{Channel: subscription.MyTradesChannel}, btcusdPair))
+	assert.Equal(t, "trade.clearing#*#1", channelName(&subscription.Subscription{Channel: subscription.MyTradesChannel}, btcusdPair), "private spot trades should expand to the clearing channel with cancellations")
 	type testCase struct {
 		channel string
 		want    string
@@ -553,16 +815,15 @@ func TestChannelName(t *testing.T) {
 		Channel:       subscription.MyOrdersChannel,
 		Authenticated: true,
 	}), "coin-margined private channels should retain the documented wildcard topic")
-	assert.Panics(t, func() { channelName(&subscription.Subscription{Channel: wsOrderbookChannel}, btcusdPair) })
+	assert.Panics(t, func() { channelName(&subscription.Subscription{Channel: wsOrderbookChannel}, btcusdPair) }, "an unknown channel should panic")
 }
 
 func TestIsWildcardChannel(t *testing.T) {
 	t.Parallel()
-	assert.False(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.CandlesChannel}))
-	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.MyOrdersChannel}))
-	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.MyAccountChannel}))
-	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: wsPositionsChannel, Authenticated: true}))
-	assert.Panics(t, func() { channelName(&subscription.Subscription{Channel: wsOrderbookChannel}) })
+	assert.False(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.CandlesChannel}), "market data channels should name their pairs")
+	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.MyOrdersChannel}), "private order channels should cover every pair")
+	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: subscription.MyAccountChannel}), "private account channels should cover every pair")
+	assert.True(t, isWildcardChannel(&subscription.Subscription{Channel: wsPositionsChannel, Authenticated: true}), "authenticated channels should cover every pair")
 }
 
 func TestGetErrResp(t *testing.T) {
@@ -585,15 +846,14 @@ func TestGetErrResp(t *testing.T) {
 	err = getErrResp([]byte(`{"op":"auth","err-code":2001,"err-msg":"invalid authentication"}`))
 	assert.ErrorIs(t, err, errAPIResponse, "derivative API errors should wrap the API sentinel")
 	assert.ErrorContains(t, err, "invalid authentication (2001)", "derivative websocket errors should include their numeric code")
+	assert.ErrorIs(t, getErrResp([]byte(`{"err-code":true}`)), common.ErrParsingWSField, "an error code of an unexpected type should be refused")
+	assert.ErrorIs(t, getErrResp([]byte(`{"code":"x"}`)), common.ErrParsingWSField, "a V2 code of an unexpected type should be refused")
 }
 
 func TestWebsocketSubscriptionKeyMatch(t *testing.T) {
 	t.Parallel()
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "exchange setup must succeed")
-	conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
-	require.NoError(t, err, "first connection must be created")
-	other, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
+	ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+	other, err := ex.Websocket.CreateTestConnection(exchange.WebsocketSpot)
 	require.NoError(t, err, "second connection must be created")
 	sub := &subscription.Subscription{Asset: asset.Spot, Channel: subscription.TickerChannel, QualifiedChannel: "market.btcusdt.detail", Pairs: currency.Pairs{btcusdtPair}}
 	key := wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: sub}, connection: conn}
@@ -639,32 +899,26 @@ func TestWebsocketSubscriptionKeyMatch(t *testing.T) {
 	})
 }
 
+func TestTopicKey(t *testing.T) {
+	t.Parallel()
+	_, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+	key := topicKey(conn, "market.btcusdt.detail")
+	assert.Equal(t, "market.btcusdt.detail", key.GetQualifiedChannel(), "topicKey should key the topic")
+	assert.True(t, key.Match(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: "market.btcusdt.detail"}}, connection: conn}), "topicKey should match the topic's subscription on the connection")
+}
+
 func TestWebsocketHandleSubscriptionResponse(t *testing.T) {
 	t.Parallel()
-	t.Run("spot nil connection", func(t *testing.T) {
-		t.Parallel()
-		require.ErrorIs(t, new(Exchange).wsHandleSubscriptionResponse(nil, wsSubOp, "orders", []byte(`{}`)), common.ErrNilPointer, "subscription response must require a connection")
-	})
-	t.Run("futures nil connection", func(t *testing.T) {
-		t.Parallel()
-		err := new(Exchange).wsHandleSubscriptionResponse(nil, wsSubOp, "orders.*", []byte(`{"op":"sub","topic":"orders.*"}`))
-		require.ErrorIs(t, err, common.ErrNilPointer, "derivative acknowledgement must reject nil connections")
-	})
 	for _, protocol := range []string{"public", "spot private", "derivative"} {
 		for _, operation := range []string{wsSubOp, wsUnsubOp} {
 			for _, rejected := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/rejected=%t", protocol, operation, rejected), func(t *testing.T) {
 					t.Parallel()
-					h := new(Exchange)
-					require.NoError(t, testexch.Setup(h), "exchange setup must succeed")
-					h.Name = t.Name()
-					conn, err := h.Websocket.CreateTestConnection(exchange.WebsocketSpot)
-					require.NoError(t, err, "connection must be created")
-					require.NoError(t, h.Websocket.TrackTestConnection(exchange.WebsocketSpot, conn), "connection must be tracked")
+					ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
 					channel := "market.btcusdt.detail"
 					sub := &subscription.Subscription{Asset: asset.Spot, Channel: subscription.TickerChannel, QualifiedChannel: channel, Pairs: currency.Pairs{btcusdtPair}}
 					sub.SetKey(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: sub}, connection: conn})
-					require.NoError(t, h.Websocket.AddSubscriptions(conn, sub), "pending subscription must register")
+					require.NoError(t, ex.Websocket.AddSubscriptions(conn, sub), "pending subscription must register")
 					if operation == wsUnsubOp {
 						require.NoError(t, sub.SetState(subscription.SubscribedState), "unsubscribe must start with an accepted subscription")
 					}
@@ -684,7 +938,7 @@ func TestWebsocketHandleSubscriptionResponse(t *testing.T) {
 						raw = fmt.Sprintf(`{"op":%q,"topic":%q,"code":%d}`, operation, channel, code)
 					}
 					// Process the next push without waiting for the request goroutine or batch to finish.
-					require.NoError(t, h.wsHandleData(t.Context(), conn, []byte(raw)), "acknowledgement must update registration before returning")
+					require.NoError(t, ex.wsHandleData(t.Context(), conn, []byte(raw)), "acknowledgement must update registration before returning")
 					retained := operation == wsSubOp && !rejected || operation == wsUnsubOp && rejected
 					if retained {
 						assert.Equal(t, subscription.SubscribedState, sub.State(), "accepted subscription should already be active")
@@ -692,39 +946,54 @@ func TestWebsocketHandleSubscriptionResponse(t *testing.T) {
 						assert.Equal(t, subscription.UnsubscribedState, sub.State(), "removed subscription should already be inactive")
 					}
 					assert.Empty(t, conn.Subscriptions().List(), "routing should not depend on batch connection bookkeeping")
-					err = h.wsHandleData(t.Context(), conn, []byte(`{"ch":"market.btcusdt.detail","tick":{"close":100}}`))
+					err = ex.wsHandleData(t.Context(), conn, fixtureFrames(t, "wsPublic.jsonl", channel)[0])
 					if retained {
 						require.NoError(t, err, "immediate push must resolve its accepted subscription")
-						stored, err := ticker.GetTicker(h.Name, btcusdtPair, asset.Spot)
+						stored, err := ticker.GetTicker(ex.Name, btcusdtPair, asset.Spot)
 						require.NoError(t, err, "immediate ticker must reach the shared store")
-						assert.Equal(t, 100.0, stored.Last, "immediate push should retain its price")
+						assert.Equal(t, 61291.15, stored.Last, "immediate push should retain its price")
 					} else {
 						require.ErrorIs(t, err, subscription.ErrNotFound, "push for removed subscription must not route")
 					}
-					select {
-					case response := <-responses:
-						require.NoError(t, response.Err, "acknowledgement must reach the request waiter")
-						assert.Equal(t, []byte(raw), response.Responses[0], "request waiter should receive the original reply")
-					case <-time.After(time.Second):
-						require.FailNow(t, "request waiter must receive its acknowledgement")
-					}
+					assert.Equal(t, []byte(raw), matchedResponse(t, responses), "request waiter should receive the original reply")
 				})
 			}
 		}
 	}
-	require.ErrorIs(t, new(Exchange).wsHandleSubscriptionResponse(nil, wsSubOp, "orders.*", nil), common.ErrNilPointer, "acknowledgement must require a connection")
-	type nilConnection struct{ websocket.Connection }
-	var typedNil *nilConnection
-	require.ErrorIs(t, new(Exchange).wsHandleSubscriptionResponse(typedNil, wsSubOp, "orders.*", nil), common.ErrNilPointer, "acknowledgement must reject a typed nil connection")
 }
 
 func TestWebsocketConnect(t *testing.T) {
 	t.Parallel()
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	h.SetEnabled(false)
-	err := h.wsConnect(t.Context(), nil)
-	require.ErrorIs(t, err, websocket.ErrWebsocketNotEnabled, "wsConnect must reject a disabled exchange")
+	t.Run("disabled exchange", func(t *testing.T) {
+		t.Parallel()
+		ex, conn := newChannelTestExchange(t, exchange.WebsocketSpot)
+		ex.SetEnabled(false)
+		require.ErrorIs(t, ex.wsConnect(t.Context(), conn), websocket.ErrWebsocketNotEnabled, "wsConnect must refuse a disabled exchange")
+	})
+	t.Run("market data endpoint", func(t *testing.T) {
+		t.Parallel()
+		ex, venue := newWebsocketTestExchange(t)
+		require.NoError(t, ex.SetPairs(currency.Pairs{btcusdtPair}, asset.Spot, true), "SetPairs must not error")
+		connectWebsocketTestExchange(t, ex, subscription.List{{Enabled: true, Asset: asset.Spot, Channel: subscription.TickerChannel}})
+		_, err := ex.Websocket.GetConnection(exchange.WebsocketSpot)
+		require.NoError(t, err, "GetConnection must find the dialled connection")
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			stored, err := ticker.GetTicker(ex.Name, btcusdtPair, asset.Spot)
+			if assert.NoError(c, err, "GetTicker should find the subscribed ticker") {
+				assert.Positive(c, stored.Last, "the subscribed ticker should be priced")
+			}
+		}, 30*time.Second, 50*time.Millisecond, "the dialled connection must deliver its subscription's pushes")
+		if mockTests {
+			// The heartbeat's reply and the subscription race each other to HTX, which can read the reply after
+			// streaming the subscription's pushes
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.ElementsMatch(c, []json.RawMessage{
+					json.RawMessage(`{"pong":1795405851619}`),
+					json.RawMessage(`{"id":"sub:market.btcusdt.detail","sub":"market.btcusdt.detail"}`),
+				}, venue.received(websocketPath(wsSpotURL+wsPublicPath)), "the connection should answer HTX's heartbeat and subscribe")
+			}, 30*time.Second, 50*time.Millisecond, "HTX should receive the heartbeat's reply and the subscription")
+		}
+	})
 }
 
 func TestGenerateSubscriptionsForAsset(t *testing.T) {
@@ -734,8 +1003,10 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 			t.Parallel()
 			h := new(Exchange)
 			require.NoError(t, testexch.Setup(h), "HTX setup must succeed")
-			futurePair := currency.NewPair(currency.BTC, currency.NewCode(time.Now().UTC().AddDate(0, 0, 7).Format("060102")))
-			pairs := currency.Pairs{currency.NewPair(currency.BTC, currency.NewCode("200101")), futurePair}
+			// The exchange clock, not the wall clock, decides which contracts have delivered
+			h.now = func() time.Time { return time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC) }
+			futurePair := currency.NewPair(currency.BTC, currency.NewCode("300104"))
+			pairs := currency.Pairs{currency.NewPair(currency.BTC, currency.NewCode("291228")), futurePair}
 			require.NoError(t, h.SetPairs(pairs, asset.Futures, false), "delivery pairs must be available")
 			require.NoError(t, h.SetPairs(pairs, asset.Futures, true), "delivery pairs must be enabled")
 			sub := &subscription.Subscription{Enabled: true, Asset: asset.Futures, Channel: subscription.TickerChannel}
@@ -806,7 +1077,7 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 		t.Run(fmt.Sprintf("valid spot survives unsupported funding connection/monitorShutdown=%t", monitorShutdown), func(t *testing.T) {
 			t.Parallel()
 			h := new(Exchange)
-			require.NoError(t, testexch.Setup(h))
+			require.NoError(t, testexch.Setup(h), "HTX setup must not error")
 			h.API.AuthenticatedWebsocketSupport = false
 			h.Features.Subscriptions = subscription.List{
 				{Enabled: true, Asset: asset.Spot, Channel: subscription.TickerChannel, Pairs: currency.Pairs{btcusdtPair}},
@@ -822,13 +1093,13 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 					assert.ErrorIs(t, err, websocket.ErrNotConnected, "Shutdown should not error")
 				}
 			})
-			require.NoError(t, h.Websocket.SetAllConnectionURLs("ws"+strings.TrimPrefix(server.URL, "http")))
+			require.NoError(t, h.Websocket.SetAllConnectionURLs("ws"+strings.TrimPrefix(server.URL, "http")), "SetAllConnectionURLs must not error")
 			err := h.Websocket.Connect(t.Context())
-			require.ErrorIs(t, err, websocket.ErrSubscriptionPartial)
-			require.ErrorIs(t, err, common.ErrNotYetImplemented)
+			require.ErrorIs(t, err, websocket.ErrSubscriptionPartial, "Connect must report the partial subscription")
+			require.ErrorIs(t, err, common.ErrNotYetImplemented, "Connect must report the unsupported funding channel")
 			conn, err := h.Websocket.GetConnection(exchange.WebsocketSpot)
 			require.NoError(t, err, "valid spot connection must survive")
-			assert.NotEmpty(t, conn.Subscriptions().List())
+			assert.NotEmpty(t, conn.Subscriptions().List(), "the valid spot subscription should be held")
 			if monitorShutdown {
 				require.NoError(t, h.Websocket.Disable(), "manager must stop reconnecting")
 				require.Eventually(t, func() bool { return !h.Websocket.IsConnected() }, 5*time.Second, 10*time.Millisecond, "monitor must shut down the disabled manager before cleanup")
@@ -848,7 +1119,7 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 			h.Features.Subscriptions[0].Enabled = false
 			subs, err := h.generateSubscriptionsForAsset(asset.CoinMarginedFutures, false)
 			require.NoError(t, err, "disabled legacy funding subscription must be preserved safely")
-			assert.Empty(t, subs)
+			assert.Empty(t, subs, "a disabled subscription should generate nothing")
 		})
 	}
 
@@ -887,7 +1158,7 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 		}
 	}
 	deliveryDate := time.Now().UTC().AddDate(0, 0, 7).Format("060102")
-	h.futureContractCodes = map[string]currency.Code{"CW": currency.NewCode(deliveryDate)}
+	h.deliveryAliases = map[string]aliasContract{"CW": {expiry: currency.NewCode(deliveryDate)}}
 	deliveryPairs := currency.Pairs{currency.NewPairWithDelimiter("BTC", deliveryDate, "-")}
 	require.NoError(t, h.SetPairs(deliveryPairs, asset.Futures, false), "available delivery pairs must be set")
 	require.NoError(t, h.SetPairs(deliveryPairs, asset.Futures, true), "enabled delivery pairs must be set")
@@ -908,20 +1179,20 @@ func TestGenerateSubscriptionsForAsset(t *testing.T) {
 	require.Len(t, subs, 1, "scoped delivery subscription must not expand to every enabled contract")
 	assert.Equal(t, deliveryPairs, subs[0].Pairs, "scoped delivery subscription should preserve its configured pair")
 	beforeRollover := subs[0].QualifiedChannel
-	h.futureContractCodes = map[string]currency.Code{"CW": currency.NewCode("250905")}
+	h.deliveryAliases = map[string]aliasContract{"CW": {expiry: currency.NewCode("250905")}}
 	subs, err = h.generateSubscriptionsForAsset(asset.Futures, false)
 	require.NoError(t, err, "generation after rollover must succeed")
-	require.Len(t, subs, 1)
+	require.Len(t, subs, 1, "generation after rollover must keep the scoped subscription")
 	assert.Equal(t, beforeRollover, subs[0].QualifiedChannel, "dated topic should remain stable across rollover and reconnect generation")
 	aliasPair := currency.NewPairWithDelimiter("BTC", "CW", "_")
-	require.NoError(t, h.SetPairs(currency.Pairs{multipleDeliveryPairs[0], multipleDeliveryPairs[1], aliasPair}, asset.Futures, false))
-	require.NoError(t, h.SetPairs(currency.Pairs{aliasPair}, asset.Futures, true))
+	require.NoError(t, h.SetPairs(currency.Pairs{multipleDeliveryPairs[0], multipleDeliveryPairs[1], aliasPair}, asset.Futures, false), "alias pairs must be available")
+	require.NoError(t, h.SetPairs(currency.Pairs{aliasPair}, asset.Futures, true), "alias pairs must be enabled")
 	h.Features.Subscriptions[0].Pairs = currency.Pairs{aliasPair}
 	subs, err = h.generateSubscriptionsForAsset(asset.Futures, false)
-	require.NoError(t, err)
-	require.Len(t, subs, 1)
+	require.NoError(t, err, "alias subscription generation must not error")
+	require.Len(t, subs, 1, "alias subscription generation must keep the scoped subscription")
 	assert.Contains(t, subs[0].QualifiedChannel, "BTC_CW", "alias pairs should retain their moving venue aliases")
-	assert.Equal(t, currency.Pairs{aliasPair}, subs[0].Pairs)
+	assert.Equal(t, currency.Pairs{aliasPair}, subs[0].Pairs, "alias subscription should keep its configured pair")
 
 	require.NoError(t, h.CurrencyPairs.SetAssetEnabled(asset.Futures, false), "delivery futures must be disabled")
 	subs, err = h.generateSubscriptionsForAsset(asset.Futures, false)
@@ -952,72 +1223,6 @@ func TestIsExpiredDeliveryContract(t *testing.T) {
 			assert.Equal(t, tc.expired, isExpiredDeliveryContract(currency.NewPair(currency.BTC, currency.NewCode(tc.quote)), tc.now), "expiry should follow the delivery instant")
 		})
 	}
-}
-
-func TestGetWebsocketConnection(t *testing.T) {
-	t.Parallel()
-	h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-	type testCase struct {
-		name          string
-		asset         asset.Item
-		authenticated bool
-		endpoint      exchange.URL
-	}
-	for _, tt := range []testCase{
-		{name: "spot public", asset: asset.Spot, endpoint: exchange.WebsocketSpot},
-		{name: "spot private", asset: asset.Spot, authenticated: true, endpoint: exchange.WebsocketPrivate},
-		{name: "delivery public", asset: asset.Futures, endpoint: exchange.WebsocketFutures},
-		{name: "delivery private", asset: asset.Futures, authenticated: true, endpoint: exchange.WebsocketFuturesPrivate},
-		{name: "coin public", asset: asset.CoinMarginedFutures, endpoint: exchange.WebsocketCoinMargined},
-		{name: "coin private", asset: asset.CoinMarginedFutures, authenticated: true, endpoint: exchange.WebsocketCoinMarginedPrivate},
-		{name: "USDT public", asset: asset.USDTMarginedFutures, endpoint: exchange.WebsocketUSDTMargined},
-		{name: "USDT private", asset: asset.USDTMarginedFutures, authenticated: true, endpoint: exchange.WebsocketUSDTMarginedPrivate},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			conn, err := h.getWebsocketConnection(&subscription.Subscription{Asset: tt.asset, Authenticated: tt.authenticated})
-			require.NoError(t, err, "getWebsocketConnection must find the asset connection")
-			expected, err := h.Websocket.GetConnection(tt.endpoint)
-			require.NoError(t, err, "expected websocket connection must be available")
-			assert.Equal(t, expected, conn, "subscription should route to its dedicated connection")
-		})
-	}
-
-	_, err := h.getWebsocketConnection(&subscription.Subscription{Asset: asset.Binary})
-	require.ErrorIs(t, err, asset.ErrNotSupported, "getWebsocketConnection must reject unsupported assets")
-}
-
-func TestSubscribeConnection(t *testing.T) {
-	t.Parallel()
-	h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-	conn, err := h.Websocket.GetConnection(exchange.WebsocketCoinMarginedPrivate)
-	require.NoError(t, err, "coin-margined private websocket connection must be available")
-	sub := &subscription.Subscription{
-		Asset:            asset.CoinMarginedFutures,
-		Channel:          subscription.MyOrdersChannel,
-		Authenticated:    true,
-		Pairs:            currency.Pairs{btcusdPair},
-		QualifiedChannel: "orders.*",
-	}
-	err = h.subscribeConnection(t.Context(), conn, subscription.List{sub})
-	require.NoError(t, err, "subscribeConnection must not error")
-	assert.Equal(t, subscription.SubscribedState, sub.State(), "subscription should be active")
-}
-
-func TestUnsubscribeConnection(t *testing.T) {
-	t.Parallel()
-	h := testexch.MockWebsocketInstance[Exchange](t, mockws.CurryWsMockUpgrader(t, wsFixture))
-	conn, err := h.Websocket.GetConnection(exchange.WebsocketSpot)
-	require.NoError(t, err, "spot websocket connection must be available")
-	sub := &subscription.Subscription{
-		Asset:            asset.CoinMarginedFutures,
-		Channel:          subscription.TickerChannel,
-		Pairs:            currency.Pairs{btcusdPair},
-		QualifiedChannel: "market.BTC-USD.detail",
-	}
-	require.NoError(t, h.subscribeConnection(t.Context(), conn, subscription.List{sub}), "subscribeConnection must not error")
-	require.NoError(t, h.unsubscribeConnection(t.Context(), conn, subscription.List{sub}), "unsubscribeConnection must not error")
-	assert.Nil(t, conn.Subscriptions().Get(sub), "subscription should be removed")
 }
 
 func TestWebsocketSubscriptionKeyGetQualifiedChannel(t *testing.T) {

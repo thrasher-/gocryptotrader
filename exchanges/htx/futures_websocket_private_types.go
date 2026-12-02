@@ -10,7 +10,9 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-type wsFuturesAuthRequest struct {
+// FuturesWebsocketAuthenticationRequest authenticates a delivery, coin-margined or USDT-margined notification or trade
+// connection
+type FuturesWebsocketAuthenticationRequest struct {
 	Operation        string `json:"op"`
 	AuthType         string `json:"type"`
 	AccessKeyID      string `json:"AccessKeyId"`
@@ -20,22 +22,25 @@ type wsFuturesAuthRequest struct {
 	Signature        string `json:"Signature"`
 }
 
-type wsFuturesSubscriptionRequest struct {
+// FuturesWebsocketSubscriptionRequest subscribes to or unsubscribes from a delivery or coin-margined notification topic
+type FuturesWebsocketSubscriptionRequest struct {
 	Operation string `json:"op"`
 	Topic     string `json:"topic"`
 }
 
-type wsV5FuturesSubscriptionRequest struct {
+// V5WebsocketSubscriptionRequest subscribes to or unsubscribes from a USDT-margined notification topic, for every
+// contract when ContractCode is *; the account topic takes none
+type V5WebsocketSubscriptionRequest struct {
 	Operation    string `json:"op"`
 	Topic        string `json:"topic"`
 	ContractCode string `json:"contract_code,omitempty"`
 }
 
-// wsFuturesTimestamp validates the heartbeat while preserving its JSON representation for the reply.
-type wsFuturesTimestamp string
+// FuturesWebsocketTimestamp validates the heartbeat while preserving its JSON representation for the reply.
+type FuturesWebsocketTimestamp string
 
 // UnmarshalJSON accepts HTX's numeric and quoted Unix timestamps.
-func (t *wsFuturesTimestamp) UnmarshalJSON(data []byte) error {
+func (t *FuturesWebsocketTimestamp) UnmarshalJSON(data []byte) error {
 	var parsed types.Time
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
@@ -43,18 +48,19 @@ func (t *wsFuturesTimestamp) UnmarshalJSON(data []byte) error {
 	if parsed.Time().IsZero() {
 		return fmt.Errorf("%w: missing futures websocket timestamp", common.ErrParsingWSField)
 	}
-	*t = wsFuturesTimestamp(data)
+	*t = FuturesWebsocketTimestamp(data)
 	return nil
 }
 
 // MarshalJSON echoes the validated timestamp without converting its JSON type.
-func (t wsFuturesTimestamp) MarshalJSON() ([]byte, error) {
+func (t FuturesWebsocketTimestamp) MarshalJSON() ([]byte, error) {
 	return []byte(t), nil
 }
 
-type wsFuturesPong struct {
-	Operation string             `json:"op"`
-	Timestamp wsFuturesTimestamp `json:"ts"`
+// FuturesWebsocketPong answers a notification or trade connection's heartbeat with its timestamp
+type FuturesWebsocketPong struct {
+	Operation string                    `json:"op"`
+	Timestamp FuturesWebsocketTimestamp `json:"ts"`
 }
 
 // legacyFuturesWSOrder holds the common order fields shared by delivery and coin-margined notifications.
@@ -112,6 +118,10 @@ type FuturesWebsocketSubOrder struct {
 	Profit            float64                       `json:"profit"`
 	FeeAsset          currency.Code                 `json:"fee_asset"`
 	CancelledAt       types.Time                    `json:"canceled_at"`
+	CancelledSource   string                        `json:"canceled_source"`
+	RealProfit        float64                       `json:"real_profit"`
+	IsTPSL            uint64                        `json:"is_tpsl"`
+	LiquidationType   string                        `json:"liquidation_type"`
 	Trade             []LegacyFuturesWebsocketTrade `json:"trade"`
 }
 
@@ -137,6 +147,8 @@ type FuturesWebsocketSubMatchOrder struct {
 	Volume         float64                       `json:"volume"`
 	TradeVolume    float64                       `json:"trade_volume"`
 	ClientOrderID  uint64                        `json:"client_order_id"`
+	OrderSource    string                        `json:"order_source"`
+	IsTPSL         uint64                        `json:"is_tpsl"`
 	Trade          []LegacyFuturesWebsocketTrade `json:"trade"`
 }
 
@@ -180,6 +192,8 @@ type LegacyFuturesWebsocketTrade struct {
 	CreatedAt     types.Time    `json:"created_at"`
 	Role          string        `json:"role"`
 	FeeAsset      currency.Code `json:"fee_asset"`
+	Profit        float64       `json:"profit"`
+	RealProfit    float64       `json:"real_profit"`
 }
 
 // FuturesWebsocketEquity reports balance, margin and profit changes for a delivery settlement currency.
@@ -216,6 +230,8 @@ type FuturesWebsocketPosition struct {
 	LeverageRate   float64 `json:"lever_rate"`
 	Direction      string  `json:"direction"`
 	LastPrice      float64 `json:"last_price"`
+	// ADLRiskPercent is the position's auto-deleveraging risk level, 1 to 5
+	ADLRiskPercent types.Number `json:"adl_risk_percent"`
 }
 
 // FuturesWebsocketTriggerOrder reports trigger execution or cancellation, including any resulting order identifier.

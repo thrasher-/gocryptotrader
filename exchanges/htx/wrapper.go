@@ -1,6 +1,7 @@
 package htx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -186,17 +187,6 @@ func (e *Exchange) SetDefaults() {
 	e.WebsocketResponseCheckTimeout = exchange.DefaultWebsocketResponseCheckTimeout
 }
 
-// Bootstrap ensures that future contract expiry codes are loaded if AutoPairUpdates is not enabled
-func (e *Exchange) Bootstrap(ctx context.Context) (continueBootstrap bool, err error) {
-	continueBootstrap = true
-
-	if !e.GetEnabledFeatures().AutoPairUpdates && e.SupportsAsset(asset.Futures) {
-		_, err = e.FetchTradablePairs(ctx, asset.Futures)
-	}
-
-	return continueBootstrap, err
-}
-
 // Setup sets user configuration
 func (e *Exchange) Setup(exch *config.Exchange) error {
 	err := exch.Validate()
@@ -321,8 +311,8 @@ func (e *Exchange) FetchTradablePairs(ctx context.Context, a asset.Item) (curren
 				continue
 			}
 
-			pair, err := currency.NewPairFromStrings(symbols[x].BaseCurrency,
-				symbols[x].QuoteCurrency)
+			pair, err := currency.NewPairFromStrings(symbols[x].BaseCurrency.String(),
+				symbols[x].QuoteCurrency.String())
 			if err != nil {
 				return nil, err
 			}
@@ -346,7 +336,7 @@ func (e *Exchange) FetchTradablePairs(ctx context.Context, a asset.Item) (curren
 			pairs = append(pairs, pair)
 		}
 	case asset.USDTMarginedFutures:
-		symbols, err := e.GetLinearSwapMarkets(ctx, currency.EMPTYPAIR, "", "swap", "swap")
+		symbols, err := e.GetLinearSwapMarkets(ctx, &LinearSwapMarketsRequest{ContractType: contractTypeSwap, BusinessType: contractTypeSwap})
 		if err != nil {
 			return nil, err
 		}
@@ -363,36 +353,24 @@ func (e *Exchange) FetchTradablePairs(ctx context.Context, a asset.Item) (curren
 			pairs = append(pairs, pair)
 		}
 	case asset.Futures:
-		symbols, err := e.FuturesGetContractInfo(ctx, "", "", currency.EMPTYPAIR)
+		contracts, err := e.FuturesGetContractInfo(ctx, currency.EMPTYCODE, "", currency.EMPTYPAIR)
 		if err != nil {
 			return nil, err
 		}
-		pairs = make([]currency.Pair, 0, len(symbols.Contracts))
-		expiryCodeDates := map[string]currency.Code{}
-		for i := range symbols.Contracts {
-			c := symbols.Contracts[i]
-			if c.ContractStatus != 1 {
+		pairs = make([]currency.Pair, 0, len(contracts))
+		for i := range contracts {
+			if !slices.Contains(tradableDeliveryContractStatuses, contracts[i].ContractStatus) {
 				continue
 			}
-			pair, err := currency.NewPairFromString(c.ContractCode)
+			pair, err := currency.NewPairFromString(contracts[i].ContractCode)
 			if err != nil {
 				return nil, err
 			}
 			pairs = append(pairs, pair)
-			if cType, ok := contractExpiryNames[c.ContractType]; ok {
-				if v, ok := expiryCodeDates[cType]; !ok {
-					expiryCodeDates[cType] = currency.NewCode(pair.Quote.String())
-				} else if v.String() != pair.Quote.String() {
-					return nil, fmt.Errorf("%w: %s (%s vs %s)", errInconsistentContractExpiry, cType, v.String(), pair.Quote.String())
-				}
-			}
 		}
-		// We cache contract expiries on the exchange locally right now because there's no exchange base holder for them
-		// It's not as dangerous as it seems, because when contracts change, so would tradeable pairs,
-		// so by caching them in FetchTradablePairs we're not adding any extra-layer of out-of-date data
-		e.futureContractCodesMutex.Lock()
-		e.futureContractCodes = expiryCodeDates
-		e.futureContractCodesMutex.Unlock()
+		if err := e.cacheDeliveryAliases(contracts); err != nil {
+			return nil, err
+		}
 	}
 	return pairs, nil
 }
@@ -438,7 +416,7 @@ func (e *Exchange) UpdateCurrencyStates(ctx context.Context, a asset.Item) error
 		updates[currencies[i].Currency] = currencystate.Options{
 			Deposit:  new(canDeposit),
 			Withdraw: new(canWithdraw),
-			Trade:    new(currencies[i].InstStatus == "normal"),
+			Trade:    new(currencies[i].InstrumentStatus == "normal"),
 		}
 	}
 	return e.States.UpdateAll(a, updates)
@@ -481,7 +459,7 @@ func (e *Exchange) UpdateTickers(ctx context.Context, a asset.Item) error {
 				Pair:         cp,
 				ExchangeName: e.Name,
 				AssetType:    a,
-				LastUpdated:  time.Now(),
+				LastUpdated:  ticks.Timestamp.Time(),
 			})
 			if err != nil {
 				errs = common.AppendError(errs, err)
@@ -581,7 +559,7 @@ func (e *Exchange) UpdateTickers(ctx context.Context, a asset.Item) error {
 			}
 		}
 	case asset.Futures:
-		ticks := []FuturesBatchTicker{}
+		ticks := []FuturesBatchTickerResponse{}
 		if futureTicks, err := e.GetBatchFuturesContracts(ctx); err != nil {
 			errs = common.AppendError(errs, err)
 		} else {
@@ -594,7 +572,7 @@ func (e *Exchange) UpdateTickers(ctx context.Context, a asset.Item) error {
 			if ticks[i].Symbol != "" {
 				cp, err = currency.NewPairFromString(ticks[i].Symbol)
 				if err == nil {
-					cp, err = e.pairFromContractExpiryCode(cp)
+					cp, err = e.resolveDeliveryAlias(ctx, cp)
 				}
 				if err == nil {
 					cp, enabled, err = e.MatchSymbolCheckEnabled(cp.String(), a, true)
@@ -664,9 +642,9 @@ func (e *Exchange) inverseContractQuoteVolume(ctx context.Context, p currency.Pa
 	if contracts == 0 {
 		return 0, nil
 	}
-	if a == asset.Futures && slices.Contains(validContractExpiryCodes, p.Quote.Upper().String()) {
+	if a == asset.Futures {
 		var err error
-		if p, err = e.pairFromContractExpiryCode(p.Upper()); err != nil {
+		if p, err = e.resolveDeliveryAlias(ctx, p.Upper()); err != nil {
 			return 0, err
 		}
 	}
@@ -703,16 +681,16 @@ func (e *Exchange) UpdateTicker(ctx context.Context, p currency.Pair, a asset.It
 		if err != nil {
 			return nil, err
 		}
-		bid, bidSize := bookLevel(tickerData.Bid)
-		ask, askSize := bookLevel(tickerData.Ask)
+		bid, bidSize := bookLevel(tickerData.Tick.Bid)
+		ask, askSize := bookLevel(tickerData.Tick.Ask)
 		if err := ticker.ProcessTicker(&ticker.Price{
-			High:         tickerData.High,
-			Low:          tickerData.Low,
-			BaseVolume:   tickerData.Amount,
-			QuoteVolume:  tickerData.Volume,
-			Open:         tickerData.Open,
-			Last:         tickerData.Close,
-			Close:        tickerData.Close,
+			High:         tickerData.Tick.High,
+			Low:          tickerData.Tick.Low,
+			BaseVolume:   tickerData.Tick.Amount,
+			QuoteVolume:  tickerData.Tick.Volume,
+			Open:         tickerData.Tick.Open,
+			Last:         tickerData.Tick.Close,
+			Close:        tickerData.Tick.Close,
 			Bid:          bid,
 			BidSize:      bidSize,
 			Ask:          ask,
@@ -729,22 +707,25 @@ func (e *Exchange) UpdateTicker(ctx context.Context, p currency.Pair, a asset.It
 		if err != nil {
 			return nil, err
 		}
-		bid, bidSize := bookLevel(marketData.Tick.Bid)
-		ask, askSize := bookLevel(marketData.Tick.Ask)
-		quoteVolume, err := e.inverseContractQuoteVolume(ctx, p, a, marketData.Tick.Volume.Float64())
+		if marketData == nil {
+			return nil, errEmptyResult
+		}
+		bid, bidSize := bookLevel(marketData.Bid)
+		ask, askSize := bookLevel(marketData.Ask)
+		quoteVolume, err := e.inverseContractQuoteVolume(ctx, p, a, marketData.Volume.Float64())
 		if err != nil {
 			return nil, err
 		}
 		if err := ticker.ProcessTicker(&ticker.Price{
-			High:        marketData.Tick.High.Float64(),
-			Low:         marketData.Tick.Low.Float64(),
-			BaseVolume:  marketData.Tick.Amount.Float64(),
+			High:        marketData.High.Float64(),
+			Low:         marketData.Low.Float64(),
+			BaseVolume:  marketData.Amount.Float64(),
 			QuoteVolume: quoteVolume,
-			Open:        marketData.Tick.Open.Float64(),
-			Last:        marketData.Tick.Close.Float64(),
-			Close:       marketData.Tick.Close.Float64(),
+			Open:        marketData.Open.Float64(),
+			Last:        marketData.Close.Float64(),
+			Close:       marketData.Close.Float64(),
 			Pair:        p, Bid: bid, BidSize: bidSize, Ask: ask, AskSize: askSize,
-			ExchangeName: e.Name, AssetType: a,
+			ExchangeName: e.Name, AssetType: a, LastUpdated: marketData.Timestamp.Time(),
 		}); err != nil {
 			return nil, err
 		}
@@ -753,19 +734,22 @@ func (e *Exchange) UpdateTicker(ctx context.Context, p currency.Pair, a asset.It
 		if err != nil {
 			return nil, err
 		}
-		bid, bidSize := bookLevel(marketData.Tick.Bid)
-		ask, askSize := bookLevel(marketData.Tick.Ask)
+		if marketData == nil {
+			return nil, errEmptyResult
+		}
+		bid, bidSize := bookLevel(marketData.Bid)
+		ask, askSize := bookLevel(marketData.Ask)
 		// vol counts contracts on this endpoint, so it cannot supply quote volume.
 		if err := ticker.ProcessTicker(&ticker.Price{
-			High:        marketData.Tick.High.Float64(),
-			Low:         marketData.Tick.Low.Float64(),
-			BaseVolume:  marketData.Tick.Amount.Float64(),
-			QuoteVolume: marketData.Tick.TradeTurnover.Float64(),
-			Open:        marketData.Tick.Open.Float64(),
-			Last:        marketData.Tick.Close.Float64(),
-			Close:       marketData.Tick.Close.Float64(),
+			High:        marketData.High.Float64(),
+			Low:         marketData.Low.Float64(),
+			BaseVolume:  marketData.Amount.Float64(),
+			QuoteVolume: marketData.TradeTurnover.Float64(),
+			Open:        marketData.Open.Float64(),
+			Last:        marketData.Close.Float64(),
+			Close:       marketData.Close.Float64(),
 			Pair:        p, Bid: bid, BidSize: bidSize, Ask: ask, AskSize: askSize,
-			ExchangeName: e.Name, AssetType: a,
+			ExchangeName: e.Name, AssetType: a, LastUpdated: marketData.Timestamp.Time(),
 		}); err != nil {
 			return nil, err
 		}
@@ -774,22 +758,22 @@ func (e *Exchange) UpdateTicker(ctx context.Context, p currency.Pair, a asset.It
 		if err != nil {
 			return nil, err
 		}
-		bid, bidSize := bookLevel(marketData.Tick.Bid)
-		ask, askSize := bookLevel(marketData.Tick.Ask)
-		quoteVolume, err := e.inverseContractQuoteVolume(ctx, p, a, marketData.Tick.Volume.Float64())
+		bid, bidSize := bookLevel(marketData.Bid)
+		ask, askSize := bookLevel(marketData.Ask)
+		quoteVolume, err := e.inverseContractQuoteVolume(ctx, p, a, marketData.Volume.Float64())
 		if err != nil {
 			return nil, err
 		}
 		if err := ticker.ProcessTicker(&ticker.Price{
-			High:        marketData.Tick.High.Float64(),
-			Low:         marketData.Tick.Low.Float64(),
-			BaseVolume:  marketData.Tick.Amount.Float64(),
+			High:        marketData.High.Float64(),
+			Low:         marketData.Low.Float64(),
+			BaseVolume:  marketData.Amount.Float64(),
 			QuoteVolume: quoteVolume,
-			Open:        marketData.Tick.Open.Float64(),
-			Last:        marketData.Tick.Close.Float64(),
-			Close:       marketData.Tick.Close.Float64(),
+			Open:        marketData.Open.Float64(),
+			Last:        marketData.Close.Float64(),
+			Close:       marketData.Close.Float64(),
 			Pair:        p, Bid: bid, BidSize: bidSize, Ask: ask, AskSize: askSize,
-			ExchangeName: e.Name, AssetType: a,
+			ExchangeName: e.Name, AssetType: a, LastUpdated: marketData.Timestamp.Time(),
 		}); err != nil {
 			return nil, err
 		}
@@ -819,7 +803,7 @@ func (e *Exchange) UpdateOrderbookWithLimit(ctx context.Context, p currency.Pair
 	var err error
 	switch assetType {
 	case asset.Spot:
-		var orderbookNew *Orderbook
+		var orderbookNew *OrderBookResponse
 		orderbookNew, err = e.GetDepth(ctx,
 			&OrderBookRequest{
 				Symbol: p,
@@ -828,6 +812,7 @@ func (e *Exchange) UpdateOrderbookWithLimit(ctx context.Context, p currency.Pair
 		if err != nil {
 			return book, err
 		}
+		book.LastUpdated = orderbookNew.Timestamp.Time()
 
 		book.Bids = make(orderbook.Levels, len(orderbookNew.Bids))
 		for x := range orderbookNew.Bids {
@@ -845,23 +830,24 @@ func (e *Exchange) UpdateOrderbookWithLimit(ctx context.Context, p currency.Pair
 		}
 
 	case asset.Futures:
-		var orderbookNew *FuturesOrderbook
+		var orderbookNew *FuturesMarketDepthResponse
 		orderbookNew, err = e.FuturesGetMarketDepth(ctx, p, "step0")
 		if err != nil {
 			return book, err
 		}
+		book.LastUpdated = orderbookNew.Timestamp.Time()
 
 		book.Asks = make(orderbook.Levels, len(orderbookNew.Asks))
 		for x := range orderbookNew.Asks {
 			book.Asks[x] = orderbook.Level{
-				Amount: orderbookNew.Asks[x].Quantity,
+				Amount: orderbookNew.Asks[x].Amount,
 				Price:  orderbookNew.Asks[x].Price,
 			}
 		}
 		book.Bids = make(orderbook.Levels, len(orderbookNew.Bids))
 		for y := range orderbookNew.Bids {
 			book.Bids[y] = orderbook.Level{
-				Amount: orderbookNew.Bids[y].Quantity,
+				Amount: orderbookNew.Bids[y].Amount,
 				Price:  orderbookNew.Bids[y].Price,
 			}
 		}
@@ -872,42 +858,50 @@ func (e *Exchange) UpdateOrderbookWithLimit(ctx context.Context, p currency.Pair
 		if err != nil {
 			return book, err
 		}
+		if orderbookNew == nil {
+			return book, errEmptyResult
+		}
+		book.LastUpdated = orderbookNew.Timestamp.Time()
 
-		book.Asks = make(orderbook.Levels, len(orderbookNew.Tick.Asks))
-		for x := range orderbookNew.Tick.Asks {
+		book.Asks = make(orderbook.Levels, len(orderbookNew.Asks))
+		for x := range orderbookNew.Asks {
 			book.Asks[x] = orderbook.Level{
-				Amount: orderbookNew.Tick.Asks[x][1],
-				Price:  orderbookNew.Tick.Asks[x][0],
+				Amount: orderbookNew.Asks[x][1],
+				Price:  orderbookNew.Asks[x][0],
 			}
 		}
 
-		book.Bids = make(orderbook.Levels, len(orderbookNew.Tick.Bids))
-		for y := range orderbookNew.Tick.Bids {
+		book.Bids = make(orderbook.Levels, len(orderbookNew.Bids))
+		for y := range orderbookNew.Bids {
 			book.Bids[y] = orderbook.Level{
-				Amount: orderbookNew.Tick.Bids[y][1],
-				Price:  orderbookNew.Tick.Bids[y][0],
+				Amount: orderbookNew.Bids[y][1],
+				Price:  orderbookNew.Bids[y][0],
 			}
 		}
 	case asset.USDTMarginedFutures:
-		var orderbookNew *SwapMarketDepthResponse
+		var orderbookNew *LinearSwapMarketDepthResponse
 		orderbookNew, err = e.GetLinearSwapMarketDepth(ctx, p, "step0")
 		if err != nil {
 			return book, err
 		}
+		if orderbookNew == nil {
+			return book, errEmptyResult
+		}
+		book.LastUpdated = orderbookNew.Timestamp.Time()
 
-		book.Asks = make(orderbook.Levels, len(orderbookNew.Tick.Asks))
-		for x := range orderbookNew.Tick.Asks {
+		book.Asks = make(orderbook.Levels, len(orderbookNew.Asks))
+		for x := range orderbookNew.Asks {
 			book.Asks[x] = orderbook.Level{
-				Amount: orderbookNew.Tick.Asks[x][1],
-				Price:  orderbookNew.Tick.Asks[x][0],
+				Amount: orderbookNew.Asks[x][1],
+				Price:  orderbookNew.Asks[x][0],
 			}
 		}
 
-		book.Bids = make(orderbook.Levels, len(orderbookNew.Tick.Bids))
-		for y := range orderbookNew.Tick.Bids {
+		book.Bids = make(orderbook.Levels, len(orderbookNew.Bids))
+		for y := range orderbookNew.Bids {
 			book.Bids[y] = orderbook.Level{
-				Amount: orderbookNew.Tick.Bids[y][1],
-				Price:  orderbookNew.Tick.Bids[y][0],
+				Amount: orderbookNew.Bids[y][1],
+				Price:  orderbookNew.Bids[y][0],
 			}
 		}
 	default:
@@ -925,7 +919,7 @@ func (e *Exchange) UpdateOrderbookWithLimit(ctx context.Context, p currency.Pair
 }
 
 // GetAccountID returns the account ID for trades
-func (e *Exchange) GetAccountID(ctx context.Context) ([]Account, error) {
+func (e *Exchange) GetAccountID(ctx context.Context) ([]AccountResponse, error) {
 	acc, err := e.GetAccounts(ctx)
 	if err != nil {
 		return nil, err
@@ -952,14 +946,14 @@ func (e *Exchange) UpdateAccountBalances(ctx context.Context, assetType asset.It
 				continue
 			}
 			a := accounts.NewSubAccount(assetType, strconv.FormatUint(resp[i].ID, 10))
-			balances, err := e.GetAccountBalance(ctx, a.ID)
+			balances, err := e.GetAccountBalance(ctx, resp[i].ID)
 			if err != nil {
 				return nil, err
 			}
-			for j := range balances {
-				amount := balances[j].Balance.Float64()
-				code := balances[j].Currency.Upper()
-				switch balances[j].Type {
+			for j := range balances.Balances {
+				amount := balances.Balances[j].Balance.Float64()
+				code := balances.Balances[j].Currency.Upper()
+				switch balances.Balances[j].Type {
 				case "frozen":
 					err = a.Balances.Add(code, accounts.Balance{Total: amount, Hold: amount})
 				case "trade":
@@ -979,29 +973,21 @@ func (e *Exchange) UpdateAccountBalances(ctx context.Context, assetType asset.It
 			return nil, err
 		}
 		subAccts = accounts.SubAccounts{accounts.NewSubAccount(assetType, "")}
-		for i := range mainResp.Accounts {
-			subAccts[0].Balances.Set(mainResp.Accounts[i].Symbol, accounts.Balance{
-				Total: mainResp.Accounts[i].MarginBalance,
-				Hold:  mainResp.Accounts[i].MarginFrozen,
-				Free:  mainResp.Accounts[i].MarginAvailable,
-			})
+		for i := range mainResp {
+			subAccts[0].Balances.Set(mainResp[i].Symbol, contractBalance(mainResp[i].MarginBalance, mainResp[i].MarginPosition, mainResp[i].MarginFrozen, mainResp[i].MarginAvailable))
 		}
-		subResp, err := e.GetSwapAllSubAccAssets(ctx, currency.EMPTYPAIR)
+		subResp, err := e.GetSwapAllSubAccountAssets(ctx, currency.EMPTYPAIR)
 		if err != nil {
 			return nil, err
 		}
-		for i := range subResp.Assets {
-			resp, err := e.SwapSingleSubAccAssets(ctx, currency.EMPTYPAIR, subResp.Assets[i].SubUID)
+		for i := range subResp {
+			resp, err := e.GetSwapSubAccountAssets(ctx, currency.EMPTYPAIR, subResp[i].SubUID)
 			if err != nil {
 				return nil, err
 			}
-			a := accounts.NewSubAccount(assetType, strconv.FormatUint(subResp.Assets[i].SubUID, 10))
-			for j := range resp.Accounts {
-				a.Balances.Set(resp.Accounts[j].Symbol, accounts.Balance{
-					Total: resp.Accounts[j].MarginBalance,
-					Hold:  resp.Accounts[j].MarginFrozen,
-					Free:  resp.Accounts[j].MarginAvailable,
-				})
+			a := accounts.NewSubAccount(assetType, strconv.FormatUint(subResp[i].SubUID, 10))
+			for j := range resp {
+				a.Balances.Set(resp[j].Symbol, contractBalance(resp[j].MarginBalance, resp[j].MarginPosition, resp[j].MarginFrozen, resp[j].MarginAvailable))
 			}
 			subAccts = subAccts.Merge(a)
 		}
@@ -1014,12 +1000,12 @@ func (e *Exchange) UpdateAccountBalances(ctx context.Context, assetType asset.It
 			return nil, errEmptyResult
 		}
 		subAccts = accounts.SubAccounts{accounts.NewSubAccount(assetType, "")}
-		for i := range resp.Balance.CurrencyBalances {
-			curr := resp.Balance.CurrencyBalances[i].Currency
-			free := v5FreeMargin(&resp.Balance.CurrencyBalances[i])
+		for i := range resp.Details {
+			curr := resp.Details[i].Currency
+			free := v5FreeMargin(&resp.Details[i])
 			subAccts[0].Balances.Set(curr, accounts.Balance{
-				Total: resp.Balance.CurrencyBalances[i].Equity.Float64() + resp.Balance.CurrencyBalances[i].IsolatedEquity.Float64(),
-				Hold:  resp.Balance.CurrencyBalances[i].Equity.Float64() + resp.Balance.CurrencyBalances[i].IsolatedEquity.Float64() - free,
+				Total: resp.Details[i].Equity.Float64() + resp.Details[i].IsolatedEquity.Float64(),
+				Hold:  resp.Details[i].Equity.Float64() + resp.Details[i].IsolatedEquity.Float64() - free,
 				Free:  free,
 			})
 		}
@@ -1029,29 +1015,21 @@ func (e *Exchange) UpdateAccountBalances(ctx context.Context, assetType asset.It
 			return nil, err
 		}
 		subAccts = accounts.SubAccounts{accounts.NewSubAccount(assetType, "")}
-		for i := range mainResp.Accounts {
-			subAccts[0].Balances.Set(mainResp.Accounts[i].Symbol, accounts.Balance{
-				Total: mainResp.Accounts[i].MarginBalance,
-				Hold:  mainResp.Accounts[i].MarginFrozen,
-				Free:  mainResp.Accounts[i].MarginAvailable,
-			})
+		for i := range mainResp {
+			subAccts[0].Balances.Set(mainResp[i].Symbol, contractBalance(mainResp[i].MarginBalance, mainResp[i].MarginPosition, mainResp[i].MarginFrozen, mainResp[i].MarginAvailable))
 		}
 		subResp, err := e.FuturesGetAllSubAccountAssets(ctx, currency.EMPTYCODE)
 		if err != nil {
 			return nil, err
 		}
-		for i := range subResp.Assets {
-			a := accounts.NewSubAccount(assetType, strconv.FormatUint(subResp.Assets[i].SubUID, 10))
-			resp, err := e.FuturesGetSingleSubAccountInfo(ctx, "", a.ID)
+		for i := range subResp {
+			a := accounts.NewSubAccount(assetType, strconv.FormatUint(subResp[i].SubUID, 10))
+			resp, err := e.FuturesGetSingleSubAccountInfo(ctx, currency.EMPTYCODE, subResp[i].SubUID)
 			if err != nil {
 				return nil, err
 			}
-			for j := range resp.Assets {
-				a.Balances.Set(resp.Assets[j].Symbol, accounts.Balance{
-					Total: resp.Assets[j].MarginBalance,
-					Hold:  resp.Assets[j].MarginFrozen,
-					Free:  resp.Assets[j].MarginAvailable,
-				})
+			for j := range resp {
+				a.Balances.Set(resp[j].Symbol, contractBalance(resp[j].MarginBalance, resp[j].MarginPosition, resp[j].MarginFrozen, resp[j].MarginAvailable))
 			}
 			subAccts = subAccts.Merge(a)
 		}
@@ -1061,21 +1039,26 @@ func (e *Exchange) UpdateAccountBalances(ctx context.Context, assetType asset.It
 	return subAccts, e.Accounts.Save(ctx, subAccts, true)
 }
 
+// contractBalance converts a delivery or coin-margined account's margin fields; HTX's available margin excludes both
+// the margin its positions hold and the margin frozen for open orders
+func contractBalance(marginBalance, marginPosition, marginFrozen, marginAvailable float64) accounts.Balance {
+	return accounts.Balance{Total: marginBalance, Hold: marginPosition + marginFrozen, Free: marginAvailable}
+}
+
 // GetAccountFundingHistory returns funding history, deposits and withdrawals.
 func (e *Exchange) GetAccountFundingHistory(ctx context.Context) ([]exchange.FundingHistory, error) {
-	const resultLimit = 500
-	deposits, err := e.SearchForExistedWithdrawsAndDeposits(ctx, currency.EMPTYCODE, "deposit", "next", 0, resultLimit)
+	deposits, err := e.SearchForExistedWithdrawsAndDeposits(ctx, &DepositWithdrawalHistoryRequest{Type: depositWithdrawalTypeDeposit, Direction: pageDirectionNext, Size: spotDepositWithdrawalHistoryLimit})
 	if err != nil {
 		return nil, err
 	}
-	withdrawals, err := e.SearchForExistedWithdrawsAndDeposits(ctx, currency.EMPTYCODE, "withdraw", "next", 0, resultLimit)
+	withdrawals, err := e.SearchForExistedWithdrawsAndDeposits(ctx, &DepositWithdrawalHistoryRequest{Type: depositWithdrawalTypeWithdraw, Direction: pageDirectionNext, Size: spotDepositWithdrawalHistoryLimit})
 	if err != nil {
 		return nil, err
 	}
-	records := make([]exchange.FundingHistory, 0, len(deposits.Transactions)+len(withdrawals.Transactions))
-	histories := make([]Withdrawal, len(deposits.Transactions)+len(withdrawals.Transactions))
-	copy(histories, deposits.Transactions)
-	copy(histories[len(deposits.Transactions):], withdrawals.Transactions)
+	records := make([]exchange.FundingHistory, 0, len(deposits)+len(withdrawals))
+	histories := make([]DepositWithdrawalResponse, len(deposits)+len(withdrawals))
+	copy(histories, deposits)
+	copy(histories[len(deposits):], withdrawals)
 	for i := range histories {
 		history := &histories[i]
 		records = append(records, exchange.FundingHistory{
@@ -1101,23 +1084,24 @@ func (e *Exchange) GetWithdrawalsHistory(ctx context.Context, c currency.Code, a
 	if a != asset.Spot {
 		return nil, fmt.Errorf("%w %q", asset.ErrNotSupported, a)
 	}
-	withdrawals, err := e.SearchForExistedWithdrawsAndDeposits(ctx, c, "withdraw", "", 0, 500)
+	withdrawals, err := e.SearchForExistedWithdrawsAndDeposits(ctx, &DepositWithdrawalHistoryRequest{Currency: c, Type: depositWithdrawalTypeWithdraw, Direction: pageDirectionNext, Size: spotDepositWithdrawalHistoryLimit})
 	if err != nil {
 		return nil, err
 	}
-	resp := make([]exchange.WithdrawalHistory, len(withdrawals.Transactions))
-	for i := range withdrawals.Transactions {
+	resp := make([]exchange.WithdrawalHistory, len(withdrawals))
+	for i := range withdrawals {
 		resp[i] = exchange.WithdrawalHistory{
-			Status:          withdrawals.Transactions[i].State,
-			TransferID:      withdrawals.Transactions[i].TransactionHash,
-			Timestamp:       withdrawals.Transactions[i].CreatedAt.Time(),
-			Currency:        withdrawals.Transactions[i].Currency.Upper().String(),
-			Amount:          withdrawals.Transactions[i].Amount,
-			Fee:             withdrawals.Transactions[i].Fee,
-			TransferType:    withdrawals.Transactions[i].Type,
-			CryptoToAddress: withdrawals.Transactions[i].Address,
-			CryptoTxID:      withdrawals.Transactions[i].TransactionHash,
-			CryptoChain:     withdrawals.Transactions[i].Chain,
+			Status:          withdrawals[i].State,
+			TransferID:      strconv.FormatUint(withdrawals[i].ID, 10),
+			Description:     withdrawals[i].ErrorMessage,
+			Timestamp:       withdrawals[i].CreatedAt.Time(),
+			Currency:        withdrawals[i].Currency.Upper().String(),
+			Amount:          withdrawals[i].Amount,
+			Fee:             withdrawals[i].Fee,
+			TransferType:    withdrawals[i].Type,
+			CryptoToAddress: withdrawals[i].Address,
+			CryptoTxID:      withdrawals[i].TransactionHash,
+			CryptoChain:     withdrawals[i].Chain,
 		}
 	}
 	return resp, nil
@@ -1134,7 +1118,7 @@ func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, a asset
 	p = p.Format(pFmt)
 	switch a {
 	case asset.Spot:
-		var sTrades []TradeHistory
+		var sTrades []TradesResponse
 		sTrades, err = e.GetTradeHistory(ctx, p, 2000)
 		if err != nil {
 			return nil, err
@@ -1148,7 +1132,7 @@ func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, a asset
 				}
 				resp = append(resp, trade.Data{
 					Exchange:     e.Name,
-					TID:          strconv.FormatFloat(sTrades[i].Trades[j].TradeID, 'f', -1, 64),
+					TID:          strconv.FormatUint(sTrades[i].Trades[j].TradeID, 10),
 					CurrencyPair: p,
 					AssetType:    a,
 					Side:         side,
@@ -1159,44 +1143,40 @@ func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, a asset
 			}
 		}
 	case asset.Futures:
-		var fTrades *FuturesBatchTradesForContractResponse
+		var fTrades []FuturesTradeBatchResponse
 		fTrades, err = e.FuturesRequestPublicBatchTrades(ctx, p, 2000)
 		if err != nil {
 			return nil, err
 		}
-		for i := range fTrades.TradeBatches {
-			for j := range fTrades.TradeBatches[i].Trades {
+		for i := range fTrades {
+			for j := range fTrades[i].Trades {
 				var side order.Side
-				if fTrades.TradeBatches[i].Trades[j].Direction != "" {
-					side, err = order.StringToOrderSide(fTrades.TradeBatches[i].Trades[j].Direction)
+				if fTrades[i].Trades[j].Direction != "" {
+					side, err = order.StringToOrderSide(fTrades[i].Trades[j].Direction)
 					if err != nil {
 						return nil, err
 					}
 				}
 				resp = append(resp, trade.Data{
 					Exchange:     e.Name,
-					TID:          strconv.FormatUint(fTrades.TradeBatches[i].Trades[j].ID, 10),
+					TID:          strconv.FormatUint(fTrades[i].Trades[j].ID, 10),
 					CurrencyPair: p,
 					AssetType:    a,
 					Side:         side,
-					Price:        fTrades.TradeBatches[i].Trades[j].Price,
-					Amount:       fTrades.TradeBatches[i].Trades[j].Amount,
-					Timestamp:    fTrades.TradeBatches[i].Trades[j].Timestamp.Time(),
+					Price:        fTrades[i].Trades[j].Price.Float64(),
+					Amount:       fTrades[i].Trades[j].Quantity.Float64(),
+					Timestamp:    fTrades[i].Trades[j].Timestamp.Time(),
 				})
 			}
 		}
-	case asset.CoinMarginedFutures, asset.USDTMarginedFutures:
-		var batches *SwapTradesResponse
-		if a == asset.CoinMarginedFutures {
-			batches, err = e.GetBatchTrades(ctx, p, 2000)
-		} else {
-			batches, err = e.GetLinearSwapBatchTrades(ctx, p, 2000)
-		}
+	case asset.CoinMarginedFutures:
+		var batches []SwapTradeBatchResponse
+		batches, err = e.GetBatchTrades(ctx, p, 2000)
 		if err != nil {
 			return nil, err
 		}
-		for _, batch := range batches.TradeBatches {
-			for _, execution := range batch.Trades {
+		for _, batch := range batches {
+			for _, execution := range batch.Data {
 				var side order.Side
 				if execution.Direction != "" {
 					side, err = order.StringToOrderSide(execution.Direction)
@@ -1211,7 +1191,34 @@ func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, a asset
 					AssetType:    a,
 					Side:         side,
 					Price:        execution.Price,
-					Amount:       execution.Amount,
+					Amount:       execution.Quantity,
+					Timestamp:    execution.Timestamp.Time(),
+				})
+			}
+		}
+	case asset.USDTMarginedFutures:
+		var batches []LinearSwapTradeBatchResponse
+		batches, err = e.GetLinearSwapBatchTrades(ctx, p, 2000)
+		if err != nil {
+			return nil, err
+		}
+		for _, batch := range batches {
+			for _, execution := range batch.Data {
+				var side order.Side
+				if execution.Direction != "" {
+					side, err = order.StringToOrderSide(execution.Direction)
+					if err != nil {
+						return nil, err
+					}
+				}
+				resp = append(resp, trade.Data{
+					Exchange:     e.Name,
+					TID:          strconv.FormatUint(execution.ID, 10),
+					CurrencyPair: p,
+					AssetType:    a,
+					Side:         side,
+					Price:        execution.Price,
+					Amount:       execution.Quantity,
 					Timestamp:    execution.Timestamp.Time(),
 				})
 			}
@@ -1235,19 +1242,24 @@ func (e *Exchange) GetHistoricTrades(_ context.Context, _ currency.Pair, _ asset
 }
 
 // getV5PositionModeName returns the current position mode required when placing V5 orders.
+// getV5PositionModeName returns the request's API key's position mode, reading it from HTX only when it isn't cached
 func (e *Exchange) getV5PositionModeName(ctx context.Context) (string, error) {
+	if mode, ok := e.cachedPositionMode(ctx); ok {
+		return mode, nil
+	}
 	mode, err := e.GetV5PositionMode(ctx)
 	if err != nil {
 		return "", err
 	}
-	if mode == nil || mode.Mode.PositionMode == "" {
+	if mode == nil || mode.PositionMode == "" {
 		return "", errEmptyResult
 	}
-	switch mode.Mode.PositionMode {
+	switch mode.PositionMode {
 	case "single_side", "dual_side":
-		return mode.Mode.PositionMode, nil
+		e.cachePositionMode(ctx, mode.PositionMode)
+		return mode.PositionMode, nil
 	default:
-		return "", fmt.Errorf("%w %q", errInvalidPositionMode, mode.Mode.PositionMode)
+		return "", fmt.Errorf("%w %q", errInvalidPositionMode, mode.PositionMode)
 	}
 }
 
@@ -1280,7 +1292,7 @@ func (e *Exchange) formatV5OrderRequest(s *order.Submit, positionMode string) (*
 	}
 	switch {
 	case s.Side.IsLong():
-		req.Side = "buy"
+		req.Side = directionBuy
 		if positionMode == "dual_side" {
 			req.PositionSide = "long"
 			if s.ReduceOnly {
@@ -1288,7 +1300,7 @@ func (e *Exchange) formatV5OrderRequest(s *order.Submit, positionMode string) (*
 			}
 		}
 	case s.Side.IsShort():
-		req.Side = "sell"
+		req.Side = directionSell
 		if positionMode == "dual_side" {
 			req.PositionSide = "short"
 			if s.ReduceOnly {
@@ -1333,16 +1345,16 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 		return nil, err
 	}
 
-	var orderID string
+	var orderID, clientOrderID string
 	switch s.AssetType {
 	case asset.Spot:
 		accountID, err := strconv.ParseUint(s.ClientID, 10, 64)
 		if err != nil {
 			return nil, err
 		}
-		direction := "buy"
+		direction := directionBuy
 		if s.Side.IsShort() {
-			direction = "sell"
+			direction = directionSell
 		}
 		params := SpotOrderRequest{
 			AccountID:     accountID,
@@ -1384,9 +1396,9 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 		var oDirection string
 		switch {
 		case s.Side.IsLong():
-			oDirection = "BUY"
+			oDirection = directionBuy
 		case s.Side.IsShort():
-			oDirection = "SELL"
+			oDirection = directionSell
 		}
 		var oType string
 		switch s.Type {
@@ -1429,19 +1441,23 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 		if s.ReduceOnly {
 			offset = orderOffsetClose
 		}
-		orderResp, err := e.PlaceSwapOrders(ctx,
-			s.Pair,
-			s.ClientOrderID,
-			oDirection,
-			offset,
-			oType,
-			s.Price,
-			s.Amount,
-			s.Leverage)
+		orderResp, err := e.PlaceSwapOrders(ctx, &SwapOrderRequest{
+			ContractCode:   s.Pair,
+			ClientOrderID:  s.ClientOrderID,
+			Direction:      oDirection,
+			Offset:         offset,
+			OrderPriceType: oType,
+			Price:          s.Price,
+			Volume:         s.Amount,
+			LeverageRate:   s.Leverage,
+		})
 		if err != nil {
 			return nil, err
 		}
-		orderID = orderResp.Order.OrderIDString
+		if orderResp == nil {
+			return nil, errEmptyResult
+		}
+		orderID = orderResp.OrderIDString
 	case asset.USDTMarginedFutures:
 		if err := e.acquirePositionModeForSubmission(ctx); err != nil {
 			return nil, err
@@ -1459,19 +1475,20 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 		}
 		orderResp, err := e.PlaceV5Order(ctx, v5Req)
 		if err != nil {
+			e.forgetPositionMode(ctx)
 			return nil, err
 		}
 		if orderResp == nil {
 			return nil, errEmptyResult
 		}
-		orderID = orderResp.Acknowledgement.OrderID
+		orderID, clientOrderID = orderResp.OrderID, orderResp.ClientOrderID
 	case asset.Futures:
 		var oDirection string
 		switch {
 		case s.Side.IsLong():
-			oDirection = "BUY"
+			oDirection = directionBuy
 		case s.Side.IsShort():
-			oDirection = "SELL"
+			oDirection = directionSell
 		}
 		var oType string
 		switch s.Type {
@@ -1517,27 +1534,29 @@ func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.Sub
 		if math.IsNaN(s.Leverage) || math.IsInf(s.Leverage, 0) || s.Leverage < 0 || s.Leverage >= math.Exp2(64) || math.Trunc(s.Leverage) != s.Leverage {
 			return nil, errInvalidLeverage
 		}
-		o, err := e.FuturesOrder(ctx,
-			s.Pair,
-			"",
-			"",
-			s.ClientOrderID,
-			oDirection,
-			offset,
-			oType,
-			s.Price,
-			s.Amount,
-			uint64(s.Leverage))
+		o, err := e.FuturesOrder(ctx, &FuturesOrderRequest{
+			ContractCode:   s.Pair,
+			ClientOrderID:  s.ClientOrderID,
+			Direction:      oDirection,
+			Offset:         offset,
+			OrderPriceType: oType,
+			Price:          s.Price,
+			Volume:         s.Amount,
+			LeverageRate:   uint64(s.Leverage),
+		})
 		if err != nil {
 			return nil, err
 		}
-		orderID = o.Order.OrderIDString
+		orderID = o.OrderIDString
 	default:
 		return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, s.AssetType)
 	}
 	resp, err := s.DeriveSubmitResponse(orderID)
 	if err != nil {
 		return nil, err
+	}
+	if clientOrderID != "" {
+		resp.ClientOrderID = clientOrderID
 	}
 	resp.Status = order.New
 	return resp, nil
@@ -1548,13 +1567,25 @@ func (e *Exchange) ModifyOrder(context.Context, *order.Modify) (*order.ModifyRes
 	return nil, common.ErrFunctionNotSupported
 }
 
+// checkWebsocketTradeAsset returns nil for USDT-margined orders, the only ones traded here over the websocket; HTX
+// also trades spot, coin-margined and delivery orders over websocket connections this package does not implement
+func checkWebsocketTradeAsset(a asset.Item) error {
+	switch a {
+	case asset.USDTMarginedFutures:
+		return nil
+	case asset.Spot, asset.CoinMarginedFutures, asset.Futures:
+		return fmt.Errorf("%w: %s orders over HTX's websocket", common.ErrNotYetImplemented, a)
+	}
+	return fmt.Errorf("%w %v", asset.ErrNotSupported, a)
+}
+
 // WebsocketSubmitOrder submits a USDT-margined order through HTX's V5 trade connection.
 func (e *Exchange) WebsocketSubmitOrder(ctx context.Context, s *order.Submit) (*order.SubmitResponse, error) {
 	if err := s.Validate(e.GetTradingRequirements()); err != nil {
 		return nil, err
 	}
-	if s.AssetType != asset.USDTMarginedFutures {
-		return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, s.AssetType)
+	if err := checkWebsocketTradeAsset(s.AssetType); err != nil {
+		return nil, err
 	}
 	if !e.Websocket.CanUseAuthenticatedEndpoints() {
 		return nil, request.ErrAuthRequestFailed
@@ -1575,19 +1606,23 @@ func (e *Exchange) WebsocketSubmitOrder(ctx context.Context, s *order.Submit) (*
 	}
 	orderResp, err := e.WebsocketPlaceV5Order(ctx, req)
 	if err != nil {
+		e.forgetPositionMode(ctx)
 		return nil, err
 	}
 	if orderResp == nil {
 		return nil, errEmptyResult
 	}
 	if orderResp.Acknowledgement.Code != 0 && orderResp.Acknowledgement.Code != 200 {
+		e.forgetPositionMode(ctx)
 		return nil, fmt.Errorf("%d: %w: %s", orderResp.Acknowledgement.Code, errAPIResponse, orderResp.Acknowledgement.Message)
 	}
 	resp, err := s.DeriveSubmitResponse(orderResp.Acknowledgement.OrderID)
 	if err != nil {
 		return nil, err
 	}
-	resp.ClientOrderID = orderResp.Acknowledgement.ClientOrderID
+	if orderResp.Acknowledgement.ClientOrderID != "" {
+		resp.ClientOrderID = orderResp.Acknowledgement.ClientOrderID
+	}
 	resp.Status = order.New
 	return resp, nil
 }
@@ -1602,8 +1637,8 @@ func (e *Exchange) WebsocketSubmitOrders(ctx context.Context, orders []*order.Su
 		if err := orders[i].Validate(e.GetTradingRequirements()); err != nil {
 			return nil, err
 		}
-		if orders[i].AssetType != asset.USDTMarginedFutures {
-			return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, orders[i].AssetType)
+		if err := checkWebsocketTradeAsset(orders[i].AssetType); err != nil {
+			return nil, err
 		}
 	}
 	if !e.Websocket.CanUseAuthenticatedEndpoints() {
@@ -1627,6 +1662,7 @@ func (e *Exchange) WebsocketSubmitOrders(ctx context.Context, orders []*order.Su
 	}
 	orderResp, err := e.WebsocketPlaceV5BatchOrders(ctx, requests)
 	if err != nil {
+		e.forgetPositionMode(ctx)
 		return nil, err
 	}
 	if orderResp == nil {
@@ -1638,6 +1674,7 @@ func (e *Exchange) WebsocketSubmitOrders(ctx context.Context, orders []*order.Su
 	responses := make([]*order.SubmitResponse, len(orders))
 	for i := range orders {
 		if orderResp.Acknowledgements[i].Code != 0 && orderResp.Acknowledgements[i].Code != 200 {
+			e.forgetPositionMode(ctx)
 			responses[i] = &order.SubmitResponse{
 				Exchange:        e.Name,
 				ClientOrderID:   orderResp.Acknowledgements[i].ClientOrderID,
@@ -1649,7 +1686,9 @@ func (e *Exchange) WebsocketSubmitOrders(ctx context.Context, orders []*order.Su
 		if err != nil {
 			return nil, err
 		}
-		responses[i].ClientOrderID = orderResp.Acknowledgements[i].ClientOrderID
+		if orderResp.Acknowledgements[i].ClientOrderID != "" {
+			responses[i].ClientOrderID = orderResp.Acknowledgements[i].ClientOrderID
+		}
 		responses[i].Status = order.New
 	}
 	return responses, nil
@@ -1663,8 +1702,8 @@ func (e *Exchange) WebsocketCancelOrder(ctx context.Context, ord *order.Cancel) 
 	if err := ord.Validate(ord.PairAssetRequired()); err != nil {
 		return err
 	}
-	if ord.AssetType != asset.USDTMarginedFutures {
-		return fmt.Errorf("%w %v", asset.ErrNotSupported, ord.AssetType)
+	if err := checkWebsocketTradeAsset(ord.AssetType); err != nil {
+		return err
 	}
 	if ord.OrderID == "" && ord.ClientOrderID == "" {
 		return order.ErrOrderIDNotSet
@@ -1713,7 +1752,7 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 	switch o.AssetType {
 	case asset.Spot:
 		if o.OrderID == "" {
-			var cancelledOrders *CancelOrderBatch
+			var cancelledOrders *CancelOrderBatchResponse
 			cancelledOrders, err = e.CancelOrderBatch(ctx, nil, []string{o.ClientOrderID})
 			if err != nil {
 				return err
@@ -1742,11 +1781,14 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 		if cancelErr != nil {
 			return cancelErr
 		}
-		if len(result.Cancellations.Errors) != 0 {
-			failure := result.Cancellations.Errors[0]
+		if result == nil {
+			return errEmptyResult
+		}
+		if len(result.Errors) != 0 {
+			failure := result.Errors[0]
 			return fmt.Errorf("%w: order %s code %d: %s", errAPIResponse, failure.OrderID, failure.ErrorCode, failure.ErrorMessage)
 		}
-		successes = result.Cancellations.Successes
+		successes = result.Successes
 	case asset.USDTMarginedFutures:
 		cancelledOrder, err := e.CancelV5Order(ctx, o.Pair, o.OrderID, clientOrderID)
 		if err != nil {
@@ -1755,19 +1797,19 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 		if cancelledOrder == nil {
 			return errEmptyResult
 		}
-		if cancelledOrder.Acknowledgement.Code != 0 && cancelledOrder.Acknowledgement.Code != 200 {
-			return fmt.Errorf("%d: %w: %s", cancelledOrder.Acknowledgement.Code, errAPIResponse, cancelledOrder.Acknowledgement.Message)
+		if cancelledOrder.Code != 0 && cancelledOrder.Code != 200 {
+			return fmt.Errorf("%d: %w: %s", cancelledOrder.Code, errAPIResponse, cancelledOrder.Message)
 		}
 	case asset.Futures:
 		result, cancelErr := e.FuturesCancelOrder(ctx, o.Pair.Base, o.OrderID, clientOrderID)
 		if cancelErr != nil {
 			return cancelErr
 		}
-		if len(result.Cancellations.Errors) != 0 {
-			failure := result.Cancellations.Errors[0]
+		if len(result.Errors) != 0 {
+			failure := result.Errors[0]
 			return fmt.Errorf("%w: order %d code %d: %s", errAPIResponse, failure.OrderID, failure.ErrorCode, failure.ErrorMessage)
 		}
-		successes = result.Cancellations.Successes
+		successes = result.Successes
 	default:
 		return fmt.Errorf("%w %v", asset.ErrNotSupported, o.AssetType)
 	}
@@ -1781,6 +1823,22 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 		}
 	}
 	return err
+}
+
+// recordBatchCancelStatus records an order's batch cancellation result under HTX's order ID, and under its client
+// order ID when the batch named it; the first result recorded for an ID stands, and an order ID equal to a requested
+// client order ID is not recorded, so one order's result cannot overwrite another's
+func recordBatchCancelStatus(status map[string]string, orderID, clientOrderID, result string, requestedClientIDs []string) {
+	if orderID != "" && !slices.Contains(requestedClientIDs, orderID) {
+		if _, recorded := status[orderID]; !recorded {
+			status[orderID] = result
+		}
+	}
+	if clientOrderID != "" && slices.Contains(requestedClientIDs, clientOrderID) {
+		if _, recorded := status[clientOrderID]; !recorded {
+			status[clientOrderID] = result
+		}
+	}
 }
 
 // CancelBatchOrders cancels an orders by their corresponding ID numbers
@@ -1826,14 +1884,7 @@ func (e *Exchange) CancelBatchOrders(ctx context.Context, o []order.Cancel) (*or
 		}
 		for i := range cancelledOrders.Failed {
 			row := &cancelledOrders.Failed[i]
-			id := row.OrderID
-			if id == "" {
-				id = row.ClientOrderID
-			}
-			resp.Status[id] = row.ErrorMessage
-			if _, recorded := resp.Status[row.ClientOrderID]; !recorded && slices.Contains(clientIDs, row.ClientOrderID) {
-				resp.Status[row.ClientOrderID] = row.ErrorMessage
-			}
+			recordBatchCancelStatus(resp.Status, row.OrderID, row.ClientOrderID, row.ErrorMessage, clientIDs)
 		}
 	case asset.CoinMarginedFutures:
 		if pair.IsEmpty() {
@@ -1843,13 +1894,16 @@ func (e *Exchange) CancelBatchOrders(ctx context.Context, o []order.Cancel) (*or
 		if err != nil {
 			return nil, err
 		}
-		for id := range strings.SplitSeq(cancelledOrders.Cancellations.Successes, ",") {
+		if cancelledOrders == nil {
+			return nil, errEmptyResult
+		}
+		for id := range strings.SplitSeq(cancelledOrders.Successes, ",") {
 			if id != "" {
 				resp.Status[id] = htxStatusSuccess
 			}
 		}
-		for i := range cancelledOrders.Cancellations.Errors {
-			row := &cancelledOrders.Cancellations.Errors[i]
+		for i := range cancelledOrders.Errors {
+			row := &cancelledOrders.Errors[i]
 			resp.Status[row.OrderID] = row.ErrorMessage
 		}
 	case asset.USDTMarginedFutures:
@@ -1867,20 +1921,13 @@ func (e *Exchange) CancelBatchOrders(ctx context.Context, o []order.Cancel) (*or
 		if cancelledOrders == nil {
 			return nil, errEmptyResult
 		}
-		for i := range cancelledOrders.Acknowledgements {
-			row := &cancelledOrders.Acknowledgements[i]
+		for i := range cancelledOrders {
+			row := &cancelledOrders[i]
 			status := htxStatusSuccess
 			if row.Code != 0 && row.Code != 200 {
 				status = row.Message
 			}
-			id := row.OrderID
-			if id == "" {
-				id = row.ClientOrderID
-			}
-			resp.Status[id] = status
-			if _, recorded := resp.Status[row.ClientOrderID]; !recorded && slices.Contains(clientIDs, row.ClientOrderID) {
-				resp.Status[row.ClientOrderID] = status
-			}
+			recordBatchCancelStatus(resp.Status, row.OrderID, row.ClientOrderID, status, clientIDs)
 		}
 	case asset.Futures:
 		if pair.IsEmpty() {
@@ -1890,13 +1937,13 @@ func (e *Exchange) CancelBatchOrders(ctx context.Context, o []order.Cancel) (*or
 		if err != nil {
 			return nil, err
 		}
-		for id := range strings.SplitSeq(cancelledOrders.Cancellations.Successes, ",") {
+		for id := range strings.SplitSeq(cancelledOrders.Successes, ",") {
 			if id != "" {
 				resp.Status[id] = htxStatusSuccess
 			}
 		}
-		for i := range cancelledOrders.Cancellations.Errors {
-			row := &cancelledOrders.Cancellations.Errors[i]
+		for i := range cancelledOrders.Errors {
+			row := &cancelledOrders.Errors[i]
 			resp.Status[strconv.FormatUint(row.OrderID, 10)] = row.ErrorMessage
 		}
 	default:
@@ -1924,66 +1971,48 @@ func (e *Exchange) CancelAllOrders(ctx context.Context, orderCancellation *order
 			}
 		}
 		for i := range pairs {
-			_, err := e.CancelOpenOrdersBatch(ctx,
-				orderCancellation.AccountID,
-				pairs[i])
-			if err != nil {
-				errs = common.AppendError(errs, err)
-			}
+			errs = common.AppendError(errs, e.cancelAllSpotOrders(ctx, orderCancellation.AccountID, pairs[i]))
 		}
 	case asset.CoinMarginedFutures:
+		direction, err := cancelAllDirection(orderCancellation.Side)
+		if err != nil {
+			return cancelAllOrdersResponse, err
+		}
+		pairs := currency.Pairs{orderCancellation.Pair}
 		if orderCancellation.Pair.IsEmpty() {
-			enabledPairs, err := e.GetEnabledPairs(asset.CoinMarginedFutures)
-			if err != nil {
+			if pairs, err = e.GetEnabledPairs(asset.CoinMarginedFutures); err != nil {
 				return cancelAllOrdersResponse, err
 			}
-			for i := range enabledPairs {
-				a, err := e.CancelAllSwapOrders(ctx, enabledPairs[i])
-				if err != nil {
+		}
+		for i := range pairs {
+			a, err := e.CancelAllSwapOrders(ctx, pairs[i], direction, "")
+			if err != nil {
+				if !isAPIErrorCode(err, contractNoCancellableOrders) {
 					errs = common.AppendError(errs, err)
-					continue
 				}
-				split := strings.Split(a.Cancellations.Successes, ",")
-				for x := range split {
-					if split[x] != "" {
-						cancelAllOrdersResponse.Status[split[x]] = htxStatusSuccess
-					}
-				}
-				for y := range a.Cancellations.Errors {
-					cancelAllOrdersResponse.Status[a.Cancellations.Errors[y].OrderID] = "fail: " + a.Cancellations.Errors[y].ErrorMessage
+				continue
+			}
+			if a == nil {
+				errs = common.AppendError(errs, errEmptyResult)
+				continue
+			}
+			for id := range strings.SplitSeq(a.Successes, ",") {
+				if id != "" {
+					cancelAllOrdersResponse.Status[id] = htxStatusSuccess
 				}
 			}
-		} else {
-			a, err := e.CancelAllSwapOrders(ctx, orderCancellation.Pair)
-			if err != nil {
-				return cancelAllOrdersResponse, err
-			}
-			split := strings.Split(a.Cancellations.Successes, ",")
-			for x := range split {
-				if split[x] != "" {
-					cancelAllOrdersResponse.Status[split[x]] = htxStatusSuccess
-				}
-			}
-			for y := range a.Cancellations.Errors {
-				cancelAllOrdersResponse.Status[a.Cancellations.Errors[y].OrderID] = "fail: " + a.Cancellations.Errors[y].ErrorMessage
+			for y := range a.Errors {
+				cancelAllOrdersResponse.Status[a.Errors[y].OrderID] = "fail: " + a.Errors[y].ErrorMessage
 			}
 		}
 	case asset.USDTMarginedFutures:
-		pairs := currency.Pairs{orderCancellation.Pair}
-		var side string
-		switch {
-		case orderCancellation.Side == order.UnknownSide, orderCancellation.Side == order.AnySide:
-		case orderCancellation.Side.IsLong():
-			side = "buy"
-		case orderCancellation.Side.IsShort():
-			side = "sell"
-		default:
-			return cancelAllOrdersResponse, fmt.Errorf("%w: %s", order.ErrSideIsInvalid, orderCancellation.Side)
+		side, err := cancelAllDirection(orderCancellation.Side)
+		if err != nil {
+			return cancelAllOrdersResponse, err
 		}
+		pairs := currency.Pairs{orderCancellation.Pair}
 		if orderCancellation.Pair.IsEmpty() {
-			var err error
-			pairs, err = e.GetEnabledPairs(asset.USDTMarginedFutures)
-			if err != nil {
+			if pairs, err = e.GetEnabledPairs(asset.USDTMarginedFutures); err != nil {
 				return cancelAllOrdersResponse, err
 			}
 		}
@@ -1997,56 +2026,45 @@ func (e *Exchange) CancelAllOrders(ctx context.Context, orderCancellation *order
 				errs = common.AppendError(errs, errEmptyResult)
 				continue
 			}
-			for j := range a.Acknowledgements {
-				id := a.Acknowledgements[j].OrderID
-				if id == "" {
-					id = a.Acknowledgements[j].ClientOrderID
-				}
-				if id == "" {
-					continue
-				}
-				if a.Acknowledgements[j].Code == 0 || a.Acknowledgements[j].Code == 200 {
-					cancelAllOrdersResponse.Status[id] = htxStatusSuccess
-				} else {
-					cancelAllOrdersResponse.Status[id] = a.Acknowledgements[j].Message
+			for j := range a {
+				accepted := a[j].Code == 0 || a[j].Code == 200
+				switch {
+				case a[j].OrderID != "" && accepted:
+					cancelAllOrdersResponse.Status[a[j].OrderID] = htxStatusSuccess
+				case a[j].OrderID != "":
+					cancelAllOrdersResponse.Status[a[j].OrderID] = a[j].Message
+				case !accepted:
+					// Status is keyed by order ID; a client order ID could name another order there
+					errs = common.AppendError(errs, fmt.Errorf("%w: %s: %d %s", errOrderCancellationFailed, pairs[i], a[j].Code, a[j].Message))
 				}
 			}
 		}
 	case asset.Futures:
+		direction, err := cancelAllDirection(orderCancellation.Side)
+		if err != nil {
+			return cancelAllOrdersResponse, err
+		}
+		pairs := currency.Pairs{orderCancellation.Pair}
 		if orderCancellation.Pair.IsEmpty() {
-			enabledPairs, err := e.GetEnabledPairs(asset.Futures)
-			if err != nil {
+			if pairs, err = e.GetEnabledPairs(asset.Futures); err != nil {
 				return cancelAllOrdersResponse, err
 			}
-			for i := range enabledPairs {
-				a, err := e.FuturesCancelAllOrders(ctx, enabledPairs[i], "", "")
-				if err != nil {
+		}
+		for i := range pairs {
+			a, err := e.FuturesCancelAllOrders(ctx, &FuturesCancelAllOrdersRequest{Symbol: pairs[i].Base, ContractCode: pairs[i], Direction: direction})
+			if err != nil {
+				if !isAPIErrorCode(err, contractNoCancellableOrders) {
 					errs = common.AppendError(errs, err)
-					continue
 				}
-				split := strings.Split(a.Cancellations.Successes, ",")
-				for x := range split {
-					if split[x] != "" {
-						cancelAllOrdersResponse.Status[split[x]] = htxStatusSuccess
-					}
-				}
-				for y := range a.Cancellations.Errors {
-					cancelAllOrdersResponse.Status[strconv.FormatUint(a.Cancellations.Errors[y].OrderID, 10)] = "fail: " + a.Cancellations.Errors[y].ErrorMessage
+				continue
+			}
+			for id := range strings.SplitSeq(a.Successes, ",") {
+				if id != "" {
+					cancelAllOrdersResponse.Status[id] = htxStatusSuccess
 				}
 			}
-		} else {
-			a, err := e.FuturesCancelAllOrders(ctx, orderCancellation.Pair, "", "")
-			if err != nil {
-				return cancelAllOrdersResponse, err
-			}
-			split := strings.Split(a.Cancellations.Successes, ",")
-			for x := range split {
-				if split[x] != "" {
-					cancelAllOrdersResponse.Status[split[x]] = htxStatusSuccess
-				}
-			}
-			for y := range a.Cancellations.Errors {
-				cancelAllOrdersResponse.Status[strconv.FormatUint(a.Cancellations.Errors[y].OrderID, 10)] = "fail: " + a.Cancellations.Errors[y].ErrorMessage
+			for y := range a.Errors {
+				cancelAllOrdersResponse.Status[strconv.FormatUint(a.Errors[y].OrderID, 10)] = "fail: " + a.Errors[y].ErrorMessage
 			}
 		}
 	default:
@@ -2055,13 +2073,108 @@ func (e *Exchange) CancelAllOrders(ctx context.Context, orderCancellation *order
 	return cancelAllOrdersResponse, errs
 }
 
+// contractOrder holds the fields HTX's coin-margined and delivery order replies share
+type contractOrder struct {
+	orderID           string
+	clientOrderID     uint64
+	contractCode      string
+	direction         string
+	offset            string
+	orderPriceType    string
+	status            uint64
+	leverage          uint64
+	price             float64
+	volume            float64
+	tradeVolume       float64
+	tradeTurnover     float64
+	tradeAveragePrice float64
+	fee               float64
+	feeAsset          currency.Code
+	created, updated  time.Time
+}
+
+// contractOrderDetail converts a coin-margined or delivery order; volumes count contracts, the turnover is in USD as
+// each contract's face value is, and HTX reports fees as negative amounts
+func (e *Exchange) contractOrderDetail(a asset.Item, o *contractOrder) (order.Detail, error) {
+	vars, err := compatibleVars(o.direction, o.orderPriceType, o.status)
+	if err != nil {
+		return order.Detail{}, err
+	}
+	pair, err := currency.NewPairFromString(o.contractCode)
+	if err != nil {
+		return order.Detail{}, err
+	}
+	d := order.Detail{
+		Exchange:             e.Name,
+		AssetType:            a,
+		Pair:                 pair,
+		OrderID:              o.orderID,
+		TimeInForce:          vars.TimeInForce,
+		Side:                 vars.Side,
+		Type:                 vars.OrderType,
+		Status:               vars.Status,
+		ReduceOnly:           o.offset == orderOffsetClose,
+		Leverage:             float64(o.leverage),
+		Price:                o.price,
+		Amount:               o.volume,
+		ExecutedAmount:       o.tradeVolume,
+		RemainingAmount:      o.volume - o.tradeVolume,
+		AverageExecutedPrice: o.tradeAveragePrice,
+		Cost:                 o.tradeTurnover,
+		CostAsset:            currency.USD,
+		Fee:                  -o.fee,
+		FeeAsset:             o.feeAsset,
+		Date:                 o.created,
+		LastUpdated:          o.updated,
+	}
+	if o.clientOrderID != 0 {
+		d.ClientOrderID = strconv.FormatUint(o.clientOrderID, 10)
+	}
+	return d, nil
+}
+
+// contractNoCancellableOrders is the error code HTX's contract endpoints return to a cancel-all finding no open orders
+const contractNoCancellableOrders = "1051"
+
+// cancelAllDirection returns the order side HTX's cancel-all endpoints take; empty cancels both sides
+func cancelAllDirection(side order.Side) (string, error) {
+	switch {
+	case side == order.UnknownSide, side == order.AnySide:
+		return "", nil
+	case side.IsLong():
+		return directionBuy, nil
+	case side.IsShort():
+		return directionSell, nil
+	}
+	return "", fmt.Errorf("%w: %s", order.ErrSideIsInvalid, side)
+}
+
+// cancelAllSpotOrders cancels a pair's open spot orders, which HTX cancels up to 100 a request; a request cancelling
+// nothing, or leaving the same next open order as the last, stops it rather than repeating it
+func (e *Exchange) cancelAllSpotOrders(ctx context.Context, accountID string, pair currency.Pair) error {
+	var previousNextID int64
+	for {
+		result, err := e.CancelOpenOrdersBatch(ctx, accountID, pair)
+		if err != nil {
+			return err
+		}
+		if result.NextID == -1 {
+			return nil
+		}
+		if result.SuccessCount == 0 || result.NextID == previousNextID {
+			return fmt.Errorf("%w: %s open orders from %d remain uncancelled", errOrderCancellationFailed, pair, result.NextID)
+		}
+		previousNextID = result.NextID
+	}
+}
+
 // v5FreeMargin derives free cross margin from fields shared by HTX REST balances and account pushes.
 func v5FreeMargin(data *V5CurrencyBalance) float64 {
 	return data.Available.Float64() + data.ProfitUnreal.Float64() - data.InitialMargin.Float64()
 }
 
 // formatV5OrderDetail converts V5 REST and websocket responses into the canonical order type.
-func (e *Exchange) formatV5OrderDetail(data *V5Order, item asset.Item) (order.Detail, error) {
+func (e *Exchange) formatV5OrderDetail(data *V5OrderResponse, item asset.Item) (order.Detail, error) {
 	if data == nil {
 		return order.Detail{}, common.ErrNilPointer
 	}
@@ -2178,43 +2291,39 @@ func (e *Exchange) GetOrderInfo(ctx context.Context, orderID string, pair curren
 		case strings.HasSuffix(resp.Type, "-ioc"):
 			timeInForce = order.ImmediateOrCancel
 		}
-		orderStatus, err := order.StringToOrderStatus(resp.State)
+		orderStatus, err := spotOrderStatus(resp.State)
 		if err != nil {
 			return nil, err
 		}
-		var p currency.Pair
-		var a asset.Item
-		p, a, err = e.GetRequestFormattedPairAndAssetType(resp.Symbol)
+		p, err := e.MatchSymbolWithAvailablePairs(resp.Symbol, asset.Spot, false)
 		if err != nil {
 			return nil, err
 		}
 		orderDetail = order.Detail{
-			Exchange:       e.Name,
-			OrderID:        orderID,
-			ClientOrderID:  resp.ClientOrderID,
-			AccountID:      strconv.FormatUint(resp.AccountID, 10),
-			Pair:           p,
-			Type:           orderType,
-			Side:           orderSide,
-			TimeInForce:    timeInForce,
-			Date:           resp.CreatedAt.Time(),
-			Status:         orderStatus,
-			Price:          resp.Price.Float64(),
-			Amount:         resp.Amount.Float64(),
-			ExecutedAmount: firstNonZero(resp.FieldAmount, resp.FilledAmount),
-			Cost:           firstNonZero(resp.FieldCashAmount, resp.FilledCashAmount),
-			Fee:            firstNonZero(resp.FieldFees, resp.FilledFees),
-			AssetType:      a,
+			Exchange:      e.Name,
+			OrderID:       orderID,
+			ClientOrderID: resp.ClientOrderID,
+			AccountID:     strconv.FormatUint(resp.AccountID, 10),
+			Pair:          p,
+			Type:          orderType,
+			Side:          orderSide,
+			TimeInForce:   timeInForce,
+			Date:          resp.CreatedAt.Time(),
+			Status:        orderStatus,
+			Price:         resp.Price.Float64(),
+			Fee:           cmp.Or(resp.FieldFees, resp.FilledFees).Float64(),
+			AssetType:     asset.Spot,
 		}
+		setSpotOrderAmounts(&orderDetail, resp.Type, resp.Amount.Float64(), cmp.Or(resp.FieldAmount, resp.FilledAmount).Float64(), cmp.Or(resp.FieldCashAmount, resp.FilledCashAmount).Float64())
 	case asset.CoinMarginedFutures:
 		orderInfo, err := e.GetSwapOrderInfo(ctx, pair, orderID, "")
 		if err != nil {
 			return nil, err
 		}
-		if len(orderInfo.Orders) == 0 {
+		if len(orderInfo) == 0 {
 			return nil, errEmptyResult
 		}
-		data := orderInfo.Orders[0]
+		data := orderInfo[0]
 		orderVars, err := compatibleVars(data.Direction, data.OrderPriceType, data.Status)
 		if err != nil {
 			return nil, err
@@ -2255,27 +2364,27 @@ func (e *Exchange) GetOrderInfo(ctx context.Context, orderID string, pair curren
 		}
 		orderDetail.InferCostsAndTimes()
 	case asset.USDTMarginedFutures:
-		var orderInfo *V5OrderQueryResponse
+		var orderInfo *V5OrderResponse
 		var lookupErr error
 		for _, marginMode := range []string{marginModeCross, marginModeIsolated} {
 			var err error
-			orderInfo, err = e.GetV5Order(ctx, pair, marginMode, orderID, "")
+			orderInfo, err = e.GetV5Order(ctx, &V5OrderInfoRequest{ContractCode: pair, MarginMode: marginMode, OrderID: orderID})
 			if err != nil {
 				lookupErr = common.AppendError(lookupErr, fmt.Errorf("%s margin order lookup: %w", marginMode, err))
 				continue
 			}
-			if orderInfo != nil && orderInfo.Order.OrderID != "" {
+			if orderInfo != nil && orderInfo.OrderID != "" {
 				break
 			}
 		}
-		if orderInfo == nil || orderInfo.Order.OrderID == "" {
+		if orderInfo == nil || orderInfo.OrderID == "" {
 			if lookupErr != nil {
 				return nil, lookupErr
 			}
 			return nil, errEmptyResult
 		}
 		var err error
-		orderDetail, err = e.formatV5OrderDetail(&orderInfo.Order, assetType)
+		orderDetail, err = e.formatV5OrderDetail(orderInfo, assetType)
 		if err != nil {
 			return nil, err
 		}
@@ -2283,18 +2392,14 @@ func (e *Exchange) GetOrderInfo(ctx context.Context, orderID string, pair curren
 			return nil, fmt.Errorf("GetOrderInfo order ID mismatch: expected %s, received %s", orderID, orderDetail.OrderID)
 		}
 	case asset.Futures:
-		fPair, err := e.FormatSymbol(pair, asset.Futures)
+		orderInfo, err := e.FuturesGetOrderInfo(ctx, pair.Base, "", orderID)
 		if err != nil {
 			return nil, err
 		}
-		orderInfo, err := e.FuturesGetOrderInfo(ctx, fPair, "", orderID)
-		if err != nil {
-			return nil, err
-		}
-		if len(orderInfo.Orders) == 0 {
+		if len(orderInfo) == 0 {
 			return nil, errEmptyResult
 		}
-		data := orderInfo.Orders[0]
+		data := orderInfo[0]
 		orderVars, err := compatibleVars(data.Direction, data.OrderPriceType, data.Status)
 		if err != nil {
 			return nil, err
@@ -2354,7 +2459,7 @@ func (e *Exchange) GetDepositAddress(ctx context.Context, cryptocurrency currenc
 				Address: resp[x].Address,
 				Tag:     resp[x].AddressTag,
 			}, nil
-		} else if chain == "" && strings.EqualFold(resp[x].Currency, cryptocurrency.String()) {
+		} else if chain == "" && strings.EqualFold(resp[x].Currency.String(), cryptocurrency.String()) {
 			return &deposit.Address{
 				Address: resp[x].Address,
 				Tag:     resp[x].AddressTag,
@@ -2370,13 +2475,14 @@ func (e *Exchange) WithdrawCryptocurrencyFunds(ctx context.Context, withdrawRequ
 	if err := withdrawRequest.Validate(); err != nil {
 		return nil, err
 	}
-	resp, err := e.Withdraw(ctx,
-		withdrawRequest.Currency,
-		withdrawRequest.Crypto.Address,
-		withdrawRequest.Crypto.AddressTag,
-		withdrawRequest.Crypto.Chain,
-		withdrawRequest.Amount,
-		withdrawRequest.Crypto.FeeAmount)
+	resp, err := e.Withdraw(ctx, &WithdrawRequest{
+		Currency:   withdrawRequest.Currency,
+		Address:    withdrawRequest.Crypto.Address,
+		AddressTag: withdrawRequest.Crypto.AddressTag,
+		Chain:      withdrawRequest.Crypto.Chain,
+		Amount:     withdrawRequest.Amount,
+		Fee:        withdrawRequest.Crypto.FeeAmount,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -2430,70 +2536,64 @@ func (e *Exchange) GetActiveOrders(ctx context.Context, req *order.MultiOrderReq
 			return nil, err
 		}
 		for i := range req.Pairs {
-			resp, err := e.GetOpenOrders(ctx,
-				req.Pairs[i],
-				creds.ClientID,
-				side,
-				500)
+			resp, err := e.GetOpenOrders(ctx, &OpenOrdersRequest{
+				Symbol:    req.Pairs[i],
+				AccountID: creds.ClientID,
+				Side:      side,
+				Size:      500,
+			})
 			if err != nil {
 				return nil, err
 			}
 			for x := range resp {
 				orderDetail := order.Detail{
-					OrderID:         strconv.FormatUint(resp[x].ID, 10),
-					ClientOrderID:   resp[x].ClientOrderID,
-					Price:           resp[x].Price.Float64(),
-					Amount:          resp[x].Amount.Float64(),
-					ExecutedAmount:  resp[x].FilledAmount.Float64(),
-					RemainingAmount: resp[x].Amount.Float64() - resp[x].FilledAmount.Float64(),
-					Pair:            req.Pairs[i],
-					Exchange:        e.Name,
-					Date:            resp[x].CreatedAt.Time(),
-					AccountID:       strconv.FormatUint(resp[x].AccountID, 10),
-					Fee:             resp[x].FilledFees.Float64(),
+					OrderID:       strconv.FormatUint(resp[x].ID, 10),
+					ClientOrderID: resp[x].ClientOrderID,
+					Price:         resp[x].Price.Float64(),
+					Pair:          req.Pairs[i],
+					AssetType:     asset.Spot,
+					Exchange:      e.Name,
+					Date:          resp[x].CreatedAt.Time(),
+					AccountID:     strconv.FormatUint(resp[x].AccountID, 10),
+					Fee:           resp[x].FilledFees.Float64(),
 				}
+				setSpotOrderAmounts(&orderDetail, resp[x].Type, resp[x].Amount.Float64(), resp[x].FilledAmount.Float64(), resp[x].FilledCashAmount.Float64())
 				setOrderSideStatusAndType(resp[x].State, resp[x].Type, &orderDetail)
+				orderDetail.InferCostsAndTimes()
 				orders = append(orders, orderDetail)
 			}
 		}
 	case asset.CoinMarginedFutures:
-		for x := range req.Pairs {
+		pairs := req.Pairs
+		if len(pairs) == 0 {
+			// HTX returns every contract's open orders when the request names none
+			pairs = currency.Pairs{currency.EMPTYPAIR}
+		}
+		for x := range pairs {
 			for currentPage := uint64(1); ; currentPage++ {
-				openOrders, err := e.GetSwapOpenOrders(ctx,
-					req.Pairs[x], currentPage, 50)
+				openOrders, err := e.GetSwapOpenOrders(ctx, pairs[x], currentPage, 50)
 				if err != nil {
-					return orders, err
+					return nil, err
+				}
+				if openOrders == nil {
+					return nil, errEmptyResult
 				}
 
-				for x := range openOrders.OpenOrders.Orders {
-					orderVars, err := compatibleVars(openOrders.OpenOrders.Orders[x].Direction,
-						openOrders.OpenOrders.Orders[x].OrderPriceType,
-						openOrders.OpenOrders.Orders[x].Status)
-					if err != nil {
-						return orders, err
-					}
-					p, err := currency.NewPairFromString(openOrders.OpenOrders.Orders[x].ContractCode)
-					if err != nil {
-						return orders, err
-					}
-					orders = append(orders, order.Detail{
-						TimeInForce:     orderVars.TimeInForce,
-						Leverage:        float64(openOrders.OpenOrders.Orders[x].LeverageRate),
-						Price:           openOrders.OpenOrders.Orders[x].Price,
-						Amount:          openOrders.OpenOrders.Orders[x].Volume,
-						ExecutedAmount:  openOrders.OpenOrders.Orders[x].TradeVolume,
-						RemainingAmount: openOrders.OpenOrders.Orders[x].Volume - openOrders.OpenOrders.Orders[x].TradeVolume,
-						Fee:             -openOrders.OpenOrders.Orders[x].Fee,
-						Exchange:        e.Name,
-						AssetType:       req.AssetType,
-						OrderID:         openOrders.OpenOrders.Orders[x].OrderIDString,
-						Side:            orderVars.Side,
-						Type:            orderVars.OrderType,
-						Status:          orderVars.Status,
-						Pair:            p,
+				for i := range openOrders.Orders {
+					o := &openOrders.Orders[i]
+					detail, err := e.contractOrderDetail(req.AssetType, &contractOrder{
+						orderID: o.OrderIDString, clientOrderID: o.ClientOrderID, contractCode: o.ContractCode,
+						direction: o.Direction, offset: o.Offset, orderPriceType: o.OrderPriceType, status: o.Status,
+						leverage: o.LeverageRate, price: o.Price, volume: o.Volume, tradeVolume: o.TradeVolume,
+						tradeTurnover: o.TradeTurnover, tradeAveragePrice: o.TradeAveragePrice, fee: o.Fee, feeAsset: o.FeeAsset,
+						created: o.CreatedAt.Time(), updated: o.UpdateTime.Time(),
 					})
+					if err != nil {
+						return nil, err
+					}
+					orders = append(orders, detail)
 				}
-				if openOrders.OpenOrders.TotalPage == 0 || currentPage >= openOrders.OpenOrders.TotalPage {
+				if openOrders.TotalPage == 0 || currentPage >= openOrders.TotalPage {
 					break
 				}
 			}
@@ -2518,30 +2618,30 @@ func (e *Exchange) GetActiveOrders(ctx context.Context, req *order.MultiOrderReq
 			for _, marginMode := range marginModes {
 				var from uint64
 				for {
-					openOrders, err := e.GetV5OpenOrders(ctx, pair, marginMode, "", "", from, 100, "next")
+					openOrders, err := e.GetV5OpenOrders(ctx, &V5OpenOrdersRequest{ContractCode: pair, MarginMode: marginMode, From: from, Limit: 100, Direction: pageDirectionNext})
 					if err != nil {
-						return orders, err
+						return nil, err
 					}
 					if openOrders == nil {
-						return orders, errEmptyResult
+						return nil, errEmptyResult
 					}
-					for y := range openOrders.Orders {
-						detail, err := e.formatV5OrderDetail(&openOrders.Orders[y], req.AssetType)
+					for y := range openOrders {
+						detail, err := e.formatV5OrderDetail(&openOrders[y], req.AssetType)
 						if err != nil {
-							return orders, err
+							return nil, err
 						}
 						orders = append(orders, detail)
 					}
-					if len(openOrders.Orders) < 100 {
+					if len(openOrders) < 100 {
 						break
 					}
-					cursor := openOrders.Orders[len(openOrders.Orders)-1].ID
+					cursor := openOrders[len(openOrders)-1].ID
 					if cursor == "" {
-						cursor = openOrders.Orders[len(openOrders.Orders)-1].OrderID
+						cursor = openOrders[len(openOrders)-1].OrderID
 					}
 					next, err := strconv.ParseUint(cursor, 10, 64)
 					if err != nil {
-						return orders, fmt.Errorf("invalid HTX order cursor %q: %w", cursor, err)
+						return nil, fmt.Errorf("invalid HTX order cursor %q: %w", cursor, err)
 					}
 					if next == from {
 						break
@@ -2551,48 +2651,37 @@ func (e *Exchange) GetActiveOrders(ctx context.Context, req *order.MultiOrderReq
 			}
 		}
 	case asset.Futures:
-		seenBases := make(map[currency.Code]bool, len(req.Pairs))
-		for x := range req.Pairs {
-			if _, seen := seenBases[req.Pairs[x].Base]; seen {
-				continue
+		// HTX returns every underlying's open orders when the request names none
+		symbols := []currency.Code{currency.EMPTYCODE}
+		if len(req.Pairs) != 0 {
+			symbols = symbols[:0]
+			for x := range req.Pairs {
+				if !slices.ContainsFunc(symbols, req.Pairs[x].Base.Equal) {
+					symbols = append(symbols, req.Pairs[x].Base)
+				}
 			}
-			seenBases[req.Pairs[x].Base] = true
+		}
+		for x := range symbols {
 			for currentPage := uint64(1); ; currentPage++ {
-				openOrders, err := e.FuturesGetOpenOrders(ctx,
-					req.Pairs[x].Base, currentPage, 50)
+				openOrders, err := e.FuturesGetOpenOrders(ctx, symbols[x], currentPage, 50)
 				if err != nil {
-					return orders, err
+					return nil, err
 				}
-				var orderVars OrderVars
-				for x := range openOrders.OpenOrders.Orders {
-					orderVars, err = compatibleVars(openOrders.OpenOrders.Orders[x].Direction,
-						openOrders.OpenOrders.Orders[x].OrderPriceType,
-						openOrders.OpenOrders.Orders[x].Status)
-					if err != nil {
-						return orders, err
-					}
-					p, err := currency.NewPairFromString(openOrders.OpenOrders.Orders[x].ContractCode)
-					if err != nil {
-						return orders, err
-					}
-					orders = append(orders, order.Detail{
-						TimeInForce:     orderVars.TimeInForce,
-						Leverage:        float64(openOrders.OpenOrders.Orders[x].LeverageRate),
-						Price:           openOrders.OpenOrders.Orders[x].Price,
-						Amount:          openOrders.OpenOrders.Orders[x].Volume,
-						ExecutedAmount:  openOrders.OpenOrders.Orders[x].TradeVolume,
-						RemainingAmount: openOrders.OpenOrders.Orders[x].Volume - openOrders.OpenOrders.Orders[x].TradeVolume,
-						Fee:             -openOrders.OpenOrders.Orders[x].Fee,
-						Exchange:        e.Name,
-						AssetType:       req.AssetType,
-						OrderID:         openOrders.OpenOrders.Orders[x].OrderIDString,
-						Side:            orderVars.Side,
-						Type:            orderVars.OrderType,
-						Status:          orderVars.Status,
-						Pair:            p,
+				for i := range openOrders.Orders {
+					o := &openOrders.Orders[i]
+					detail, err := e.contractOrderDetail(req.AssetType, &contractOrder{
+						orderID: o.OrderIDString, clientOrderID: o.ClientOrderID, contractCode: o.ContractCode,
+						direction: o.Direction, offset: o.Offset, orderPriceType: o.OrderPriceType, status: o.Status,
+						leverage: o.LeverageRate, price: o.Price, volume: o.Volume, tradeVolume: o.TradeVolume,
+						tradeTurnover: o.TradeTurnover, tradeAveragePrice: o.TradeAveragePrice, fee: o.Fee, feeAsset: o.FeeAsset,
+						created: o.CreatedAt.Time(), updated: o.UpdateTime.Time(),
 					})
+					if err != nil {
+						return nil, err
+					}
+					orders = append(orders, detail)
 				}
-				if openOrders.OpenOrders.TotalPage == 0 || currentPage >= openOrders.OpenOrders.TotalPage {
+				if openOrders.TotalPage == 0 || currentPage >= openOrders.TotalPage {
 					break
 				}
 			}
@@ -2658,19 +2747,12 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 		for i := range req.Pairs {
 			seen := make(map[uint64]struct{})
 			for _, window := range slices.Backward(windows) {
-				var start, end string
-				if !window.start.IsZero() {
-					start = strconv.FormatInt(window.start.UnixMilli(), 10)
-				}
-				if !window.end.IsZero() {
-					end = strconv.FormatInt(window.end.UnixMilli(), 10)
-				}
 				var cursor uint64
-				var from, direction string
+				var direction string
 				for {
-					resp, err := e.GetOrders(ctx, req.Pairs[i], "", start, end, states, from, direction, strconv.Itoa(pageSize))
+					resp, err := e.GetOrders(ctx, &OrdersRequest{Symbol: req.Pairs[i], StartTime: window.start, EndTime: window.end, States: states, From: cursor, Direction: direction, Size: pageSize})
 					if err != nil {
-						return orders, err
+						return nil, err
 					}
 					for x := range resp {
 						if _, duplicate := seen[resp[x].ID]; duplicate {
@@ -2678,21 +2760,19 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 						}
 						seen[resp[x].ID] = struct{}{}
 						orderDetail := order.Detail{
-							OrderID:         strconv.FormatUint(resp[x].ID, 10),
-							ClientOrderID:   resp[x].ClientOrderID,
-							Price:           resp[x].Price.Float64(),
-							Amount:          resp[x].Amount.Float64(),
-							ExecutedAmount:  firstNonZero(resp[x].FieldAmount, resp[x].FilledAmount),
-							RemainingAmount: resp[x].Amount.Float64() - firstNonZero(resp[x].FieldAmount, resp[x].FilledAmount),
-							Cost:            firstNonZero(resp[x].FieldCashAmount, resp[x].FilledCashAmount),
-							CostAsset:       req.Pairs[i].Quote,
-							Pair:            req.Pairs[i],
-							Exchange:        e.Name,
-							Date:            resp[x].CreatedAt.Time(),
-							CloseTime:       resp[x].FinishedAt.Time(),
-							AccountID:       strconv.FormatUint(resp[x].AccountID, 10),
-							Fee:             firstNonZero(resp[x].FieldFees, resp[x].FilledFees),
+							OrderID:       strconv.FormatUint(resp[x].ID, 10),
+							ClientOrderID: resp[x].ClientOrderID,
+							Price:         resp[x].Price.Float64(),
+							CostAsset:     req.Pairs[i].Quote,
+							Pair:          req.Pairs[i],
+							AssetType:     asset.Spot,
+							Exchange:      e.Name,
+							Date:          resp[x].CreatedAt.Time(),
+							CloseTime:     resp[x].FinishedAt.Time(),
+							AccountID:     strconv.FormatUint(resp[x].AccountID, 10),
+							Fee:           cmp.Or(resp[x].FieldFees, resp[x].FilledFees).Float64(),
 						}
+						setSpotOrderAmounts(&orderDetail, resp[x].Type, resp[x].Amount.Float64(), cmp.Or(resp[x].FieldAmount, resp[x].FilledAmount).Float64(), cmp.Or(resp[x].FieldCashAmount, resp[x].FilledCashAmount).Float64())
 						setOrderSideStatusAndType(resp[x].State, resp[x].Type, &orderDetail)
 						orderDetail.InferCostsAndTimes()
 						orders = append(orders, orderDetail)
@@ -2705,11 +2785,14 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 						break
 					}
 					cursor = next
-					from, direction = strconv.FormatUint(cursor, 10), "next"
+					direction = pageDirectionNext
 				}
 			}
 		}
 	case asset.CoinMarginedFutures:
+		if len(req.Pairs) == 0 {
+			return nil, errCurrencyNotSupplied
+		}
 		windows, err := getOrderHistoryWindows(req.StartTime, req.EndTime, 90*24*time.Hour)
 		if err != nil {
 			return nil, err
@@ -2719,67 +2802,43 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 			for _, window := range windows {
 				var cursor uint64
 				for {
-					orderHistory, err := e.GetSwapOrderHistoryByTimeRange(ctx,
-						req.Pairs[x],
-						"all",
-						"all",
-						[]order.Status{order.AnyStatus},
-						window.start,
-						window.end,
-						cursor,
-						50)
+					orderHistory, err := e.GetSwapOrderHistory(ctx, &SwapOrderHistoryRequest{
+						ContractCode: req.Pairs[x],
+						Statuses:     []order.Status{order.AnyStatus},
+						StartTime:    window.start,
+						EndTime:      window.end,
+						FromID:       cursor,
+						Limit:        50,
+					})
 					if err != nil {
-						return orders, err
+						return nil, err
 					}
-					var orderVars OrderVars
-					for x := range orderHistory.OrderHistory.Orders {
-						if orderHistory.OrderHistory.Orders[x].QueryID != 0 {
-							if _, ok := seen[orderHistory.OrderHistory.Orders[x].QueryID]; ok {
+					for x := range orderHistory {
+						if orderHistory[x].QueryID != 0 {
+							if _, ok := seen[orderHistory[x].QueryID]; ok {
 								continue
 							}
-							seen[orderHistory.OrderHistory.Orders[x].QueryID] = true
+							seen[orderHistory[x].QueryID] = true
 						}
-						p, err := currency.NewPairFromString(orderHistory.OrderHistory.Orders[x].ContractCode)
-						if err != nil {
-							return orders, err
-						}
-						orderVars, err = compatibleVars(orderHistory.OrderHistory.Orders[x].Direction,
-							string(orderHistory.OrderHistory.Orders[x].OrderPriceType),
-							orderHistory.OrderHistory.Orders[x].Status)
-						if err != nil {
-							return orders, err
-						}
-						orders = append(orders, order.Detail{
-							TimeInForce:     orderVars.TimeInForce,
-							Leverage:        float64(orderHistory.OrderHistory.Orders[x].LeverageRate),
-							Price:           orderHistory.OrderHistory.Orders[x].Price,
-							Amount:          orderHistory.OrderHistory.Orders[x].Volume,
-							ExecutedAmount:  orderHistory.OrderHistory.Orders[x].TradeVolume,
-							RemainingAmount: orderHistory.OrderHistory.Orders[x].Volume - orderHistory.OrderHistory.Orders[x].TradeVolume,
-							Fee:             -orderHistory.OrderHistory.Orders[x].Fee,
-							Exchange:        e.Name,
-							AssetType:       req.AssetType,
-							OrderID:         orderHistory.OrderHistory.Orders[x].OrderIDString,
-							Date:            orderHistory.OrderHistory.Orders[x].CreateDate.Time(),
-							Side:            orderVars.Side,
-							Type:            orderVars.OrderType,
-							Status:          orderVars.Status,
-							Pair:            p,
+						o := &orderHistory[x]
+						detail, err := e.contractOrderDetail(req.AssetType, &contractOrder{
+							orderID: o.OrderIDString, contractCode: o.ContractCode, direction: o.Direction, offset: o.Offset,
+							orderPriceType: string(o.OrderPriceType), status: o.Status, leverage: o.LeverageRate, price: o.Price,
+							volume: o.Volume, tradeVolume: o.TradeVolume, tradeTurnover: o.TradeTurnover,
+							tradeAveragePrice: o.TradeAveragePrice, fee: o.Fee, feeAsset: o.FeeAsset,
+							created: o.CreateDate.Time(), updated: o.UpdateTime.Time(),
 						})
-					}
-					if orderHistory.OrderHistory.TotalPage > 0 {
-						cursor++
-						if cursor >= orderHistory.OrderHistory.TotalPage {
-							break
+						if err != nil {
+							return nil, err
 						}
-						continue
+						orders = append(orders, detail)
 					}
-					if len(orderHistory.OrderHistory.Orders) < 50 {
+					if len(orderHistory) < 50 {
 						break
 					}
 					nextCursor := cursor
-					for x := range orderHistory.OrderHistory.Orders {
-						nextCursor = max(nextCursor, orderHistory.OrderHistory.Orders[x].QueryID)
+					for x := range orderHistory {
+						nextCursor = max(nextCursor, orderHistory[x].QueryID)
 					}
 					if nextCursor == cursor {
 						break
@@ -2807,34 +2866,30 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 			return nil, fmt.Errorf("%w %v", margin.ErrMarginTypeUnsupported, req.MarginType)
 		}
 		for x := range req.Pairs {
-			contractCode, err := e.FormatSymbol(req.Pairs[x], req.AssetType)
-			if err != nil {
-				return nil, err
-			}
 			for _, marginMode := range marginModes {
 				seen := make(map[string]bool)
 				for _, window := range windows {
 					var from uint64
 					for {
 						orderHistory, err := e.GetV5OrderHistory(ctx, &V5OrderHistoryRequest{
-							ContractCode: contractCode,
+							ContractCode: req.Pairs[x],
 							MarginMode:   marginMode,
 							StartTime:    window.start,
 							EndTime:      window.end,
 							From:         from,
 							Limit:        100,
-							Direction:    "next",
+							Direction:    pageDirectionNext,
 						})
 						if err != nil {
-							return orders, err
+							return nil, err
 						}
 						if orderHistory == nil {
-							return orders, errEmptyResult
+							return nil, errEmptyResult
 						}
-						for i := range orderHistory.Orders {
-							orderKey := orderHistory.Orders[i].OrderID
+						for i := range orderHistory {
+							orderKey := orderHistory[i].OrderID
 							if orderKey == "" {
-								orderKey = orderHistory.Orders[i].ID
+								orderKey = orderHistory[i].ID
 							}
 							if orderKey != "" {
 								if _, found := seen[orderKey]; found {
@@ -2842,22 +2897,22 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 								}
 								seen[orderKey] = true
 							}
-							detail, err := e.formatV5OrderDetail(&orderHistory.Orders[i], req.AssetType)
+							detail, err := e.formatV5OrderDetail(&orderHistory[i], req.AssetType)
 							if err != nil {
-								return orders, err
+								return nil, err
 							}
 							orders = append(orders, detail)
 						}
-						if len(orderHistory.Orders) < 100 {
+						if len(orderHistory) < 100 {
 							break
 						}
-						cursor := orderHistory.Orders[len(orderHistory.Orders)-1].ID
+						cursor := orderHistory[len(orderHistory)-1].ID
 						if cursor == "" {
-							cursor = orderHistory.Orders[len(orderHistory.Orders)-1].OrderID
+							cursor = orderHistory[len(orderHistory)-1].OrderID
 						}
 						next, err := strconv.ParseUint(cursor, 10, 64)
 						if err != nil {
-							return orders, fmt.Errorf("invalid HTX order cursor %q: %w", cursor, err)
+							return nil, fmt.Errorf("invalid HTX order cursor %q: %w", cursor, err)
 						}
 						if next == from {
 							break
@@ -2868,6 +2923,9 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 			}
 		}
 	case asset.Futures:
+		if len(req.Pairs) == 0 {
+			return nil, errCurrencyNotSupplied
+		}
 		windows, err := getOrderHistoryWindows(req.StartTime, req.EndTime, 90*24*time.Hour)
 		if err != nil {
 			return nil, err
@@ -2877,75 +2935,46 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 			for _, window := range windows {
 				var cursor uint64
 				for {
-					openOrders, err := e.FuturesGetOrderHistoryByTimeRange(ctx,
-						req.Pairs[x],
-						"",
-						"all",
-						"all",
-						orderPriceTypeLimit,
-						[]order.Status{order.AnyStatus},
-						window.start,
-						window.end,
-						cursor,
-						50)
+					openOrders, err := e.FuturesGetOrderHistory(ctx, &FuturesOrderHistoryRequest{
+						Symbol:       req.Pairs[x].Base,
+						ContractCode: req.Pairs[x],
+						TradeType:    futuresHistoryAll,
+						Type:         futuresHistoryAll,
+						Statuses:     []order.Status{order.AnyStatus},
+						StartTime:    window.start,
+						EndTime:      window.end,
+						FromID:       cursor,
+						Limit:        50,
+					})
 					if err != nil {
-						return orders, err
+						return nil, err
 					}
-					var orderVars OrderVars
-					for x := range openOrders.OrderHistory.Orders {
-						if openOrders.OrderHistory.Orders[x].QueryID != 0 {
-							if _, ok := seen[openOrders.OrderHistory.Orders[x].QueryID]; ok {
+					for x := range openOrders {
+						if openOrders[x].QueryID != 0 {
+							if _, ok := seen[openOrders[x].QueryID]; ok {
 								continue
 							}
-							seen[openOrders.OrderHistory.Orders[x].QueryID] = true
+							seen[openOrders[x].QueryID] = true
 						}
-						orderVars, err = compatibleVars(openOrders.OrderHistory.Orders[x].Direction,
-							string(openOrders.OrderHistory.Orders[x].OrderPriceType),
-							openOrders.OrderHistory.Orders[x].Status)
-						if err != nil {
-							return orders, err
-						}
-						if req.Side != order.AnySide && req.Side != orderVars.Side {
-							continue
-						}
-						if req.Type != order.AnyType && req.Type != orderVars.OrderType {
-							continue
-						}
-						p, err := currency.NewPairFromString(openOrders.OrderHistory.Orders[x].ContractCode)
-						if err != nil {
-							return orders, err
-						}
-						orders = append(orders, order.Detail{
-							TimeInForce:     orderVars.TimeInForce,
-							Leverage:        float64(openOrders.OrderHistory.Orders[x].LeverageRate),
-							Price:           openOrders.OrderHistory.Orders[x].Price,
-							Amount:          openOrders.OrderHistory.Orders[x].Volume,
-							ExecutedAmount:  openOrders.OrderHistory.Orders[x].TradeVolume,
-							RemainingAmount: openOrders.OrderHistory.Orders[x].Volume - openOrders.OrderHistory.Orders[x].TradeVolume,
-							Fee:             -openOrders.OrderHistory.Orders[x].Fee,
-							Exchange:        e.Name,
-							AssetType:       req.AssetType,
-							OrderID:         openOrders.OrderHistory.Orders[x].OrderIDString,
-							Side:            orderVars.Side,
-							Type:            orderVars.OrderType,
-							Status:          orderVars.Status,
-							Pair:            p,
-							Date:            openOrders.OrderHistory.Orders[x].CreateDate.Time(),
+						o := &openOrders[x]
+						detail, err := e.contractOrderDetail(req.AssetType, &contractOrder{
+							orderID: o.OrderIDString, contractCode: o.ContractCode, direction: o.Direction, offset: o.Offset,
+							orderPriceType: string(o.OrderPriceType), status: o.Status, leverage: o.LeverageRate, price: o.Price,
+							volume: o.Volume, tradeVolume: o.TradeVolume, tradeTurnover: o.TradeTurnover,
+							tradeAveragePrice: o.TradeAveragePrice, fee: o.Fee, feeAsset: o.FeeAsset,
+							created: o.CreateDate.Time(), updated: o.UpdateTime.Time(),
 						})
-					}
-					if openOrders.OrderHistory.TotalPage > 0 {
-						cursor++
-						if cursor >= openOrders.OrderHistory.TotalPage {
-							break
+						if err != nil {
+							return nil, err
 						}
-						continue
+						orders = append(orders, detail)
 					}
-					if len(openOrders.OrderHistory.Orders) < 50 {
+					if len(openOrders) < 50 {
 						break
 					}
 					nextCursor := cursor
-					for x := range openOrders.OrderHistory.Orders {
-						nextCursor = max(nextCursor, openOrders.OrderHistory.Orders[x].QueryID)
+					for x := range openOrders {
+						nextCursor = max(nextCursor, openOrders[x].QueryID)
 					}
 					if nextCursor == cursor {
 						break
@@ -2960,9 +2989,44 @@ func (e *Exchange) GetOrderHistory(ctx context.Context, req *order.MultiOrderReq
 	return req.Filter(e.Name, orders), nil
 }
 
+// spotOrderStatus converts an HTX spot order state; created is a stop order HTX holds out of the matching queue until
+// it triggers
+func spotOrderStatus(state string) (order.Status, error) {
+	switch state {
+	case "created":
+		return order.Pending, nil
+	case "submitted":
+		return order.New, nil
+	case "partial-filled":
+		return order.PartiallyFilled, nil
+	case "filled":
+		return order.Filled, nil
+	case "partial-canceled":
+		return order.PartiallyCancelled, nil
+	case "canceling":
+		return order.PendingCancel, nil
+	case "canceled":
+		return order.Cancelled, nil
+	}
+	return order.UnknownStatus, fmt.Errorf("%w: %q", order.ErrUnsupportedStatusType, state)
+}
+
+// setSpotOrderAmounts sets a spot order's amounts; a buy-market order's amount is the quote currency it spends, so
+// such an order has no base amount, and what remains of it is not a base amount either
+func setSpotOrderAmounts(d *order.Detail, orderType string, amount, filledAmount, filledCashAmount float64) {
+	d.ExecutedAmount = filledAmount
+	d.Cost = filledCashAmount
+	if orderType == string(SpotOrderTypeBuyMarket) {
+		d.QuoteAmount = amount
+		return
+	}
+	d.Amount = amount
+	d.RemainingAmount = amount - filledAmount
+}
+
 func setOrderSideStatusAndType(orderState, requestType string, orderDetail *order.Detail) {
 	var err error
-	if orderDetail.Status, err = order.StringToOrderStatus(orderState); err != nil {
+	if orderDetail.Status, err = spotOrderStatus(orderState); err != nil {
 		log.Errorf(log.ExchangeSys, "%s %v", orderDetail.Exchange, err)
 	}
 
@@ -3031,44 +3095,32 @@ func (e *Exchange) GetHistoricCandles(ctx context.Context, pair currency.Pair, a
 		if err != nil {
 			return nil, err
 		}
-
-		for x := range candles {
-			timestamp := candles[x].IDTimestamp.Time()
-			if timestamp.Before(req.Start) || timestamp.After(req.End) {
-				continue
-			}
-			timeSeries = append(timeSeries, kline.Candle{
-				Time:   timestamp,
-				Open:   candles[x].Open,
-				High:   candles[x].High,
-				Low:    candles[x].Low,
-				Close:  candles[x].Close,
-				Volume: candles[x].Volume,
-			})
-		}
+		timeSeries = appendSpotCandles(timeSeries, candles, req.Start, req.End)
 	case asset.Futures:
 		// if size, from, to are all populated, only size is considered
 		var size uint64
-		candles, err := e.FuturesGetKline(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.Start, req.End.Add(-time.Second))
+		candles, err := e.FuturesGetKline(ctx, &FuturesKlineRequest{Symbol: req.Pair, Period: e.FormatExchangeKlineInterval(req.ExchangeInterval), Size: size, StartTime: req.Start, EndTime: req.End.Add(-time.Second)})
 		if err != nil {
 			return nil, err
 		}
-		timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+		timeSeries = appendFuturesCandles(timeSeries, candles, req.Start, req.End)
 	case asset.CoinMarginedFutures:
-		// if size, from, to are all populated, only size is considered
-		var size uint64
-		candles, err := e.GetSwapKlineData(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.Start, req.End.Add(-time.Second))
+		candles, err := e.GetSwapKlineData(ctx, &SwapKlineRequest{
+			ContractCode: req.Pair,
+			Period:       e.FormatExchangeKlineInterval(req.ExchangeInterval),
+			StartTime:    req.Start,
+			EndTime:      req.End.Add(-time.Second),
+		})
 		if err != nil {
 			return nil, err
 		}
-		timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+		timeSeries = appendFuturesCandles(timeSeries, candles, req.Start, req.End)
 	case asset.USDTMarginedFutures:
-		var size uint64
-		candles, err := e.GetLinearSwapKlineData(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.Start, req.End.Add(-time.Second))
+		candles, err := e.GetLinearSwapKlineData(ctx, &LinearSwapKlineRequest{ContractCode: req.Pair, Period: e.FormatExchangeKlineInterval(req.ExchangeInterval), StartTime: req.Start, EndTime: req.End.Add(-time.Second)})
 		if err != nil {
 			return nil, err
 		}
-		timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+		timeSeries = appendLinearSwapCandles(timeSeries, candles, req.Start, req.End)
 	}
 
 	return req.ProcessResponse(timeSeries)
@@ -3092,33 +3144,35 @@ func (e *Exchange) GetHistoricCandlesExtended(ctx context.Context, pair currency
 		for i := range req.RangeHolder.Ranges {
 			// if size, from, to are all populated, only size is considered
 			var size uint64
-			var candles *FuturesKlineResponse
-			candles, err = e.FuturesGetKline(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.RangeHolder.Ranges[i].Start.Time, req.RangeHolder.Ranges[i].End.Time.Add(-time.Second))
+			var candles []FuturesKlineResponse
+			candles, err = e.FuturesGetKline(ctx, &FuturesKlineRequest{Symbol: req.Pair, Period: e.FormatExchangeKlineInterval(req.ExchangeInterval), Size: size, StartTime: req.RangeHolder.Ranges[i].Start.Time, EndTime: req.RangeHolder.Ranges[i].End.Time.Add(-time.Second)})
 			if err != nil {
 				return nil, err
 			}
-			timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+			timeSeries = appendFuturesCandles(timeSeries, candles, req.Start, req.End)
 		}
 	case asset.CoinMarginedFutures:
 		for i := range req.RangeHolder.Ranges {
-			// if size, from, to are all populated, only size is considered
-			var size uint64
-			var candles *SwapKlineResponse
-			candles, err = e.GetSwapKlineData(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.RangeHolder.Ranges[i].Start.Time, req.RangeHolder.Ranges[i].End.Time.Add(-time.Second))
+			var candles []FuturesKlineResponse
+			candles, err = e.GetSwapKlineData(ctx, &SwapKlineRequest{
+				ContractCode: req.Pair,
+				Period:       e.FormatExchangeKlineInterval(req.ExchangeInterval),
+				StartTime:    req.RangeHolder.Ranges[i].Start.Time,
+				EndTime:      req.RangeHolder.Ranges[i].End.Time.Add(-time.Second),
+			})
 			if err != nil {
 				return nil, err
 			}
-			timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+			timeSeries = appendFuturesCandles(timeSeries, candles, req.Start, req.End)
 		}
 	case asset.USDTMarginedFutures:
 		for i := range req.RangeHolder.Ranges {
-			var size uint64
-			var candles *SwapKlineResponse
-			candles, err = e.GetLinearSwapKlineData(ctx, req.Pair, e.FormatExchangeKlineInterval(req.ExchangeInterval), size, req.RangeHolder.Ranges[i].Start.Time, req.RangeHolder.Ranges[i].End.Time.Add(-time.Second))
+			var candles []LinearSwapKlineResponse
+			candles, err = e.GetLinearSwapKlineData(ctx, &LinearSwapKlineRequest{ContractCode: req.Pair, Period: e.FormatExchangeKlineInterval(req.ExchangeInterval), StartTime: req.RangeHolder.Ranges[i].Start.Time, EndTime: req.RangeHolder.Ranges[i].End.Time.Add(-time.Second)})
 			if err != nil {
 				return nil, err
 			}
-			timeSeries = appendFuturesCandles(timeSeries, candles.Candles, req.Start, req.End)
+			timeSeries = appendLinearSwapCandles(timeSeries, candles, req.Start, req.End)
 		}
 	}
 
@@ -3129,9 +3183,9 @@ func (e *Exchange) GetHistoricCandlesExtended(ctx context.Context, pair currency
 func compatibleVars(side, orderPriceType string, status uint64) (OrderVars, error) {
 	var resp OrderVars
 	switch side {
-	case "buy":
+	case directionBuy:
 		resp.Side = order.Buy
-	case "sell":
+	case directionSell:
 		resp.Side = order.Sell
 	default:
 		return resp, errUnrecognisedOrderSide
@@ -3246,7 +3300,7 @@ func (e *Exchange) GetFuturesContractDetails(ctx context.Context, item asset.Ite
 		}
 		return resp, nil
 	case asset.USDTMarginedFutures:
-		result, err := e.GetLinearSwapMarkets(ctx, currency.EMPTYPAIR, "", "swap", "swap")
+		result, err := e.GetLinearSwapMarkets(ctx, &LinearSwapMarketsRequest{ContractType: contractTypeSwap, BusinessType: contractTypeSwap})
 		if err != nil {
 			return nil, err
 		}
@@ -3270,65 +3324,62 @@ func (e *Exchange) GetFuturesContractDetails(ctx context.Context, item asset.Ite
 				IsActive:           result[x].ContractStatus == 1,
 				Type:               futures.Perpetual,
 				SettlementCurrency: currency.USDT,
-				Multiplier:         result[x].ContractSize.Float64(),
+				Multiplier:         result[x].ContractSize,
 			})
 		}
 		return resp, nil
 	case asset.Futures:
-		result, err := e.FuturesGetContractInfo(ctx, "", "", currency.EMPTYPAIR)
+		result, err := e.FuturesGetContractInfo(ctx, currency.EMPTYCODE, "", currency.EMPTYPAIR)
 		if err != nil {
 			return nil, err
 		}
-		resp := make([]futures.Contract, 0, len(result.Contracts))
-		for x := range result.Contracts {
-			expiry, ok := strings.CutPrefix(result.Contracts[x].ContractCode, result.Contracts[x].Symbol)
+		resp := make([]futures.Contract, 0, len(result))
+		for x := range result {
+			expiry, ok := strings.CutPrefix(result[x].ContractCode, result[x].Symbol.String())
 			if !ok || expiry == "" {
-				return nil, fmt.Errorf("%w from contract code %q", currency.ErrCreatingPair, result.Contracts[x].ContractCode)
+				return nil, fmt.Errorf("%w from contract code %q", currency.ErrCreatingPair, result[x].ContractCode)
 			}
-			cp, err := currency.NewPairFromStrings(result.Contracts[x].Symbol, expiry)
+			cp, err := currency.NewPairFromStrings(result[x].Symbol.String(), expiry)
 			if err != nil {
 				return nil, err
 			}
-			underlying, err := currency.NewPairFromStrings(result.Contracts[x].Symbol, "USD")
+			underlying, err := currency.NewPairFromStrings(result[x].Symbol.String(), "USD")
 			if err != nil {
 				return nil, err
 			}
-			endTime := result.Contracts[x].DeliveryTime.Time()
+			endTime := result[x].DeliveryTime.Time()
 			if endTime.IsZero() {
-				endTime = result.Contracts[x].SettlementTime.Time()
+				endTime = result[x].SettlementTime.Time()
 			}
-			contractLength := endTime.Sub(result.Contracts[x].CreateDate.Time())
-			var ct futures.ContractType
-			switch {
-			case contractLength <= kline.OneWeek.Duration()+kline.ThreeDay.Duration():
-				ct = futures.Weekly
-			case contractLength <= kline.TwoWeek.Duration()+kline.ThreeDay.Duration():
-				ct = futures.Fortnightly
-			case contractLength <= kline.ThreeMonth.Duration()+kline.ThreeWeek.Duration():
-				ct = futures.Quarterly
-			case contractLength <= kline.SixMonth.Duration()+kline.ThreeWeek.Duration():
-				ct = futures.HalfYearly
-			default:
-				ct = futures.Perpetual
-			}
-
 			resp = append(resp, futures.Contract{
 				Exchange:           e.Name,
 				Name:               cp,
 				Underlying:         underlying,
 				Asset:              item,
-				StartDate:          result.Contracts[x].CreateDate.Time(),
+				StartDate:          result[x].CreateDate.Time(),
 				EndDate:            endTime,
 				SettlementType:     futures.Inverse,
-				IsActive:           result.Contracts[x].ContractStatus == 1,
-				Type:               ct,
+				IsActive:           result[x].ContractStatus == 1,
+				Type:               deliveryContractType(result[x].ContractType),
 				SettlementCurrency: cp.Base,
-				Multiplier:         result.Contracts[x].ContractSize,
+				Multiplier:         result[x].ContractSize,
 			})
 		}
 		return resp, nil
 	}
 	return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, item)
+}
+
+// deliveryContractType converts HTX's delivery contract type; HTX lists each weekly contract two weeks before its
+// delivery, so a contract's listing span doesn't tell weekly from fortnightly
+func deliveryContractType(contractType string) futures.ContractType {
+	switch contractType {
+	case "this_week", "next_week":
+		return futures.Weekly
+	case "quarter", "next_quarter":
+		return futures.Quarterly
+	}
+	return futures.Unknown
 }
 
 // GetLatestFundingRates returns the latest funding rates data
@@ -3343,7 +3394,7 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 		return nil, fmt.Errorf("%w IncludePredictedRate", common.ErrFunctionNotSupported)
 	}
 
-	var rates []SwapFundingRate
+	var rates []SwapFundingRateResponse
 	switch r.Asset {
 	case asset.CoinMarginedFutures:
 		if r.Pair.IsEmpty() {
@@ -3351,11 +3402,14 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 			if err != nil {
 				return nil, err
 			}
-			rates = batchRates.FundingRates
+			rates = batchRates
 		} else {
 			rateResp, err := e.GetSwapFundingRate(ctx, r.Pair)
 			if err != nil {
 				return nil, err
+			}
+			if rateResp == nil {
+				return nil, errEmptyResult
 			}
 			rates = append(rates, *rateResp)
 		}
@@ -3375,15 +3429,12 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 			if err != nil {
 				return nil, err
 			}
-			if rateResp == nil {
-				return nil, errEmptyResult
-			}
-			for i := range rateResp.FundingRates {
-				rates = append(rates, SwapFundingRate{
-					FundingRate:     rateResp.FundingRates[i].FundingRate,
-					ContractCode:    rateResp.FundingRates[i].ContractCode,
-					FundingTime:     rateResp.FundingRates[i].FundingTime,
-					NextFundingTime: rateResp.FundingRates[i].NextFundingTime,
+			for i := range rateResp {
+				rates = append(rates, SwapFundingRateResponse{
+					FundingRate:     rateResp[i].FundingRate,
+					ContractCode:    rateResp[i].ContractCode,
+					FundingTime:     rateResp[i].FundingTime,
+					NextFundingTime: rateResp[i].NextFundingTime,
 				})
 			}
 		}
@@ -3429,7 +3480,7 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 		if ft.IsZero() {
 			return nil, fmt.Errorf("%w: funding time missing for %s", errEmptyResult, cp)
 		}
-		if ft.After(time.Now()) {
+		if ft.After(e.currentTime()) {
 			nft = ft
 			if fri > 0 {
 				ft = ft.Add(-fri)
@@ -3448,7 +3499,7 @@ func (e *Exchange) GetLatestFundingRates(ctx context.Context, r *fundingrate.Lat
 				Rate: decimal.MustFromFloat(rates[i].FundingRate.Float64()),
 			},
 			TimeOfNextRate: nft,
-			TimeChecked:    time.Now(),
+			TimeChecked:    e.currentTime(),
 		}
 		if r.IncludePredictedRate && rates[i].EstimatedRate != nil {
 			rate.PredictedUpcomingRate = fundingrate.Rate{
@@ -3483,49 +3534,49 @@ func (e *Exchange) UpdateOrderExecutionLimits(ctx context.Context, a asset.Item)
 			if symbols[i].State != "online" {
 				continue
 			}
-			p, err := currency.NewPairFromStrings(symbols[i].BaseCurrency, symbols[i].QuoteCurrency)
+			p, err := currency.NewPairFromStrings(symbols[i].BaseCurrency.String(), symbols[i].QuoteCurrency.String())
 			if err != nil {
 				return err
 			}
-			minBaseAmt := symbols[i].LimitOrderMinOrderAmt
+			minBaseAmt := symbols[i].LimitOrderMinimumOrderAmount
 			if minBaseAmt == 0 {
-				minBaseAmt = symbols[i].MinOrderAmt
+				minBaseAmt = symbols[i].MinimumOrderAmount
 			}
 			l = append(l, limits.MinMaxLevel{
 				Key:                     key.NewExchangeAssetPair(e.Name, a, p),
 				MinimumBaseAmount:       minBaseAmt,
-				MaximumBaseAmount:       symbols[i].LimitOrderMaxOrderAmt,
-				MinimumQuoteAmount:      symbols[i].MinOrderValue,
+				MaximumBaseAmount:       symbols[i].LimitOrderMaximumOrderAmount,
+				MinimumQuoteAmount:      symbols[i].MinimumOrderValue,
 				AmountStepIncrementSize: math.Pow10(-int(symbols[i].AmountPrecision)),
 				PriceStepIncrementSize:  math.Pow10(-int(symbols[i].PricePrecision)),
 				QuoteStepIncrementSize:  math.Pow10(-int(symbols[i].ValuePrecision)),
 			})
 		}
 	case asset.Futures:
-		contracts, err := e.FuturesGetContractInfo(ctx, "", "", currency.EMPTYPAIR)
+		contracts, err := e.FuturesGetContractInfo(ctx, currency.EMPTYCODE, "", currency.EMPTYPAIR)
 		if err != nil {
 			return err
 		}
-		l = make([]limits.MinMaxLevel, 0, len(contracts.Contracts))
-		for i := range contracts.Contracts {
-			if contracts.Contracts[i].ContractStatus != 1 {
+		l = make([]limits.MinMaxLevel, 0, len(contracts))
+		for i := range contracts {
+			if contracts[i].ContractStatus != 1 {
 				continue
 			}
-			p, err := e.MatchSymbolWithAvailablePairs(contracts.Contracts[i].ContractCode, a, true)
+			p, err := e.MatchSymbolWithAvailablePairs(contracts[i].ContractCode, a, true)
 			if err != nil {
 				return err
 			}
-			endTime := contracts.Contracts[i].DeliveryTime.Time()
+			endTime := contracts[i].DeliveryTime.Time()
 			if endTime.IsZero() {
-				endTime = contracts.Contracts[i].SettlementTime.Time()
+				endTime = contracts[i].SettlementTime.Time()
 			}
 			l = append(l, limits.MinMaxLevel{
 				Key:                     key.NewExchangeAssetPair(e.Name, a, p),
 				MinimumBaseAmount:       1,
 				AmountStepIncrementSize: 1, // orders are in number of contracts
-				PriceStepIncrementSize:  contracts.Contracts[i].PriceTick,
-				MultiplierDecimal:       contracts.Contracts[i].ContractSize,
-				Listed:                  contracts.Contracts[i].CreateDate.Time(),
+				PriceStepIncrementSize:  contracts[i].PriceTick,
+				MultiplierDecimal:       contracts[i].ContractSize,
+				Listed:                  contracts[i].CreateDate.Time(),
 				Expiry:                  endTime,
 			})
 		}
@@ -3558,7 +3609,7 @@ func (e *Exchange) UpdateOrderExecutionLimits(ctx context.Context, a asset.Item)
 			})
 		}
 	case asset.USDTMarginedFutures:
-		contracts, err := e.GetLinearSwapMarkets(ctx, currency.EMPTYPAIR, "", "swap", "swap")
+		contracts, err := e.GetLinearSwapMarkets(ctx, &LinearSwapMarketsRequest{ContractType: contractTypeSwap, BusinessType: contractTypeSwap})
 		if err != nil {
 			return err
 		}
@@ -3579,8 +3630,8 @@ func (e *Exchange) UpdateOrderExecutionLimits(ctx context.Context, a asset.Item)
 				Key:                     key.NewExchangeAssetPair(e.Name, a, p),
 				MinimumBaseAmount:       1,
 				AmountStepIncrementSize: 1,
-				PriceStepIncrementSize:  contracts[i].PriceTick.Float64(),
-				MultiplierDecimal:       contracts[i].ContractSize.Float64(),
+				PriceStepIncrementSize:  contracts[i].PriceTick,
+				MultiplierDecimal:       contracts[i].ContractSize,
 				Listed:                  contracts[i].CreateDate.Time(),
 			})
 		}
@@ -3599,18 +3650,14 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 	if len(k) == 1 {
 		switch k[0].Asset {
 		case asset.Futures:
-			if !slices.Contains(validContractExpiryCodes, strings.ToUpper(k[0].Pair().Quote.String())) {
-				// HTX does not like requests being made with contract expiry in them (eg BTC240109)
-				return nil, fmt.Errorf("%w %v, must use shorthand such as CW (current week)", currency.ErrCurrencyNotSupported, k[0].Pair())
-			}
-			data, err := e.FuturesContractOpenInterest(ctx, "", "", k[0].Pair())
+			data, err := e.FuturesContractOpenInterest(ctx, currency.EMPTYCODE, "", k[0].Pair())
 			if err != nil {
 				return nil, err
 			}
 
-			for i := range data.OpenInterest {
+			for i := range data {
 				var p currency.Pair
-				p, err = e.MatchSymbolWithAvailablePairs(data.OpenInterest[i].ContractCode, k[0].Asset, true)
+				p, err = e.MatchSymbolWithAvailablePairs(data[i].ContractCode, k[0].Asset, true)
 				if err != nil {
 					if errors.Is(err, currency.ErrPairNotFound) {
 						continue
@@ -3620,7 +3667,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				return []futures.OpenInterest{
 					{
 						Key:          key.NewExchangeAssetPair(e.Name, k[0].Asset, p),
-						OpenInterest: data.OpenInterest[i].Amount,
+						OpenInterest: data[i].Amount,
 					},
 				}, nil
 			}
@@ -3629,9 +3676,9 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 			if err != nil {
 				return nil, err
 			}
-			for i := range data.OpenInterest {
+			for i := range data {
 				var p currency.Pair
-				p, err = e.MatchSymbolWithAvailablePairs(data.OpenInterest[i].ContractCode, k[0].Asset, true)
+				p, err = e.MatchSymbolWithAvailablePairs(data[i].ContractCode, k[0].Asset, true)
 				if err != nil {
 					if errors.Is(err, currency.ErrPairNotFound) {
 						continue
@@ -3641,7 +3688,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				return []futures.OpenInterest{
 					{
 						Key:          key.NewExchangeAssetPair(e.Name, k[0].Asset, p),
-						OpenInterest: data.OpenInterest[i].Amount,
+						OpenInterest: data[i].Amount,
 					},
 				}, nil
 			}
@@ -3657,6 +3704,8 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 	if len(explicitUSDTPairs) != 0 && !assets.Contains(asset.USDTMarginedFutures) {
 		assets = append(assets, asset.USDTMarginedFutures)
 	}
+	// The asset types come from a map, so sorting them keeps the result's order stable
+	slices.Sort(assets)
 	var resp []futures.OpenInterest
 	for _, a := range assets {
 		if len(k) > 0 && !slices.ContainsFunc(k, func(requested key.PairAsset) bool { return requested.Asset == a }) {
@@ -3664,14 +3713,14 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 		}
 		switch a {
 		case asset.Futures:
-			data, err := e.FuturesContractOpenInterest(ctx, "", "", currency.EMPTYPAIR)
+			data, err := e.FuturesContractOpenInterest(ctx, currency.EMPTYCODE, "", currency.EMPTYPAIR)
 			if err != nil {
 				return nil, err
 			}
-			for i := range data.OpenInterest {
+			for i := range data {
 				var p currency.Pair
 				var isEnabled, appendData bool
-				p, isEnabled, err = e.MatchSymbolCheckEnabled(data.OpenInterest[i].ContractCode, a, true)
+				p, isEnabled, err = e.MatchSymbolCheckEnabled(data[i].ContractCode, a, true)
 				if err != nil && !errors.Is(err, currency.ErrPairNotFound) {
 					return nil, err
 				}
@@ -3689,7 +3738,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				}
 				resp = append(resp, futures.OpenInterest{
 					Key:          key.NewExchangeAssetPair(e.Name, a, p),
-					OpenInterest: data.OpenInterest[i].Amount,
+					OpenInterest: data[i].Amount,
 				})
 			}
 		case asset.USDTMarginedFutures:
@@ -3709,7 +3758,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				if data == nil {
 					return nil, errEmptyResult
 				}
-				p, err := e.MatchSymbolWithAvailablePairs(data.OpenInterest.ContractCode, a, true)
+				p, err := e.MatchSymbolWithAvailablePairs(data.ContractCode, a, true)
 				if errors.Is(err, currency.ErrPairNotFound) {
 					continue
 				}
@@ -3721,7 +3770,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				}
 				resp = append(resp, futures.OpenInterest{
 					Key:          key.NewExchangeAssetPair(e.Name, a, p),
-					OpenInterest: data.OpenInterest.Amount.Float64(),
+					OpenInterest: data.Amount.Float64(),
 				})
 			}
 		case asset.CoinMarginedFutures:
@@ -3729,8 +3778,8 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 			if err != nil {
 				return nil, err
 			}
-			for i := range data.OpenInterest {
-				p, isEnabled, err := e.MatchSymbolCheckEnabled(data.OpenInterest[i].ContractCode, a, true)
+			for i := range data {
+				p, isEnabled, err := e.MatchSymbolCheckEnabled(data[i].ContractCode, a, true)
 				if err != nil && !errors.Is(err, currency.ErrPairNotFound) {
 					return nil, err
 				}
@@ -3749,7 +3798,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 				}
 				resp = append(resp, futures.OpenInterest{
 					Key:          key.NewExchangeAssetPair(e.Name, a, p),
-					OpenInterest: data.OpenInterest[i].Amount,
+					OpenInterest: data[i].Amount,
 				})
 			}
 		}
@@ -3758,7 +3807,7 @@ func (e *Exchange) GetOpenInterest(ctx context.Context, k ...key.PairAsset) ([]f
 }
 
 // GetCurrencyTradeURL returns the UR˜L to the exchange's trade page for the given asset and currency pair
-func (e *Exchange) GetCurrencyTradeURL(_ context.Context, a asset.Item, cp currency.Pair) (string, error) {
+func (e *Exchange) GetCurrencyTradeURL(ctx context.Context, a asset.Item, cp currency.Pair) (string, error) {
 	_, err := e.CurrencyPairs.IsPairEnabled(cp, a)
 	if err != nil {
 		return "", err
@@ -3768,11 +3817,8 @@ func (e *Exchange) GetCurrencyTradeURL(_ context.Context, a asset.Item, cp curre
 		cp.Delimiter = currency.UnderscoreDelimiter
 		return tradeBaseURL + tradeSpot + cp.Lower().String(), nil
 	case asset.Futures:
-		if slices.Contains(validContractExpiryCodes, strings.ToUpper(cp.Quote.String())) {
-			cp, err = e.pairFromContractExpiryCode(cp)
-			if err != nil {
-				return "", err
-			}
+		if cp, err = e.resolveDeliveryAlias(ctx, cp); err != nil {
+			return "", err
 		}
 		cp.Delimiter = currency.DashDelimiter
 		return tradeBaseURL + tradeFutures + cp.Upper().String(), nil
@@ -3780,24 +3826,8 @@ func (e *Exchange) GetCurrencyTradeURL(_ context.Context, a asset.Item, cp curre
 		cp.Delimiter = currency.DashDelimiter
 		return tradeBaseURL + tradeFutures + cp.Upper().String(), nil
 	case asset.CoinMarginedFutures:
-		if slices.Contains(validContractExpiryCodes, strings.ToUpper(cp.Quote.String())) {
-			cp, err = e.pairFromContractExpiryCode(cp)
-			if err != nil {
-				return "", err
-			}
-		}
 		return tradeBaseURL + tradeCoinMargined + cp.Base.Upper().String(), nil
 	default:
 		return "", fmt.Errorf("%w %q", asset.ErrNotSupported, a)
 	}
-}
-
-// firstNonZero handles HTX's field-* order details and filled-* open-order values.
-func firstNonZero(values ...types.Number) float64 {
-	for _, value := range values {
-		if value != 0 {
-			return value.Float64()
-		}
-	}
-	return 0
 }

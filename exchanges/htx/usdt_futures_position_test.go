@@ -3,7 +3,6 @@ package htx
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,124 +13,179 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
-	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
-	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
-	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
+func TestGetV5OpenPositions(t *testing.T) {
+	t.Parallel()
+	skipLiveWithoutCredentials(t)
+	code := btcusdtPair
+	if mockTests {
+		code = ethusdtPair
+	}
+	result, err := e.GetV5OpenPositions(t.Context(), code)
+	require.NoError(t, err, "GetV5OpenPositions must not error")
+	if mockTests {
+		exp := []V5OpenPositionResponse{
+			{
+				ContractCode:      "ETH-USDT",
+				PositionSide:      "both",
+				Direction:         "buy",
+				OpenAveragePrice:  types.Number(1672.36),
+				MarginMode:        "cross",
+				Volume:            types.Number(10),
+				Available:         types.Number(10),
+				LeverageRate:      5,
+				LiquidationPrice:  types.Number(-6615323.171692131),
+				InitialMargin:     types.Number(23.9516),
+				MaintenanceMargin: types.Number(0.4490925),
+				Margin:            types.Number(0.9132650120173271),
+				ProfitUnreal:      types.Number(-47.478),
+				ProfitRate:        types.Number(-1.9822),
+				MarginRate:        types.Number(0.000000681298594547),
+				MarginCurrency:    currency.USDT,
+				MarkPrice:         types.Number(1197.58),
+				ContractType:      "swap",
+				CreatedTime:       types.Time(time.UnixMilli(1740451087505)),
+				UpdatedTime:       types.Time(time.UnixMilli(1740451087505)),
+			},
+		}
+		assert.Equal(t, exp, result, "GetV5OpenPositions should decode the positions")
+		return
+	}
+	for i := range result {
+		assert.Equalf(t, "BTC-USDT", result[i].ContractCode, "GetV5OpenPositions should return position %d of the requested contract", i)
+		assert.Containsf(t, []string{"cross", "isolated"}, result[i].MarginMode, "GetV5OpenPositions should return position %d's margin mode", i)
+	}
+}
+
 func TestGetV5Leverage(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		for _, mode := range []string{"cross", "isolated"} {
-			t.Run(mode, func(t *testing.T) {
-				t.Parallel()
-				response, err := h.GetV5Leverage(t.Context(), btcusdtPair, mode, "")
-				require.NoError(t, err, "live leverage must be readable")
-				require.NotNil(t, response, "live leverage response must decode")
-				for _, level := range response.Leverage {
-					assert.Equal(t, "BTC-USDT", level.ContractCode, "leverage should belong to the requested contract")
-					assert.Positive(t, level.LeverageRate, "current leverage should be positive")
-				}
-			})
-		}
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/lever", `{"code":200,"data":[{"contract_code":"BTC-USDT","lever_rate":5,"available_lever":[1,5,10]}]}`, func(r *http.Request) {
-		assert.Equal(t, "cross", r.URL.Query().Get("margin_mode"), "margin mode should be sent")
-	})
-	resp, err := h.GetV5Leverage(t.Context(), btcusdtPair, "cross", "long")
+	skipLiveWithoutCredentials(t)
+	positionSide := "long"
+	if !mockTests {
+		positionSide = ""
+	}
+	result, err := e.GetV5Leverage(t.Context(), btcusdtPair, "cross", positionSide)
 	require.NoError(t, err, "GetV5Leverage must not error")
-	require.Len(t, resp.Leverage, 1, "one leverage entry must decode")
-	assert.Equal(t, []uint64{1, 5, 10}, resp.Leverage[0].AvailableLeverage, "available leverage should decode")
+	if mockTests {
+		exp := []V5LeverageResponse{
+			{
+				ContractCode: "BTC-USDT",
+				ContractType: "swap",
+				MarginMode:   "cross",
+				PositionSide: "long",
+				LeverageRate: 5,
+				AvailableLeverage: []uint64{
+					3,
+					4,
+					5,
+					6,
+					7,
+				},
+			},
+		}
+		assert.Equal(t, exp, result, "GetV5Leverage should decode the leverage")
+		return
+	}
+	require.NotEmpty(t, result, "GetV5Leverage must return the contract's leverage")
+	for i := range result {
+		assert.Equalf(t, "BTC-USDT", result[i].ContractCode, "GetV5Leverage should return leverage %d of the requested contract", i)
+		assert.Positivef(t, result[i].LeverageRate, "GetV5Leverage should return leverage %d's rate", i)
+	}
 }
 
 func TestSetV5Leverage(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *V5SetLeverageRequest
+		err  error
+	}{
+		{name: "nil request", err: common.ErrNilPointer},
+		{name: "no contract code", req: &V5SetLeverageRequest{MarginMode: "cross", LeverageRate: 5}, err: currency.ErrCurrencyPairEmpty},
+		{name: "no margin mode", req: &V5SetLeverageRequest{ContractCode: "BTC-USDT", LeverageRate: 5}, err: errMarginModeUnset},
+		{name: "no leverage", req: &V5SetLeverageRequest{ContractCode: "BTC-USDT", MarginMode: "cross"}, err: errInvalidLeverage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.SetV5Leverage(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "SetV5Leverage must reject an invalid request")
+		})
+	}
+	t.Run("documented reply", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
+		skipLiveUnlessCanManipulate(t)
+		req := &V5SetLeverageRequest{ContractCode: "BTC-USDT", MarginMode: "cross", PositionSide: "long", LeverageRate: 5}
+		if !mockTests {
+			req.PositionSide = ""
 		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		_, err := h.SetV5Leverage(t.Context(), &V5SetLeverageRequest{ContractCode: "INVALID-USDT", MarginMode: "cross", PositionSide: "long", LeverageRate: 5})
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject leverage changes for the fabricated contract")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/lever", `{"code":200,"data":{"contract_code":"BTC-USDT","lever_rate":"5"}}`, nil)
-	_, err := h.SetV5Leverage(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "SetV5Leverage must reject nil request")
-	resp, err := h.SetV5Leverage(t.Context(), &V5SetLeverageRequest{ContractCode: "BTC-USDT", MarginMode: "cross", LeverageRate: 5})
-	require.NoError(t, err, "SetV5Leverage must not error")
-	assert.Equal(t, types.Number(5), resp.Leverage.LeverageRate, "leverage should decode")
-}
-
-func TestAdjustV5PositionMargin(t *testing.T) {
-	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
+		result, err := e.SetV5Leverage(t.Context(), req)
+		require.NoError(t, err, "SetV5Leverage must not error")
+		require.NotNil(t, result, "SetV5Leverage must return the leverage set")
 		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
+			exp := &V5SetLeverageResponse{ContractCode: "BTC-USDT", MarginMode: "cross", PositionSide: "long", LeverageRate: 5}
+			assert.Equal(t, exp, result, "SetV5Leverage should decode the leverage set")
+			return
 		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		_, err := h.AdjustV5PositionMargin(t.Context(), &V5AdjustPositionMarginRequest{ContractCode: "INVALID-USDT", PositionSide: "long", Type: "add", Amount: 1})
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject margin changes for the fabricated contract")
+		assert.Equal(t, types.Number(5), result.LeverageRate, "SetV5Leverage should set the requested leverage")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/margin", `{"code":200,"message":"Success","data":null}`, nil)
-	_, err := h.AdjustV5PositionMargin(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "AdjustV5PositionMargin must reject nil request")
-	resp, err := h.AdjustV5PositionMargin(t.Context(), &V5AdjustPositionMarginRequest{ContractCode: "BTC-USDT", PositionSide: "long", Type: "add", Amount: 10})
-	require.NoError(t, err, "AdjustV5PositionMargin must not error")
-	assert.Equal(t, int64(200), resp.Code, "response code should decode")
 }
 
 func TestGetV5PositionMode(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		response, err := h.GetV5PositionMode(t.Context())
-		require.NoError(t, err, "live position mode must be readable")
-		require.NotNil(t, response, "live position mode response must decode")
-		assert.Contains(t, []string{"single_side", "dual_side"}, response.Mode.PositionMode, "position mode should be recognised")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/mode", `{"code":200,"data":{"position_mode":"dual_side"}}`, nil)
-	resp, err := h.GetV5PositionMode(t.Context())
+	skipLiveWithoutCredentials(t)
+	result, err := e.GetV5PositionMode(t.Context())
 	require.NoError(t, err, "GetV5PositionMode must not error")
-	assert.Equal(t, "dual_side", resp.Mode.PositionMode, "position mode should decode")
+	require.NotNil(t, result, "GetV5PositionMode must return the position mode")
+	if mockTests {
+		exp := &V5PositionModeResponse{PositionMode: "dual_side"}
+		assert.Equal(t, exp, result, "GetV5PositionMode should decode the position mode")
+		return
+	}
+	assert.Contains(t, []string{"single_side", "dual_side"}, result.PositionMode, "GetV5PositionMode should return a documented position mode")
 }
 
 func TestSetV5PositionMode(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("no position mode", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
+		_, err := e.SetV5PositionMode(t.Context(), "")
+		require.ErrorIs(t, err, errInvalidPositionMode, "SetV5PositionMode must require a position mode")
+	})
+	t.Run("documented reply", func(t *testing.T) {
+		t.Parallel()
+		skipLiveUnlessCanManipulate(t)
+		// A mode change holds the exchange's position mode guard, which another test's submissions on e must not meet
+		ex := newTestExchange(t)
+		if !mockTests {
+			_, err := ex.SetV5PositionMode(t.Context(), "invalid")
+			require.ErrorIs(t, err, request.ErrAuthRequestFailed, "HTX must refuse an undocumented position mode")
+			return
 		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		_, err := h.SetV5PositionMode(t.Context(), "invalid")
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated position mode")
+		result, err := ex.SetV5PositionMode(t.Context(), "dual_side")
+		require.NoError(t, err, "SetV5PositionMode must not error")
+		exp := &V5PositionModeResponse{PositionMode: "dual_side"}
+		assert.Equal(t, exp, result, "SetV5PositionMode should decode the position mode set")
+		assert.Zero(t, ex.positionModeState.Load(), "SetV5PositionMode should release the guard")
 	})
 	t.Run("exclude overlapping submissions and mode changes", func(t *testing.T) {
 		t.Parallel()
 		started, release := make(chan struct{}), make(chan struct{})
 		var calls atomic.Int32
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/mode", `{"code":200,"data":{"position_mode":"single_side"}}`, func(*http.Request) {
+		h := newTestServerExchange(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v5/position/mode", r.URL.Path, "only the mode change should reach the server")
 			if calls.Add(1) == 1 {
 				close(started)
 				<-release
 			}
-		})
-		// Registered after the server cleanup so a failed assertion cannot strand its handler.
+			_, err := w.Write([]byte(`{"code":200,"data":{"position_mode":"single_side"}}`))
+			assert.NoError(t, err, "Write should not error")
+		}))
+		// Registered after the server's cleanup, so a failed assertion cannot strand its handler
 		var releaseOnce sync.Once
 		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 		h.Websocket.SetCanUseAuthenticatedEndpoints(true)
@@ -140,9 +194,9 @@ func TestSetV5PositionMode(t *testing.T) {
 		select {
 		case <-started:
 		case err := <-result:
-			require.FailNowf(t, "mode request must start", "SetV5PositionMode returned before reaching HTX: %v", err)
+			require.FailNowf(t, "the mode change must reach the server", "SetV5PositionMode returned before reaching HTX: %v", err)
 		case <-time.After(5 * time.Second):
-			require.FailNow(t, "mode request must start")
+			require.FailNow(t, "the mode change must reach the server")
 		}
 		submission := &order.Submit{Exchange: h.Name, Pair: btcusdtPair, AssetType: asset.USDTMarginedFutures, Side: order.Buy, Type: order.Limit, Price: 100, Amount: 1}
 		_, err := h.SubmitOrder(t.Context(), submission)
@@ -170,16 +224,14 @@ func TestSetV5PositionMode(t *testing.T) {
 	})
 	t.Run("release after failure", func(t *testing.T) {
 		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/mode", `{"code":400,"message":"rejected"}`, nil)
+		h := newTestServerExchange(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, err := w.Write([]byte(`{"code":400,"message":"rejected"}`))
+			assert.NoError(t, err, "Write should not error")
+		}))
 		_, err := h.SetV5PositionMode(t.Context(), "dual_side")
-		require.Error(t, err, "rejected mode change must fail")
+		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "rejected mode change must fail")
 		assert.Zero(t, h.positionModeState.Load(), "failed mode change should release the guard")
 	})
-
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodPost, "/v5/position/mode", `{"code":200,"data":{"position_mode":"single_side"}}`, nil)
-	resp, err := h.SetV5PositionMode(t.Context(), "single_side")
-	require.NoError(t, err, "SetV5PositionMode must not error")
-	assert.Equal(t, "single_side", resp.Mode.PositionMode, "position mode should decode")
 }
 
 func TestAcquirePositionModeForSubmission(t *testing.T) {
@@ -294,69 +346,156 @@ func TestAcquirePositionModeForSubmission(t *testing.T) {
 
 func TestGetV5PositionRiskLimit(t *testing.T) {
 	t.Parallel()
-	t.Run("documented response fields", func(t *testing.T) {
-		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/risk/limit", `{"code":200,"data":[{"contract_code":"BTC-USDT","contract_type":"swap"}]}`, nil)
-		response, err := h.GetV5PositionRiskLimit(t.Context(), btcusdtPair, "cross", "long")
-		require.NoError(t, err, "documented response must decode")
-		require.NotNil(t, response, "documented response must be returned")
-		require.Len(t, response.RiskLimits, 1, "risk limits must retain the contract")
-		assert.Equal(t, "swap", response.RiskLimits[0].ContractType, "contract type should be retained")
-	})
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		response, err := h.GetV5PositionRiskLimit(t.Context(), btcusdtPair, "cross", "")
-		require.NoError(t, err, "live position risk limit must be readable")
-		require.NotNil(t, response, "live position risk limit response must decode")
-		for _, limit := range response.RiskLimits {
-			assert.Equal(t, "BTC-USDT", limit.ContractCode, "risk limit should belong to the requested contract")
-		}
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/risk/limit", `{"code":200,"data":[{"contract_code":"BTC-USDT","max_volume":"100"}]}`, nil)
-	resp, err := h.GetV5PositionRiskLimit(t.Context(), currency.EMPTYPAIR, "cross", "long")
+	skipLiveWithoutCredentials(t)
+	positionSide := "short"
+	if !mockTests {
+		positionSide = ""
+	}
+	result, err := e.GetV5PositionRiskLimit(t.Context(), btcusdtPair, "cross", positionSide)
 	require.NoError(t, err, "GetV5PositionRiskLimit must not error")
-	require.Len(t, resp.RiskLimits, 1, "one risk limit must decode")
-	assert.Equal(t, types.Number(100), resp.RiskLimits[0].MaximumVolume, "maximum volume should decode")
+	if mockTests {
+		exp := []V5PositionRiskLimitResponse{
+			{
+				ContractCode:          "BTC-USDT",
+				MarginMode:            "cross",
+				PositionSide:          "short",
+				MaximumLeverage:       types.Number(200),
+				MaintenanceMarginRate: types.Number(0.00385),
+				MaximumVolume:         types.Number(400),
+				MinimumVolume:         types.Number(1),
+				VolumeUnit:            "usdt",
+			},
+		}
+		assert.Equal(t, exp, result, "GetV5PositionRiskLimit should decode the risk limits")
+		return
+	}
+	for i := range result {
+		assert.Equalf(t, "BTC-USDT", result[i].ContractCode, "GetV5PositionRiskLimit should return risk limit %d of the requested contract", i)
+	}
 }
 
 func TestGetV5PositionRiskLimitTiers(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("no contract code", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
-		response, err := h.GetV5PositionRiskLimitTiers(t.Context(), btcusdtPair, "cross")
-		require.NoError(t, err, "live position risk tiers must be readable")
-		require.NotNil(t, response, "live position risk tier response must decode")
-		assert.NotEmpty(t, response.RiskLimits, "the requested contract should have risk tiers")
+		_, err := e.GetV5PositionRiskLimitTiers(t.Context(), currency.EMPTYPAIR, "cross")
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5PositionRiskLimitTiers must require a contract code")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/position/risk/limit_tier", `{"code":200,"data":[{"contract_code":"BTC-USDT","tier":"1"}]}`, nil)
-	resp, err := h.GetV5PositionRiskLimitTiers(t.Context(), btcusdtPair, "cross")
-	require.NoError(t, err, "GetV5PositionRiskLimitTiers must not error")
-	require.Len(t, resp.RiskLimits, 1, "one risk tier must decode")
-	assert.Equal(t, types.Number(1), resp.RiskLimits[0].Tier, "risk tier should decode")
+	t.Run("documented reply", func(t *testing.T) {
+		t.Parallel()
+		skipLiveWithoutCredentials(t)
+		marginMode := ""
+		if !mockTests {
+			marginMode = "cross"
+		}
+		result, err := e.GetV5PositionRiskLimitTiers(t.Context(), btcusdtPair, marginMode)
+		require.NoError(t, err, "GetV5PositionRiskLimitTiers must not error")
+		if mockTests {
+			exp := []V5PositionRiskLimitTierResponse{
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  1,
+					MaximumLeverage:       types.Number(200),
+					MaintenanceMarginRate: types.Number(0.0028),
+					MaximumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  2,
+					MaximumLeverage:       types.Number(175),
+					MaintenanceMarginRate: types.Number(0.003),
+					MaximumVolume:         types.Number(450000),
+					MinimumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  3,
+					MaximumLeverage:       types.Number(150),
+					MaintenanceMarginRate: types.Number(0.0035),
+					MaximumVolume:         types.Number(500000),
+					MinimumVolume:         types.Number(450000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  4,
+					MaximumLeverage:       types.Number(125),
+					MaintenanceMarginRate: types.Number(0.004),
+					MaximumVolume:         types.Number(600000),
+					MinimumVolume:         types.Number(500000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  5,
+					MaximumLeverage:       types.Number(100),
+					MaintenanceMarginRate: types.Number(0.0055),
+					MaximumVolume:         types.Number(3600000),
+					MinimumVolume:         types.Number(600000),
+					VolumeUnit:            "usdt",
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5PositionRiskLimitTiers should decode the tiers")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5PositionRiskLimitTiers must return the contract's tiers")
+		assert.Equal(t, uint64(1), result[0].Tier, "GetV5PositionRiskLimitTiers should return the first tier first")
+	})
+}
+
+func TestAdjustV5PositionMargin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		req  *V5AdjustPositionMarginRequest
+		err  error
+	}{
+		{name: "nil request", err: common.ErrNilPointer},
+		{name: "no contract code", req: &V5AdjustPositionMarginRequest{PositionSide: "long", Type: "add", Amount: 10}, err: currency.ErrCurrencyPairEmpty},
+		{name: "no position side", req: &V5AdjustPositionMarginRequest{ContractCode: "BTC-USDT", Type: "add", Amount: 10}, err: errPositionSideUnset},
+		{name: "no adjustment type", req: &V5AdjustPositionMarginRequest{ContractCode: "BTC-USDT", PositionSide: "long", Amount: 10}, err: errInvalidRequestType},
+		{name: "no amount", req: &V5AdjustPositionMarginRequest{ContractCode: "BTC-USDT", PositionSide: "long", Type: "add"}, err: errInvalidTransferAmount},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := e.AdjustV5PositionMargin(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "AdjustV5PositionMargin must reject an invalid request")
+		})
+	}
+	t.Run("documented reply", func(t *testing.T) {
+		t.Parallel()
+		skipLiveUnlessCanManipulate(t)
+		if !mockTests {
+			err := e.AdjustV5PositionMargin(t.Context(), &V5AdjustPositionMarginRequest{ContractCode: "INVALID-USDT", PositionSide: "long", Type: "add", Amount: 1})
+			require.ErrorIs(t, err, request.ErrAuthRequestFailed, "HTX must refuse a margin change in an unknown contract")
+			return
+		}
+		err := e.AdjustV5PositionMargin(t.Context(), &V5AdjustPositionMarginRequest{ContractCode: "BTC-USDT", PositionSide: "long", Type: "add", Amount: 10})
+		require.NoError(t, err, "AdjustV5PositionMargin must not error")
+	})
 }
 
 func TestSwitchLinearSwapLeverage(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("documented replies", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		err := h.SwitchLinearSwapLeverage(ctx, currency.NewPairWithDelimiter("INVALID", "USDT", "-"), 5, true, order.Buy)
-		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "fabricated contract must be rejected by the live leverage endpoint")
+		skipLiveUnlessCanManipulate(t)
+		err := e.SwitchLinearSwapLeverage(t.Context(), btcusdtPair, 5, true, order.Buy)
+		require.NoError(t, err, "SwitchLinearSwapLeverage must not error")
 	})
-	type testCase struct {
+	t.Run("no contract code", func(t *testing.T) {
+		t.Parallel()
+		err := e.SwitchLinearSwapLeverage(t.Context(), currency.EMPTYPAIR, 5, true, order.Buy)
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "SwitchLinearSwapLeverage must require a contract code")
+	})
+	for _, tc := range []struct {
 		name         string
 		mode         string
 		crossMargin  bool
@@ -364,8 +503,7 @@ func TestSwitchLinearSwapLeverage(t *testing.T) {
 		wantSide     string
 		wantErr      error
 		modeResponse string
-	}
-	for _, tc := range []testCase{
+	}{
 		{name: "one-way isolated buy", mode: "single_side", side: order.Buy, wantSide: "both"},
 		{name: "one-way isolated sell", mode: "single_side", side: order.Sell, wantSide: "both"},
 		{name: "one-way cross buy", mode: "single_side", crossMargin: true, side: order.Buy, wantSide: "both"},
@@ -382,49 +520,44 @@ func TestSwitchLinearSwapLeverage(t *testing.T) {
 		{name: "hedge unspecified isolated side", mode: "dual_side", wantErr: order.ErrSideIsInvalid},
 		{name: "invalid side", mode: "single_side", side: order.AnySide, wantErr: order.ErrSideIsInvalid},
 		{name: "mode request failure", modeResponse: `{"code":400,"message":"mode unavailable"}`, wantErr: request.ErrAuthRequestFailed},
-		{name: "null mode response", modeResponse: `null`, wantErr: errEmptyResult},
+		{name: "null mode response", modeResponse: `null`, wantErr: errExpectedResponseBody},
 		{name: "unsupported mode", mode: "unsupported", wantErr: errInvalidPositionMode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
+			h := newTestServerExchange(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v5/position/mode" {
-					assert.Equal(t, http.MethodGet, r.Method, "position mode should be queried")
-					response := tc.modeResponse
-					if response == "" {
-						response = `{"code":200,"data":{"position_mode":"` + tc.mode + `"}}`
+					assert.Equal(t, http.MethodGet, r.Method, "the position mode should be queried")
+					reply := tc.modeResponse
+					if reply == "" {
+						reply = `{"code":200,"data":{"position_mode":"` + tc.mode + `"}}`
 					}
-					_, _ = w.Write([]byte(response))
+					_, err := w.Write([]byte(reply))
+					assert.NoError(t, err, "Write should not error")
 					return
 				}
 				calls.Add(1)
-				assert.Equal(t, "/v5/position/lever", r.URL.Path, "setter endpoint should match")
-				assert.Equal(t, http.MethodPost, r.Method, "leverage should be set with POST")
-				var payload V5SetLeverageRequest
-				if assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload), "leverage request should decode") {
+				assert.Equal(t, "/v5/position/lever", r.URL.Path, "the leverage should be set")
+				assert.Equal(t, http.MethodPost, r.Method, "the leverage should be set with POST")
+				var body V5SetLeverageRequest
+				if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body), "the leverage body should decode") {
 					marginMode := "isolated"
 					if tc.crossMargin {
 						marginMode = "cross"
 					}
-					assert.Equal(t, V5SetLeverageRequest{ContractCode: "BTC-USDT", MarginMode: marginMode, PositionSide: tc.wantSide, LeverageRate: 5}, payload, "leverage request should target the account's position mode")
+					assert.Equal(t, V5SetLeverageRequest{ContractCode: "BTC-USDT", MarginMode: marginMode, PositionSide: tc.wantSide, LeverageRate: 5}, body, "the leverage change should target the account's position mode")
 				}
-				_, _ = w.Write([]byte(`{"code":200,"data":{}}`))
+				_, err := w.Write([]byte(`{"code":200,"data":{}}`))
+				assert.NoError(t, err, "Write should not error")
 			}))
-			t.Cleanup(server.Close)
-			h := new(Exchange)
-			require.NoError(t, testexch.Setup(h), "HTX setup must succeed")
-			h.API.AuthenticatedSupport = true
-			h.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
-			require.NoError(t, h.API.Endpoints.SetRunningURL(exchange.RestUSDTMargined.String(), server.URL), "mock endpoint must be set")
 			err := h.SwitchLinearSwapLeverage(t.Context(), btcusdtPair, 5, tc.crossMargin, tc.side)
 			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr, "leverage change must return the expected error")
-				assert.Zero(t, calls.Load(), "failed validation or mode lookup should prevent a leverage change")
+				require.ErrorIs(t, err, tc.wantErr, "SwitchLinearSwapLeverage must return the expected error")
+				assert.Zero(t, calls.Load(), "a failed validation or mode lookup should prevent a leverage change")
 				return
 			}
-			require.NoError(t, err, "leverage change must succeed")
+			require.NoError(t, err, "SwitchLinearSwapLeverage must not error")
 			assert.Equal(t, int32(1), calls.Load(), "exactly one leverage change should be sent")
 		})
 	}

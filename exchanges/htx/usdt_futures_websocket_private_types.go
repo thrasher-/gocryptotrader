@@ -18,10 +18,10 @@ type V5WebsocketTradeRequest struct {
 
 // V5WebsocketRateLimit stores the rate-limit state returned by V5 trade operations.
 type V5WebsocketRateLimit struct {
-	Limit     types.Number `json:"limit"`
-	Interval  types.Number `json:"interval"`
-	Remaining types.Number `json:"remaining"`
-	Reset     types.Time   `json:"reset"`
+	Limit     types.Number               `json:"limit"`
+	Interval  types.DurationMilliseconds `json:"interval"`
+	Remaining types.Number               `json:"remaining"`
+	Reset     types.Time                 `json:"reset"`
 }
 
 // UnmarshalJSON accepts both the object schema and the JSON-encoded string used
@@ -47,17 +47,17 @@ func (r *V5WebsocketRateLimit) UnmarshalJSON(data []byte) error {
 // V5WebsocketOrderResponse stores a single V5 WebSocket trade acknowledgement.
 type V5WebsocketOrderResponse struct {
 	V5Response
-	CID             string                 `json:"cid"`
-	Acknowledgement V5OrderAcknowledgement `json:"data"`
-	RateLimit       V5WebsocketRateLimit   `json:"rate_limit"`
+	CID             string                         `json:"cid"`
+	Acknowledgement V5OrderAcknowledgementResponse `json:"data"`
+	RateLimit       V5WebsocketRateLimit           `json:"rate_limit"`
 }
 
 // V5WebsocketBatchOrderResponse stores batch V5 WebSocket trade acknowledgements.
 type V5WebsocketBatchOrderResponse struct {
 	V5Response
-	CID              string                   `json:"cid"`
-	Acknowledgements []V5OrderAcknowledgement `json:"data"`
-	RateLimit        V5WebsocketRateLimit     `json:"rate_limit"`
+	CID              string                           `json:"cid"`
+	Acknowledgements []V5OrderAcknowledgementResponse `json:"data"`
+	RateLimit        V5WebsocketRateLimit             `json:"rate_limit"`
 }
 
 // V5WebsocketOrderUpdate contains an authenticated V5 USDT-margined order update.
@@ -145,13 +145,13 @@ type V5WebsocketPositionUpdate struct {
 
 // V5WebsocketAccountUpdate contains an authenticated V5 USDT-margined account update.
 type V5WebsocketAccountUpdate struct {
-	ContractCode string           `json:"contract_code"`
-	Event        string           `json:"event"`
-	Operation    string           `json:"op"`
-	Topic        string           `json:"topic"`
-	Timestamp    types.Time       `json:"ts"`
-	UID          string           `json:"uid"`
-	Balance      V5AccountBalance `json:"data"`
+	ContractCode string                   `json:"contract_code"`
+	Event        string                   `json:"event"`
+	Operation    string                   `json:"op"`
+	Topic        string                   `json:"topic"`
+	Timestamp    types.Time               `json:"ts"`
+	UID          string                   `json:"uid"`
+	Balance      V5AccountBalanceResponse `json:"data"`
 }
 
 // V5WebsocketMatchOrderUpdate contains an authenticated V5 USDT-margined match-order update.
@@ -166,12 +166,12 @@ type V5WebsocketMatchOrderUpdate struct {
 
 // V5WebsocketAlgoOrderUpdate contains an authenticated V5 USDT-margined strategy-order update.
 type V5WebsocketAlgoOrderUpdate struct {
-	Operation    string        `json:"op"`
-	Topic        string        `json:"topic"`
-	ContractCode string        `json:"contract_code"`
-	Timestamp    types.Time    `json:"ts"`
-	UID          string        `json:"uid"`
-	Orders       []V5AlgoOrder `json:"data"`
+	Operation    string                `json:"op"`
+	Topic        string                `json:"topic"`
+	ContractCode string                `json:"contract_code"`
+	Timestamp    types.Time            `json:"ts"`
+	UID          string                `json:"uid"`
+	Orders       []V5AlgoOrderResponse `json:"data"`
 }
 
 // V5WebsocketExecution describes a fill rather than a complete order snapshot.

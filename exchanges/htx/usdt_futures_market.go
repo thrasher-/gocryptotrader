@@ -2,9 +2,11 @@ package htx
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
@@ -12,78 +14,80 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
 
-// GetV5OpenInterest gets the current USDT-margined contract open interest.
+// v5HistoryLimit is the most records HTX's V5 history endpoints return a page
+const v5HistoryLimit = 100
+
+// GetV5OpenInterest gets the current open interest of a USDT-margined contract
 func (e *Exchange) GetV5OpenInterest(ctx context.Context, code currency.Pair) (*V5OpenInterestResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+	codeValue, err := e.formatV5ContractCode(code)
 	if err != nil {
 		return nil, err
 	}
 	params := url.Values{}
 	params.Set("contract_code", codeValue)
-	var resp *V5OpenInterestResponse
+	var resp DataResponse[*V5OpenInterestResponse]
 	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/open_interest", params), &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5AssetsDeductionCurrencies gets currencies supported for fee deduction.
+// GetV5AssetsDeductionCurrencies gets the currencies fees can be deducted in
 func (e *Exchange) GetV5AssetsDeductionCurrencies(ctx context.Context) (*V5AssetsDeductionCurrenciesResponse, error) {
-	var resp *V5AssetsDeductionCurrenciesResponse
+	var resp DataResponse[*V5AssetsDeductionCurrenciesResponse]
 	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, "/v5/market/assets_deduction_currency", &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5MultiAssetsMarginCurrencies gets currencies supported by multi-assets margin.
+// GetV5MultiAssetsMarginCurrencies gets the currencies accepted as collateral in multi-assets margin mode
 func (e *Exchange) GetV5MultiAssetsMarginCurrencies(ctx context.Context) (*V5MultiAssetsMarginCurrenciesResponse, error) {
-	var resp *V5MultiAssetsMarginCurrenciesResponse
+	var resp DataResponse[*V5MultiAssetsMarginCurrenciesResponse]
 	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, "/v5/market/multi_assets_margin", &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5EliteAccountRatio gets the elite-account long/short ratio.
-func (e *Exchange) GetV5EliteAccountRatio(ctx context.Context, code currency.Pair, period string) (*V5EliteRatioResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+// GetV5EliteAccountRatio gets the long/short ratio of elite traders' accounts
+func (e *Exchange) GetV5EliteAccountRatio(ctx context.Context, code currency.Pair, period string) ([]V5EliteRatioResponse, error) {
+	return e.getV5EliteRatio(ctx, "/v5/market/elite_account_ratio", code, period)
+}
+
+// GetV5ElitePositionRatio gets the long/short ratio of elite traders' positions
+func (e *Exchange) GetV5ElitePositionRatio(ctx context.Context, code currency.Pair, period string) ([]V5EliteRatioResponse, error) {
+	return e.getV5EliteRatio(ctx, "/v5/market/elite_position_ratio", code, period)
+}
+
+func (e *Exchange) getV5EliteRatio(ctx context.Context, path string, code currency.Pair, period string) ([]V5EliteRatioResponse, error) {
+	codeValue, err := e.formatV5ContractCode(code)
 	if err != nil {
 		return nil, err
+	}
+	if period == "" {
+		return nil, errPeriodUnset
 	}
 	params := url.Values{}
 	params.Set("contract_code", codeValue)
 	params.Set("period", period)
-	var resp *V5EliteRatioResponse
-	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/elite_account_ratio", params), &resp)
-	return resp, err
+	var resp DataResponse[[]V5EliteRatioResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues(path, params), &resp)
+	return resp.Data, err
 }
 
-// GetV5ElitePositionRatio gets the elite-position long/short ratio.
-func (e *Exchange) GetV5ElitePositionRatio(ctx context.Context, code currency.Pair, period string) (*V5EliteRatioResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
-	if err != nil {
-		return nil, err
-	}
-	params := url.Values{}
-	params.Set("contract_code", codeValue)
-	params.Set("period", period)
-	var resp *V5EliteRatioResponse
-	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/elite_position_ratio", params), &resp)
-	return resp, err
-}
-
-// GetV5EstimatedSettlementPrice gets estimated settlement prices.
-func (e *Exchange) GetV5EstimatedSettlementPrice(ctx context.Context, code currency.Pair) (*V5EstimatedSettlementPriceResponse, error) {
+// GetV5EstimatedSettlementPrice gets the estimated settlement price of a contract, or of every contract when code is
+// empty
+func (e *Exchange) GetV5EstimatedSettlementPrice(ctx context.Context, code currency.Pair) ([]V5EstimatedSettlementPriceResponse, error) {
 	params := url.Values{}
 	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+		codeValue, err := e.formatV5ContractCode(code)
 		if err != nil {
 			return nil, err
 		}
 		params.Set("contract_code", codeValue)
 	}
-	var resp *V5EstimatedSettlementPriceResponse
+	var resp DataResponse[[]V5EstimatedSettlementPriceResponse]
 	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/estimated_settlement_price", params), &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5FundingRates gets current funding rates for up to 10 contracts.
-func (e *Exchange) GetV5FundingRates(ctx context.Context, req *V5FundingRatesRequest) (*V5FundingRatesResponse, error) {
+// GetV5FundingRates gets the current funding rates of between 1 and 10 contracts
+func (e *Exchange) GetV5FundingRates(ctx context.Context, req *V5FundingRatesRequest) ([]V5FundingRateResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
@@ -92,7 +96,7 @@ func (e *Exchange) GetV5FundingRates(ctx context.Context, req *V5FundingRatesReq
 	}
 	codes := make([]string, len(req.ContractCodes))
 	for i := range req.ContractCodes {
-		code, err := e.FormatSymbol(req.ContractCodes[i], asset.USDTMarginedFutures)
+		code, err := e.formatV5ContractCode(req.ContractCodes[i])
 		if err != nil {
 			return nil, err
 		}
@@ -100,88 +104,80 @@ func (e *Exchange) GetV5FundingRates(ctx context.Context, req *V5FundingRatesReq
 	}
 	params := url.Values{}
 	params.Set("contract_code", strings.Join(codes, ","))
-	var resp *V5FundingRatesResponse
+	var resp DataResponse[[]V5FundingRateResponse]
 	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/funding_rate", params), &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5FundingRateHistory gets historical funding rates for one contract.
-func (e *Exchange) GetV5FundingRateHistory(ctx context.Context, req *V5FundingRateHistoryRequest) (*V5FundingRateHistoryResponse, error) {
+// GetV5FundingRateHistory gets a contract's past funding rates
+func (e *Exchange) GetV5FundingRateHistory(ctx context.Context, req *V5FundingRateHistoryRequest) ([]V5FundingRateHistoryResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
-	params := url.Values{}
-	params.Set("contract_code", req.ContractCode)
-	if !req.StartTime.IsZero() {
-		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
+	codeValue, err := e.formatV5ContractCode(req.ContractCode)
+	if err != nil {
+		return nil, err
 	}
-	if !req.EndTime.IsZero() {
-		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
+	params, err := v5HistoryParams(req.StartTime, req.EndTime, req.From, req.Limit, req.Direction)
+	if err != nil {
+		return nil, err
 	}
-	if req.From != "" {
-		params.Set("from", req.From)
-	}
-	if req.Limit != 0 {
-		params.Set("limit", strconv.FormatUint(req.Limit, 10))
-	}
-	if req.Direction != "" {
-		params.Set("direct", req.Direction)
-	}
-	var resp *V5FundingRateHistoryResponse
-	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/funding_rate_history", params), &resp)
-	return resp, err
+	params.Set("contract_code", codeValue)
+	var resp DataResponse[[]V5FundingRateHistoryResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/funding_rate_history", params), &resp)
+	return resp.Data, err
 }
 
-// GetV5PriceLimits gets the current price limits for one or all contracts.
-func (e *Exchange) GetV5PriceLimits(ctx context.Context, code currency.Pair) (*V5PriceLimitsResponse, error) {
+// GetV5PriceLimits gets the highest buy and lowest sell prices allowed for a contract, or for every contract when
+// code is empty
+func (e *Exchange) GetV5PriceLimits(ctx context.Context, code currency.Pair) ([]V5PriceLimitResponse, error) {
 	params := url.Values{}
 	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+		codeValue, err := e.formatV5ContractCode(code)
 		if err != nil {
 			return nil, err
 		}
 		params.Set("contract_code", codeValue)
 	}
-	var resp *V5PriceLimitsResponse
+	var resp DataResponse[[]V5PriceLimitResponse]
 	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/price_limit", params), &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5LiquidationOrders gets public liquidation orders.
-func (e *Exchange) GetV5LiquidationOrders(ctx context.Context, req *V5LiquidationOrdersRequest) (*V5LiquidationOrdersResponse, error) {
+// GetV5LiquidationOrders gets the liquidation orders of a contract, or of every contract of a pair
+func (e *Exchange) GetV5LiquidationOrders(ctx context.Context, req *V5LiquidationOrdersRequest) ([]V5LiquidationOrderResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
-	params := url.Values{}
-	if req.ContractCode != "" {
-		params.Set("contract_code", req.ContractCode)
+	if req.ContractCode.IsEmpty() && req.Pair.IsEmpty() {
+		return nil, errContractCodeOrPairUnset
 	}
-	if req.Pair != "" {
-		params.Set("pair", req.Pair)
+	params, err := v5HistoryParams(req.StartTime, req.EndTime, req.From, req.Limit, req.Direction)
+	if err != nil {
+		return nil, err
 	}
-	if !req.StartTime.IsZero() {
-		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
+	if !req.ContractCode.IsEmpty() {
+		codeValue, err := e.formatV5ContractCode(req.ContractCode)
+		if err != nil {
+			return nil, err
+		}
+		params.Set("contract_code", codeValue)
 	}
-	if !req.EndTime.IsZero() {
-		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
+	if !req.Pair.IsEmpty() {
+		pairValue, err := e.formatV5ContractCode(req.Pair)
+		if err != nil {
+			return nil, err
+		}
+		params.Set("pair", pairValue)
 	}
-	if req.Direction != "" {
-		params.Set("direct", req.Direction)
-	}
-	if req.From != "" {
-		params.Set("from", req.From)
-	}
-	if req.Limit != 0 {
-		params.Set("limit", strconv.FormatUint(req.Limit, 10))
-	}
-	var resp *V5LiquidationOrdersResponse
-	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/liquidation_orders", params), &resp)
-	return resp, err
+	var resp DataResponse[[]V5LiquidationOrderResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/liquidation_orders", params), &resp)
+	return resp.Data, err
 }
 
-// GetV5MarketRiskLimit gets contract risk limits.
-func (e *Exchange) GetV5MarketRiskLimit(ctx context.Context, code currency.Pair, marginMode, tier string) (*V5RiskLimitResponse, error) {
-	codeValue, err := e.FormatSymbol(code, asset.USDTMarginedFutures)
+// GetV5MarketRiskLimit gets a contract's risk limit tiers, or one tier when tier is set
+func (e *Exchange) GetV5MarketRiskLimit(ctx context.Context, code currency.Pair, marginMode string, tier uint64) ([]V5MarketRiskLimitResponse, error) {
+	codeValue, err := e.formatV5ContractCode(code)
 	if err != nil {
 		return nil, err
 	}
@@ -190,37 +186,64 @@ func (e *Exchange) GetV5MarketRiskLimit(ctx context.Context, code currency.Pair,
 	if marginMode != "" {
 		params.Set("margin_mode", marginMode)
 	}
-	if tier != "" {
-		params.Set("tier", tier)
+	if tier != 0 {
+		params.Set("tier", strconv.FormatUint(tier, 10))
 	}
-	var resp *V5RiskLimitResponse
+	var resp DataResponse[[]V5MarketRiskLimitResponse]
 	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/risk/limit", params), &resp)
-	return resp, err
+	return resp.Data, err
 }
 
-// GetV5SettlementHistory gets public settlement history.
-func (e *Exchange) GetV5SettlementHistory(ctx context.Context, req *V5SettlementHistoryRequest) (*V5SettlementHistoryResponse, error) {
+// GetV5SettlementHistory gets a contract's past settlements
+func (e *Exchange) GetV5SettlementHistory(ctx context.Context, req *V5SettlementHistoryRequest) ([]V5SettlementHistoryResponse, error) {
 	if req == nil {
 		return nil, common.ErrNilPointer
 	}
+	codeValue, err := e.formatV5ContractCode(req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	params, err := v5HistoryParams(req.StartTime, req.EndTime, req.From, req.Limit, req.Direction)
+	if err != nil {
+		return nil, err
+	}
+	params.Set("contract_code", codeValue)
+	var resp DataResponse[[]V5SettlementHistoryResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/settlement_history", params), &resp)
+	return resp.Data, err
+}
+
+// formatV5ContractCode formats a USDT-margined contract code, which most V5 endpoints require
+func (e *Exchange) formatV5ContractCode(code currency.Pair) (string, error) {
+	if code.IsEmpty() {
+		return "", currency.ErrCurrencyPairEmpty
+	}
+	return e.FormatSymbol(code, asset.USDTMarginedFutures)
+}
+
+// v5HistoryParams returns the window and paging parameters HTX's V5 history endpoints share
+func v5HistoryParams(start, end time.Time, from string, limit uint64, direction string) (url.Values, error) {
+	if limit > v5HistoryLimit {
+		return nil, fmt.Errorf("%w: %d is above %d", errLimitAboveMaximum, limit, v5HistoryLimit)
+	}
+	if !start.IsZero() && !end.IsZero() && start.After(end) {
+		return nil, common.ErrStartAfterEnd
+	}
 	params := url.Values{}
-	params.Set("contract_code", req.ContractCode)
-	if !req.StartTime.IsZero() {
-		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
+	if !start.IsZero() {
+		params.Set("start_time", strconv.FormatInt(start.UnixMilli(), 10))
 	}
-	if !req.EndTime.IsZero() {
-		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
+	if !end.IsZero() {
+		params.Set("end_time", strconv.FormatInt(end.UnixMilli(), 10))
 	}
-	if req.Direction != "" {
-		params.Set("direct", req.Direction)
+	if from != "" {
+		params.Set("from", from)
 	}
-	if req.From != "" {
-		params.Set("from", req.From)
+	if limit != 0 {
+		params.Set("limit", strconv.FormatUint(limit, 10))
 	}
-	if req.Limit != 0 {
-		params.Set("limit", strconv.FormatUint(req.Limit, 10))
+	if direction != "" {
+		params.Set("direct", direction)
 	}
-	var resp *V5SettlementHistoryResponse
-	err := e.SendHTTPRequest(ctx, exchange.RestUSDTMargined, common.EncodeURLValues("/v5/market/settlement_history", params), &resp)
-	return resp, err
+	return params, nil
 }

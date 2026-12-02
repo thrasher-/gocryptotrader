@@ -26,11 +26,18 @@ Join our slack to discuss all things related to GoCryptoTrader! [GoCryptoTrader 
 - Latest and historical perpetual funding rates over REST, open interest and leverage management
 - Single-asset and multi-asset collateral modes, and one-way and hedge position modes
 
-Position mode is fetched using each order call's credentials. Wrapper order submissions
-may overlap on the same exchange instance. A guard rejects position-mode changes while
-submissions are in flight, and rejects submissions while a mode change is in flight.
-It cannot account for exchange-side modifications or changes made through other clients
-or exchange instances.
+Each API key's position mode is read from HTX when its first order needs it and cached
+for that key. A mode change made through the exchange instance updates the cache, and an
+order HTX refuses drops it, so the next order reads the mode again. Wrapper order
+submissions may overlap on the same exchange instance. A guard rejects position-mode
+changes while submissions are in flight, and rejects submissions while a mode change is
+in flight. It cannot account for exchange-side modifications or changes made through
+other clients or exchange instances.
+
+Delivery contract aliases, such as BTC-CW for the current week's contract, resolve to the
+dated contract HTX lists under them. The aliases are fetched when first needed and again
+once the contract they stand for has delivered. Derivative candles and trades count their
+volume in the base currency rather than in contracts.
 
 Configuration version 19 renames Huobi to HTX, adds derivative pairs and subscriptions,
 preserves implicit spot defaults and removes unsupported funding defaults.

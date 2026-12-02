@@ -16,7 +16,6 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
-	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
@@ -25,22 +24,20 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/log"
 )
 
+// wsHandleData routes a message HTX sent on one of the manager's connections to its request or subscription there
 func (e *Exchange) wsHandleData(ctx context.Context, conn websocket.Connection, respRaw []byte) error {
+	if err := common.NilGuard(conn); err != nil {
+		return err
+	}
 	if id, err := jsonparser.GetString(respRaw, "id"); err == nil {
 		if operation, channel, ok := strings.Cut(id, ":"); ok && (operation == wsSubOp || operation == wsUnsubOp) {
 			return e.wsHandleSubscriptionResponse(conn, operation, channel, respRaw)
 		}
-		var matched bool
-		if conn != nil {
-			matched = conn.IncomingWithData(id, respRaw)
-		} else {
-			matched = e.Websocket.Match.IncomingWithData(id, respRaw)
-		}
-		if matched {
+		if conn.IncomingWithData(id, respRaw) {
 			return nil
 		}
 	}
-	if cid, err := jsonparser.GetString(respRaw, "cid"); err == nil && conn != nil && conn.IncomingWithData(cid, respRaw) {
+	if cid, err := jsonparser.GetString(respRaw, "cid"); err == nil && conn.IncomingWithData(cid, respRaw) {
 		return nil
 	}
 
@@ -97,12 +94,7 @@ func (e *Exchange) wsHandleData(ctx context.Context, conn websocket.Connection, 
 	}
 
 	if channel, err := jsonparser.GetString(respRaw, "ch"); err == nil {
-		var s *subscription.Subscription
-		if conn == nil {
-			s = e.Websocket.GetSubscription(channel)
-		} else {
-			s = e.Websocket.GetSubscription(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: channel}}, connection: conn})
-		}
+		s := e.Websocket.GetSubscription(topicKey(conn, channel))
 		if s == nil {
 			return fmt.Errorf("%w: %q", subscription.ErrNotFound, channel)
 		}
@@ -116,11 +108,7 @@ func (e *Exchange) wsHandleData(ctx context.Context, conn websocket.Connection, 
 
 // wsHandleSubscriptionResponse updates registration before the reader can process the next push.
 func (e *Exchange) wsHandleSubscriptionResponse(conn websocket.Connection, operation, channel string, raw []byte) error {
-	if err := common.NilGuard(conn); err != nil {
-		return err
-	}
-	key := wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: channel}}, connection: conn}
-	if sub := e.Websocket.GetSubscription(key); sub != nil {
+	if sub := e.Websocket.GetSubscription(topicKey(conn, channel)); sub != nil {
 		if responseErr := getErrResp(raw); responseErr != nil {
 			if operation == wsSubOp {
 				if err := e.Websocket.RemoveSubscriptions(conn, sub); err != nil {
@@ -138,6 +126,11 @@ func (e *Exchange) wsHandleSubscriptionResponse(conn websocket.Connection, opera
 		}
 	}
 	return conn.RequireMatchWithData(operation+":"+channel, raw)
+}
+
+// topicKey returns the key the subscription to a wire topic is held under on a connection
+func topicKey(conn websocket.Connection, topic string) wsSubscriptionKey {
+	return wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: topic}}, connection: conn}
 }
 
 // GetQualifiedChannel enables indexed lookups while Match still enforces connection ownership.
@@ -188,64 +181,36 @@ func (e *Exchange) GetSubscriptionTemplate(_ *subscription.Subscription) (*templ
 	}).Parse(subTplText)
 }
 
-// Subscribe sends a websocket message to receive data from the channel
-func (e *Exchange) Subscribe(subs subscription.List) error {
-	ctx := context.TODO()
-	subs, errs := subs.ExpandTemplates(e)
-	return common.AppendError(errs, e.ParallelChanOp(ctx, subs, func(ctx context.Context, l subscription.List) error {
-		conn, err := e.getWebsocketConnection(l[0])
-		if err != nil {
-			return err
-		}
-		return e.manageSubs(ctx, conn, wsSubOp, l)
-	}, 1))
-}
-
-// Unsubscribe sends a websocket message to stop receiving data from the channel
-func (e *Exchange) Unsubscribe(subs subscription.List) error {
-	ctx := context.TODO()
-	subs, errs := subs.ExpandTemplates(e)
-	return common.AppendError(errs, e.ParallelChanOp(ctx, subs, func(ctx context.Context, l subscription.List) error {
-		conn, err := e.getWebsocketConnection(l[0])
-		if err != nil {
-			return err
-		}
-		return e.manageSubs(ctx, conn, wsUnsubOp, l)
-	}, 1))
-}
-
 func (e *Exchange) manageSubs(ctx context.Context, conn websocket.Connection, op string, subs subscription.List) error {
 	if len(subs) != 1 {
 		return subscription.ErrBatchingNotSupported
 	}
 	s := subs[0]
 	// Delivered topics no longer exist at HTX, so only their local registration needs removing.
-	if op == wsUnsubOp && s.Asset == asset.Futures && !s.Authenticated && len(s.Pairs) == 1 && isExpiredDeliveryContract(s.Pairs[0], time.Now()) {
+	if op == wsUnsubOp && s.Asset == asset.Futures && !s.Authenticated && len(s.Pairs) == 1 && isExpiredDeliveryContract(s.Pairs[0], e.currentTime()) {
 		return e.Websocket.RemoveSubscriptions(conn, s)
 	}
 	var req any
 	switch {
 	case s.Authenticated && s.Asset == asset.Spot:
-		req = websocketRequest{Action: op, Channel: s.QualifiedChannel}
+		req = &WebsocketRequest{Action: op, Channel: s.QualifiedChannel}
 	case s.Authenticated && s.Asset == asset.USDTMarginedFutures:
 		contractCode := "*"
 		if s.Channel == subscription.MyAccountChannel {
 			contractCode = ""
 		}
-		req = wsV5FuturesSubscriptionRequest{
+		req = &V5WebsocketSubscriptionRequest{
 			Operation:    op,
 			Topic:        s.QualifiedChannel,
 			ContractCode: contractCode,
 		}
 	case s.Authenticated:
-		req = wsFuturesSubscriptionRequest{Operation: op, Topic: s.QualifiedChannel}
+		req = &FuturesWebsocketSubscriptionRequest{Operation: op, Topic: s.QualifiedChannel}
+	case op == wsSubOp:
+		// Market data errors name their topic only in the id they echo, which the request's reply is matched on
+		req = &WebsocketSubscriptionRequest{ID: wsSubOp + ":" + s.QualifiedChannel, Subscribe: s.QualifiedChannel}
 	default:
-		if op == wsSubOp {
-			// Set the id to the channel so that V1 errors can make it back to us
-			req = websocketSubscriptionRequest{ID: wsSubOp + ":" + s.QualifiedChannel, Sub: s.QualifiedChannel}
-		} else {
-			req = websocketSubscriptionRequest{ID: wsUnsubOp + ":" + s.QualifiedChannel, Unsub: s.QualifiedChannel}
-		}
+		req = &WebsocketSubscriptionRequest{ID: wsUnsubOp + ":" + s.QualifiedChannel, Unsubscribe: s.QualifiedChannel}
 	}
 	if op == wsSubOp {
 		s.SetKey(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: s}, connection: conn})
@@ -273,9 +238,9 @@ func (e *Exchange) manageSubs(ctx context.Context, conn websocket.Connection, op
 
 func stringToOrderSide(side string) (order.Side, error) {
 	switch {
-	case strings.Contains(side, "buy"):
+	case strings.Contains(side, directionBuy):
 		return order.Buy, nil
-	case strings.Contains(side, "sell"):
+	case strings.Contains(side, directionSell):
 		return order.Sell, nil
 	}
 
@@ -417,7 +382,7 @@ func (e *Exchange) generateSubscriptionsForAsset(a asset.Item, private bool) (su
 					}
 				}
 				for _, pair := range pairs {
-					if isExpiredDeliveryContract(pair, time.Now()) {
+					if isExpiredDeliveryContract(pair, e.currentTime()) {
 						continue
 					}
 					delimiter := ""
@@ -451,40 +416,6 @@ func isExpiredDeliveryContract(pair currency.Pair, now time.Time) bool {
 	}
 	delivery, err := time.Parse("060102", pair.Quote.String())
 	return err == nil && !now.Before(delivery.Add(8*time.Hour))
-}
-
-// getWebsocketConnection resolves legacy subscription calls onto the asset-specific connection.
-func (e *Exchange) getWebsocketConnection(sub *subscription.Subscription) (websocket.Connection, error) {
-	switch sub.Asset {
-	case asset.Spot:
-		if sub.Authenticated {
-			if e.Websocket.AuthConn != nil {
-				return e.Websocket.AuthConn, nil
-			}
-			return e.Websocket.GetConnection(exchange.WebsocketPrivate)
-		}
-		if e.Websocket.Conn != nil {
-			return e.Websocket.Conn, nil
-		}
-		return e.Websocket.GetConnection(exchange.WebsocketSpot)
-	case asset.Futures:
-		if sub.Authenticated {
-			return e.Websocket.GetConnection(exchange.WebsocketFuturesPrivate)
-		}
-		return e.Websocket.GetConnection(exchange.WebsocketFutures)
-	case asset.CoinMarginedFutures:
-		if sub.Authenticated {
-			return e.Websocket.GetConnection(exchange.WebsocketCoinMarginedPrivate)
-		}
-		return e.Websocket.GetConnection(exchange.WebsocketCoinMargined)
-	case asset.USDTMarginedFutures:
-		if sub.Authenticated {
-			return e.Websocket.GetConnection(exchange.WebsocketUSDTMarginedPrivate)
-		}
-		return e.Websocket.GetConnection(exchange.WebsocketUSDTMargined)
-	default:
-		return nil, fmt.Errorf("%w %v", asset.ErrNotSupported, sub.Asset)
-	}
 }
 
 // subscribeConnection subscribes through the connection selected by the websocket manager.

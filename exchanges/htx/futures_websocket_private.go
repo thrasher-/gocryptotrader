@@ -30,6 +30,9 @@ const (
 	wsExecutionDetailsChannel = "executionDetails"
 	wsFuturesSignatureVersion = "2"
 	orderOffsetClose          = "close"
+	// directionBuy and directionSell are the order sides HTX's order and trade fields name
+	directionBuy  = "buy"
+	directionSell = "sell"
 )
 
 // wsGenerateFuturesSignature signs authentication requests for derivative notification endpoints.
@@ -71,7 +74,7 @@ func (e *Exchange) wsFuturesLogin(ctx context.Context, conn websocket.Connection
 	if err != nil {
 		return err
 	}
-	req := wsFuturesAuthRequest{
+	req := &FuturesWebsocketAuthenticationRequest{
 		Operation:        wsAuthChannel,
 		AuthType:         "api",
 		AccessKeyID:      creds.Key,
@@ -91,12 +94,9 @@ func (e *Exchange) wsFuturesLogin(ctx context.Context, conn websocket.Connection
 	return nil
 }
 
-// wsHandleFuturesPing responds to notification endpoint heartbeats without changing timestamp representation.
+// wsHandleFuturesPing answers a notification or trade connection's heartbeat, echoing its timestamp as sent
 func (e *Exchange) wsHandleFuturesPing(ctx context.Context, conn websocket.Connection, raw []byte) error {
-	if err := common.NilGuard(conn); err != nil {
-		return err
-	}
-	var ping wsFuturesPong
+	var ping FuturesWebsocketPong
 	if err := json.Unmarshal(raw, &ping); err != nil {
 		return err
 	}
@@ -104,30 +104,23 @@ func (e *Exchange) wsHandleFuturesPing(ctx context.Context, conn websocket.Conne
 		return fmt.Errorf("%w: missing futures websocket timestamp", common.ErrParsingWSField)
 	}
 	ping.Operation = "pong"
-	if err := conn.SendJSONMessage(ctx, request.Unset, ping); err != nil {
+	if err := conn.SendJSONMessage(ctx, request.Unset, &ping); err != nil {
 		return fmt.Errorf("error sending futures pong response: %w", err)
 	}
 	return nil
 }
 
-// getFuturesPrivateSubscription resolves concrete notification topics against wildcard subscriptions.
+// getFuturesPrivateSubscription returns the subscription a notification topic belongs to on a connection: its own, or
+// the wildcard subscription to every contract's
 func (e *Exchange) getFuturesPrivateSubscription(conn websocket.Connection, topic string) *subscription.Subscription {
-	if conn != nil {
-		if sub := e.Websocket.GetSubscription(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: topic}}, connection: conn}); sub != nil {
-			return sub
-		}
-	} else if sub := e.Websocket.GetSubscription(topic); sub != nil {
+	if sub := e.Websocket.GetSubscription(topicKey(conn, topic)); sub != nil {
 		return sub
 	}
-	index := strings.IndexByte(topic, '.')
 	wildcard := topic + ".*"
-	if index != -1 {
+	if index := strings.IndexByte(topic, '.'); index != -1 {
 		wildcard = topic[:index+1] + "*"
 	}
-	if conn != nil {
-		return e.Websocket.GetSubscription(wsSubscriptionKey{ExactKey: &subscription.ExactKey{Subscription: &subscription.Subscription{QualifiedChannel: wildcard}}, connection: conn})
-	}
-	return e.Websocket.GetSubscription(wildcard)
+	return e.Websocket.GetSubscription(topicKey(conn, wildcard))
 }
 
 // wsHandleFuturesPrivateMessage dispatches private derivative notifications to their asset-specific schema.
@@ -285,7 +278,8 @@ func (e *Exchange) formatLegacyFuturesWSOrder(data *legacyFuturesWSOrder) (order
 	}
 	createdAt, cancelledAt := data.createdAt.Time(), data.cancelledAt.Time()
 	trades := make([]order.TradeHistory, 0, len(data.trades))
-	for _, fill := range data.trades {
+	for i := range data.trades {
+		fill := &data.trades[i]
 		id := fill.ID
 		if id == "" {
 			id = strconv.FormatUint(fill.TradeID, 10)

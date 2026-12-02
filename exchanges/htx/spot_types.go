@@ -2,6 +2,7 @@ package htx
 
 import (
 	"bytes"
+	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
@@ -26,65 +27,89 @@ const (
 	orderPriceTypePostOnly     = "post_only"
 )
 
-type errorCapture struct {
-	Status      string     `json:"status"`
-	CodeType1   any        `json:"err-code"` // can be either a string or int depending on the endpoint
-	ErrMsgType1 string     `json:"err-msg"`
-	CodeType2   any        `json:"err_code"`
-	ErrMsgType2 string     `json:"err_msg"`
-	Timestamp   types.Time `json:"ts"`
+// SymbolResponse holds a spot symbol's trading rules
+type SymbolResponse struct {
+	BaseCurrency  currency.Code `json:"base-currency"`
+	QuoteCurrency currency.Code `json:"quote-currency"`
+	// The precisions are the number of decimal places a price, an amount and an order value take
+	PricePrecision               uint8   `json:"price-precision"`
+	AmountPrecision              uint8   `json:"amount-precision"`
+	ValuePrecision               uint8   `json:"value-precision"`
+	SymbolPartition              string  `json:"symbol-partition"`
+	Symbol                       string  `json:"symbol"`
+	State                        string  `json:"state"`
+	MinimumOrderAmount           float64 `json:"min-order-amt"`
+	MaximumOrderAmount           float64 `json:"max-order-amt"`
+	MinimumOrderValue            float64 `json:"min-order-value"`
+	MaximumOrderValue            float64 `json:"max-order-value"`
+	LimitOrderMinimumOrderAmount float64 `json:"limit-order-min-order-amt"`
+	LimitOrderMaximumOrderAmount float64 `json:"limit-order-max-order-amt"`
+	LimitOrderMaximumBuyAmount   float64 `json:"limit-order-max-buy-amt"`
+	LimitOrderMaximumSellAmount  float64 `json:"limit-order-max-sell-amt"`
+	// BuyLimitMustLessThan and SellLimitMustGreaterThan bound a limit order's price as multiples of the latest price
+	BuyLimitMustLessThan         float64 `json:"buy-limit-must-less-than"`
+	SellLimitMustGreaterThan     float64 `json:"sell-limit-must-greater-than"`
+	SellMarketMinimumOrderAmount float64 `json:"sell-market-min-order-amt"`
+	SellMarketMaximumOrderAmount float64 `json:"sell-market-max-order-amt"`
+	BuyMarketMaximumOrderValue   float64 `json:"buy-market-max-order-value"`
+	// MarketSellOrderRateMustLessThan and MarketBuyOrderRateMustLessThan bound how far from the latest price, as a fraction
+	// of it, a market order may fill
+	MarketSellOrderRateMustLessThan float64 `json:"market-sell-order-rate-must-less-than"`
+	MarketBuyOrderRateMustLessThan  float64 `json:"market-buy-order-rate-must-less-than"`
+	LeverageRatio                   float64 `json:"leverage-ratio"`
+	SuperMarginLeverageRatio        float64 `json:"super-margin-leverage-ratio"`
+	FundingLeverageRatio            float64 `json:"funding-leverage-ratio"`
+	APITrading                      string  `json:"api-trading"`
+	Tags                            string  `json:"tags"`
 }
 
-// MarketSummary24HourResponse contains the rolling 24-hour market summary for one spot symbol
-type MarketSummary24HourResponse struct {
-	Tick MarketSummary24HourTick `json:"tick"`
+// CurrencyChainsResponse holds a currency's status and the chains it moves on
+type CurrencyChainsResponse struct {
+	Currency         currency.Code    `json:"currency"`
+	AssetType        uint64           `json:"assetType"`
+	InstrumentStatus string           `json:"instStatus"`
+	Chains           []*CurrencyChain `json:"chains"`
 }
 
-// CurrencyChains stores currency and chain info
-type CurrencyChains struct {
-	Currency   currency.Code    `json:"currency"`
-	AssetType  uint8            `json:"assetType"`
-	InstStatus string           `json:"instStatus"`
-	Chains     []*CurrencyChain `json:"chains"`
+// CurrencyChain holds a chain's deposit and withdrawal rules for a currency
+type CurrencyChain struct {
+	Chain                      string       `json:"chain"`
+	DisplayName                string       `json:"displayName"`
+	FullName                   string       `json:"fullName"`
+	BaseChain                  string       `json:"baseChain"`
+	BaseChainProtocol          string       `json:"baseChainProtocol"`
+	ContractAddress            string       `json:"contractAddress"`
+	IsDynamic                  bool         `json:"isDynamic"`
+	NumberOfConfirmations      uint64       `json:"numOfConfirmations"`
+	NumberOfFastConfirmations  uint64       `json:"numOfFastConfirmations"`
+	DepositStatus              string       `json:"depositStatus"`
+	MinimumDepositAmount       types.Number `json:"minDepositAmt"`
+	WithdrawStatus             string       `json:"withdrawStatus"`
+	MinimumWithdrawAmount      types.Number `json:"minWithdrawAmt"`
+	WithdrawPrecision          uint64       `json:"withdrawPrecision"`
+	MaximumWithdrawAmount      types.Number `json:"maxWithdrawAmt"`
+	WithdrawQuotaPerDay        types.Number `json:"withdrawQuotaPerDay"`
+	WithdrawQuotaPerYear       types.Number `json:"withdrawQuotaPerYear"`
+	WithdrawQuotaTotal         types.Number `json:"withdrawQuotaTotal"`
+	WithdrawFeeType            string       `json:"withdrawFeeType"`
+	TransactFeeWithdraw        types.Number `json:"transactFeeWithdraw"`
+	MinimumTransactFeeWithdraw types.Number `json:"minTransactFeeWithdraw"`
+	MaximumTransactFeeWithdraw types.Number `json:"maxTransactFeeWithdraw"`
+	TransactFeeRateWithdraw    types.Number `json:"transactFeeRateWithdraw"`
+	AddressWithTag             bool         `json:"addrWithTag"`
+	AddressDepositTag          bool         `json:"addrDepositTag"`
 }
 
-// --------------------------------Spot-----------------------------------------
-
-// Response stores the HTX response information
-type Response struct {
-	Status       string     `json:"status"`
-	Channel      string     `json:"ch"`
-	Timestamp    types.Time `json:"ts"`
-	ErrorCode    string     `json:"err-code"`
-	ErrorMessage string     `json:"err-msg"`
+// KlinesRequest holds a spot symbol's candle interval and the number of candles to get
+type KlinesRequest struct {
+	Symbol currency.Pair
+	Period string // Candle interval, such as 1min or 1day
+	Size   uint64 // At most 2000
 }
 
-// MarginRatesResponse stores margin rates data
-type MarginRatesResponse struct {
-	MarginRates []MarginRate `json:"data"`
-}
-
-// ResponseV2 stores the HTX generic response info
-type ResponseV2 struct {
-	Code    int32  `json:"code"`
-	Message string `json:"message"`
-}
-
-// SwapMarket stores market data for swaps
-type SwapMarket struct {
-	Symbol         string     `json:"symbol"`
-	ContractCode   string     `json:"contract_code"`
-	ContractSize   float64    `json:"contract_size"`
-	PriceTick      float64    `json:"price_tick"`
-	SettlementDate types.Time `json:"settlement_date"`
-	CreateDate     types.Time `json:"create_date"`
-	DeliveryTime   types.Time `json:"delivery_time"`
-	ContractStatus uint64     `json:"contract_status"`
-}
-
-// KlineItem stores a kline item
-type KlineItem struct {
-	IDTimestamp types.Time `json:"id"`
+// KlineResponse holds a spot candle
+type KlineResponse struct {
+	IDTimestamp types.Time `json:"id"` // HTX identifies a candle by its open time in seconds
 	Open        float64    `json:"open"`
 	Close       float64    `json:"close"`
 	Low         float64    `json:"low"`
@@ -94,47 +119,35 @@ type KlineItem struct {
 	Count       uint64     `json:"count"`
 }
 
-// CancelOpenOrdersBatchResponse retains cancellation counts and any remaining-order cursor.
-type CancelOpenOrdersBatchResponse struct {
-	Cancellations OpenOrderCancellationResult `json:"data"`
-	Status        string                      `json:"status"`
-	ErrorMessage  string                      `json:"err-msg"`
+// MarketDetailMergedResponse holds a spot symbol's rolling 24-hour summary with its best bid and ask. It keeps the
+// reply's time, as the summary carries none of its own
+type MarketDetailMergedResponse struct {
+	Timestamp types.Time       `json:"ts"`
+	Tick      AggregatedTicker `json:"tick"`
 }
 
-// DetailMerged stores the ticker detail merged data
-type DetailMerged struct {
-	Detail
+// AggregatedTicker holds a spot symbol's rolling 24-hour summary with its best bid and ask, each a price and size
+type AggregatedTicker struct {
+	ID      uint64    `json:"id"`
 	Version uint64    `json:"version"`
-	Ask     []float64 `json:"ask"`
+	Open    float64   `json:"open"`
+	Close   float64   `json:"close"`
+	Low     float64   `json:"low"`
+	High    float64   `json:"high"`
+	Amount  float64   `json:"amount"`
+	Volume  float64   `json:"vol"`
+	Count   uint64    `json:"count"`
 	Bid     []float64 `json:"bid"`
+	Ask     []float64 `json:"ask"`
 }
 
-// TickersResponse contains the rolling summaries for all spot symbols.
+// TickersResponse holds every spot symbol's ticker. It keeps the reply's time, as the tickers carry none of their own
 type TickersResponse struct {
-	Tickers []Ticker `json:"data"`
+	Tickers   []Ticker   `json:"data"`
+	Timestamp types.Time `json:"ts"`
 }
 
-// FuturesBatchTicker holds ticker data
-type FuturesBatchTicker struct {
-	ID             float64      `json:"id"`
-	Timestamp      types.Time   `json:"ts"`
-	Ask            []float64    `json:"ask"`
-	Bid            []float64    `json:"bid"`
-	BusinessType   string       `json:"business_type"`
-	ContractCode   string       `json:"contract_code"`
-	Open           types.Number `json:"open"`
-	Close          types.Number `json:"close"`
-	Low            types.Number `json:"low"`
-	High           types.Number `json:"high"`
-	Amount         types.Number `json:"amount"`
-	Count          float64      `json:"count"`
-	Volume         types.Number `json:"vol"`
-	TradeTurnover  types.Number `json:"trade_turnover"`
-	TradePartition string       `json:"trade_partition"`
-	Symbol         string       `json:"symbol"` // If ContractCode is empty, Symbol is populated
-}
-
-// Ticker latest ticker data
+// Ticker holds a spot symbol's rolling 24-hour summary with its best bid and ask
 type Ticker struct {
 	Symbol  string  `json:"symbol"`
 	Open    float64 `json:"open"`
@@ -143,19 +156,18 @@ type Ticker struct {
 	Close   float64 `json:"close"`
 	Amount  float64 `json:"amount"`
 	Volume  float64 `json:"vol"`
-	Count   float64 `json:"count"`
+	Count   uint64  `json:"count"`
 	Bid     float64 `json:"bid"`
 	BidSize float64 `json:"bidSize"`
 	Ask     float64 `json:"ask"`
 	AskSize float64 `json:"askSize"`
 }
 
-// OrderBookDepthType var for request param types
+// OrderBookDepthType selects how far an order book's price levels are merged
 type OrderBookDepthType string
 
-// OrderBookDepthType values select the market depth aggregation level.
+// OrderBookDepthType values range from step0, which merges no price levels, to step5, which merges the most
 var (
-	OrderBookDepthTypeNone  = OrderBookDepthType("")
 	OrderBookDepthTypeStep0 = OrderBookDepthType("step0")
 	OrderBookDepthTypeStep1 = OrderBookDepthType("step1")
 	OrderBookDepthTypeStep2 = OrderBookDepthType("step2")
@@ -164,201 +176,324 @@ var (
 	OrderBookDepthTypeStep5 = OrderBookDepthType("step5")
 )
 
-// OrderBookRequest selects the market and order book aggregation level.
+// OrderBookRequest holds a spot symbol and how far its order book's price levels are merged
 type OrderBookRequest struct {
-	Symbol currency.Pair      // Required; example LTCBTC,BTCUSDT
-	Type   OrderBookDepthType // step0, step1, step2, step3, step4, step5 (combined depth 0-5); when step0, no depth is merged
+	Symbol currency.Pair
+	Type   OrderBookDepthType
 }
 
-// Orderbook stores the orderbook data
-type Orderbook struct {
-	ID         uint64       `json:"id"`
-	Timetstamp types.Time   `json:"ts"`
-	Bids       [][2]float64 `json:"bids"`
-	Asks       [][2]float64 `json:"asks"`
+// OrderBookResponse holds a spot symbol's order book, each level a price and size
+type OrderBookResponse struct {
+	Version   uint64       `json:"version"`
+	Timestamp types.Time   `json:"ts"`
+	Bids      [][2]float64 `json:"bids"`
+	Asks      [][2]float64 `json:"asks"`
 }
 
-// Trade stores the trade data
-type Trade struct {
-	TradeID   float64    `json:"trade-id"`
-	Price     float64    `json:"price"`
-	Amount    float64    `json:"amount"`
-	Direction string     `json:"direction"`
-	Timestamp types.Time `json:"ts"`
-}
-
-// TradeHistory stores the trade history data
-type TradeHistory struct {
+// TradesResponse holds the trades of one match, under the match's ID and time
+type TradesResponse struct {
 	ID        uint64     `json:"id"`
 	Timestamp types.Time `json:"ts"`
 	Trades    []Trade    `json:"data"`
 }
 
-// Detail stores the ticker detail data
-type Detail struct {
-	Amount    float64    `json:"amount"`
-	Open      float64    `json:"open"`
-	Close     float64    `json:"close"`
-	High      float64    `json:"high"`
-	Timestamp types.Time `json:"timestamp"`
-	ID        uint64     `json:"id"`
-	Count     uint64     `json:"count"`
-	Low       float64    `json:"low"`
-	Volume    float64    `json:"vol"`
+// Trade holds a spot trade
+type Trade struct {
+	TradeID    uint64     `json:"trade-id"`
+	Price      float64    `json:"price"`
+	Amount     float64    `json:"amount"`
+	Direction  string     `json:"direction"`
+	Timestamp  types.Time `json:"ts"`
+	IsRPITrade bool       `json:"is-rpi-trade"` // Whether a retail price improvement order made the trade
 }
 
-// Symbol stores the symbol data
-type Symbol struct {
-	BaseCurrency             string  `json:"base-currency"`
-	QuoteCurrency            string  `json:"quote-currency"`
-	PricePrecision           float64 `json:"price-precision"`
-	AmountPrecision          float64 `json:"amount-precision"`
-	SymbolPartition          string  `json:"symbol-partition"`
-	Symbol                   string  `json:"symbol"`
-	State                    string  `json:"state"`
-	ValuePrecision           float64 `json:"value-precision"`
-	MinOrderAmt              float64 `json:"min-order-amt"`
-	MaxOrderAmt              float64 `json:"max-order-amt"`
-	MinOrderValue            float64 `json:"min-order-value"`
-	LimitOrderMinOrderAmt    float64 `json:"limit-order-min-order-amt"`
-	LimitOrderMaxOrderAmt    float64 `json:"limit-order-max-order-amt"`
-	SellMarketMinOrderAmt    float64 `json:"sell-market-min-order-amt"`
-	SellMarketMaxOrderAmt    float64 `json:"sell-market-max-order-amt"`
-	BuyMarketMaxOrderAmt     float64 `json:"buy-market-max-order-amt"`
-	LeverageRatio            float64 `json:"leverage-ratio"`
-	SuperMarginLeverageRatio float64 `json:"super-margin-leverage-ratio"`
-	FundingLeverageRatio     float64 `json:"funding-leverage-ratio"`
+// MarketSummary24HourResponse holds a spot symbol's rolling 24-hour summary
+type MarketSummary24HourResponse struct {
+	ID      uint64  `json:"id"`
+	Version uint64  `json:"version"`
+	Open    float64 `json:"open"`
+	Close   float64 `json:"close"`
+	Low     float64 `json:"low"`
+	High    float64 `json:"high"`
+	Amount  float64 `json:"amount"`
+	Volume  float64 `json:"vol"`
+	Count   uint64  `json:"count"`
 }
 
-// Account stores the account data
-type Account struct {
-	ID     uint64 `json:"id"`
-	Type   string `json:"type"`
-	State  string `json:"state"`
-	UserID uint64 `json:"user-id"`
+// AccountResponse holds one of the user's accounts
+type AccountResponse struct {
+	ID      uint64 `json:"id"`
+	Type    string `json:"type"`
+	Subtype string `json:"subtype"`
+	State   string `json:"state"`
 }
 
-// AccountBalance stores the user all account balance
+// AccountBalanceResponse holds an account's balances
+type AccountBalanceResponse struct {
+	ID       uint64           `json:"id"`
+	Type     string           `json:"type"`
+	State    string           `json:"state"`
+	Balances []AccountBalance `json:"list"`
+}
+
+// AccountBalance holds one of an account's balances of a currency, whose type says what it is
 type AccountBalance struct {
-	ID               uint64                 `json:"id"`
-	Type             string                 `json:"type"`
-	State            string                 `json:"state"`
-	CurrencyBalances []AccountBalanceDetail `json:"list"`
+	Currency       currency.Code `json:"currency"`
+	Type           string        `json:"type"`
+	Balance        types.Number  `json:"balance"`
+	SequenceNumber types.Number  `json:"seq-num"`
 }
 
-// AccountBalanceDetail stores the user account balance
-type AccountBalanceDetail struct {
-	Currency currency.Code `json:"currency"`
-	Type     string        `json:"type"`
-	Balance  types.Number  `json:"balance"`
+// SpotOrderType is a spot order's side and type
+type SpotOrderType string
+
+// SpotOrderType values for market and limit orders
+var (
+	SpotOrderTypeBuyMarket  = SpotOrderType("buy-market")
+	SpotOrderTypeSellMarket = SpotOrderType("sell-market")
+	SpotOrderTypeBuyLimit   = SpotOrderType("buy-limit")
+	SpotOrderTypeSellLimit  = SpotOrderType("sell-limit")
+)
+
+// SpotOrderRequest holds a spot order to place
+type SpotOrderRequest struct {
+	// AccountID is the spot account's ID for spot trading, and the margin account's for margin trading
+	AccountID uint64
+	// ClientOrderID lets callers reconcile an accepted order when the HTTP response is lost
+	ClientOrderID string
+	// Amount is in the base currency, except for a buy market order, whose amount is in the quote currency
+	Amount float64
+	Price  float64 // Market orders take no price
+	Source string  // spot-api for spot trading, margin-api for isolated and super-margin-api for cross margin trading
+	Symbol currency.Pair
+	Type   SpotOrderType
 }
 
-// AggregatedBalance stores balances of all the sub-account
-type AggregatedBalance struct {
-	Currency string       `json:"currency"`
-	Balance  types.Number `json:"balance"`
+// SpotOrderWireRequest serialises spot order quantities and identifiers using HTX wire formats
+type SpotOrderWireRequest struct {
+	AccountID     uint64 `json:"account-id,string"`
+	ClientOrderID string `json:"client-order-id,omitempty"`
+	Amount        string `json:"amount"`
+	Price         string `json:"price"`
+	Source        string `json:"source"`
+	Symbol        string `json:"symbol"`
+	Type          string `json:"type"`
 }
 
-// CancelOrderBatch stores the cancel order batch data
-type CancelOrderBatch struct {
+// OpenOrdersRequest holds the filters for an account's open spot orders
+type OpenOrdersRequest struct {
+	Symbol    currency.Pair
+	AccountID string
+	Side      string // buy or sell; both when empty
+	Size      uint64 // At most 500
+}
+
+// CancelOpenOrdersBatchWireRequest scopes cancellation to a spot account and symbol
+type CancelOpenOrdersBatchWireRequest struct {
+	AccountID string `json:"account-id"`
+	Symbol    string `json:"symbol"`
+}
+
+// CancelOpenOrdersBatchResponse holds how many open orders were cancelled and the ID of the next one left open
+type CancelOpenOrdersBatchResponse struct {
+	SuccessCount uint64 `json:"success-count"`
+	FailedCount  uint64 `json:"failed-count"`
+	NextID       int64  `json:"next-id"` // Signed because the API sends -1 when no open orders remain
+}
+
+// CancelOrderBatchWireRequest accepts one identifier kind per request
+type CancelOrderBatchWireRequest struct {
+	ClientOrderIDs []string `json:"client-order-ids,omitempty"`
+	OrderIDs       []string `json:"order-ids,omitempty"`
+}
+
+// CancelOrderBatchResponse holds the orders a batch cancellation accepted and those it rejected
+type CancelOrderBatchResponse struct {
 	Success []string                   `json:"success"`
 	Failed  []OrderCancellationFailure `json:"failed"`
 }
 
-// OrderInfo stores the order info
-type OrderInfo struct {
-	ID               uint64       `json:"id"`
-	ClientOrderID    string       `json:"client-order-id"`
-	Symbol           string       `json:"symbol"`
-	AccountID        uint64       `json:"account-id"`
-	Amount           types.Number `json:"amount"`
-	Price            types.Number `json:"price"`
-	CreatedAt        types.Time   `json:"created-at"`
-	Type             string       `json:"type"`
-	FieldFees        types.Number `json:"field-fees"`
-	FieldAmount      types.Number `json:"field-amount"`
-	FieldCashAmount  types.Number `json:"field-cash-amount"`
-	FilledAmount     types.Number `json:"filled-amount"`
-	FilledCashAmount types.Number `json:"filled-cash-amount"`
-	FilledFees       types.Number `json:"filled-fees"`
-	FinishedAt       types.Time   `json:"finished-at"`
-	UserID           uint64       `json:"user-id"`
-	Source           string       `json:"source"`
-	State            string       `json:"state"`
-	CanceledAt       types.Time   `json:"canceled-at"`
-	Exchange         string       `json:"exchange"`
-	Batch            string       `json:"batch"`
+// OrderCancellationFailure identifies an individual rejected cancellation within an otherwise successful batch request
+type OrderCancellationFailure struct {
+	OrderID       string `json:"order-id"`
+	ClientOrderID string `json:"client-order-id"`
+	ErrorCode     string `json:"err-code"`
+	ErrorMessage  string `json:"err-msg"`
+	OrderState    int64  `json:"order-state"` // Signed because the API sends -1 for an order closed long ago
 }
 
-// OrderMatchInfo stores the order match info
-type OrderMatchInfo struct {
-	ID           uint64     `json:"id"`
-	OrderID      uint64     `json:"order-id"`
-	MatchID      uint64     `json:"match-id"`
-	Symbol       string     `json:"symbol"`
-	Type         string     `json:"type"`
-	Source       string     `json:"source"`
-	Price        string     `json:"price"`
-	FilledAmount string     `json:"filled-amount"`
-	FilledFees   string     `json:"filled-fees"`
-	CreatedAt    types.Time `json:"created-at"`
+// OrderResponse holds a spot order. HTX spells filled as field in the field- amounts, which its order detail and
+// history endpoints send, while its open orders endpoint sends the filled- amounts
+type OrderResponse struct {
+	ID                        uint64       `json:"id"`
+	ClientOrderID             string       `json:"client-order-id"`
+	Symbol                    string       `json:"symbol"`
+	AccountID                 uint64       `json:"account-id"`
+	Amount                    types.Number `json:"amount"`
+	MarketAmount              types.Number `json:"market-amount"`
+	Price                     types.Number `json:"price"`
+	CreatedAt                 types.Time   `json:"created-at"`
+	UpdatedAt                 types.Time   `json:"updated-at"`
+	Type                      string       `json:"type"`
+	FieldAmount               types.Number `json:"field-amount"`
+	FieldCashAmount           types.Number `json:"field-cash-amount"`
+	FieldFees                 types.Number `json:"field-fees"`
+	FilledAmount              types.Number `json:"filled-amount"`
+	FilledCashAmount          types.Number `json:"filled-cash-amount"`
+	FilledFees                types.Number `json:"filled-fees"`
+	FinishedAt                types.Time   `json:"finished-at"`
+	Source                    string       `json:"source"`
+	State                     string       `json:"state"`
+	CanceledAt                types.Time   `json:"canceled-at"`
+	CanceledSource            uint64       `json:"canceled-source"`
+	CanceledSourceDescription string       `json:"canceled-source-desc"`
+	StopPrice                 types.Number `json:"stop-price"`
+	Operator                  string       `json:"operator"` // How the stop price is compared with the latest price: gte or lte
+	IsIce                     bool         `json:"is-ice"`   // Whether the order is an iceberg order
+	IceAmount                 types.Number `json:"ice-amount"`
+	Role                      string       `json:"role"`
 }
 
-// MarginOrder stores the margin order info
-type MarginOrder struct {
-	Currency        string     `json:"currency"`
-	Symbol          string     `json:"symbol"`
-	AccruedAt       types.Time `json:"accrued-at"`
-	LoanAmount      string     `json:"loan-amount"`
-	LoanBalance     string     `json:"loan-balance"`
-	InterestBalance string     `json:"interest-balance"`
-	CreatedAt       types.Time `json:"created-at"`
-	InterestAmount  string     `json:"interest-amount"`
-	InterestRate    string     `json:"interest-rate"`
-	AccountID       uint64     `json:"account-id"`
-	UserID          uint64     `json:"user-id"`
-	UpdatedAt       types.Time `json:"updated-at"`
-	ID              uint64     `json:"id"`
-	State           string     `json:"state"`
+// OrdersRequest holds the filters for a spot symbol's orders
+type OrdersRequest struct {
+	Symbol    currency.Pair
+	Types     string // Comma-separated order types
+	StartTime time.Time
+	EndTime   time.Time
+	States    string // Comma-separated order states
+	From      uint64 // The order ID to page from
+	Direction string // next or prev
+	Size      uint64 // At most 100
 }
 
-// MarginAccountBalance stores the margin account balance info
-type MarginAccountBalance struct {
-	ID       uint64           `json:"id"`
-	Type     string           `json:"type"`
-	State    string           `json:"state"`
-	Symbol   string           `json:"symbol"`
-	FlPrice  string           `json:"fl-price"`
-	FlType   string           `json:"fl-type"`
-	RiskRate string           `json:"risk-rate"`
-	Balances []AccountBalance `json:"list"`
+// OrdersMatchRequest holds the filters for a spot symbol's trades
+type OrdersMatchRequest struct {
+	Symbol    currency.Pair
+	Types     string // Comma-separated order types
+	StartTime time.Time
+	EndTime   time.Time
+	From      uint64 // The trade record ID to page from
+	Direction string // next or prev
+	Size      uint64 // At most 500
 }
 
-// SpotOrderRequest holds the params required to place an order
-type SpotOrderRequest struct {
-	AccountID uint64 `json:"account-id,string"` // Account ID, obtained using the accounts method. Currency trades use the accountid of the ‘spot’ account; for loan asset transactions, please use the accountid of the ‘margin’ account.
-	// ClientOrderID lets callers reconcile an accepted order when the HTTP response is lost.
-	ClientOrderID string        `json:"client-order-id,omitempty"`
-	Amount        float64       `json:"amount"` // The limit price indicates the quantity of the order, the market price indicates how much to buy when the order is paid, and the market price indicates how much the coin is sold when the order is sold.
-	Price         float64       `json:"price"`  // Order price, market price does not use  this parameter
-	Source        string        `json:"source"` // Order source, api: API call, margin-api: loan asset transaction
-	Symbol        currency.Pair `json:"symbol"` // The symbol to use; example btcusdt, bccbtc......
-	Type          SpotOrderType `json:"type"`   // 订单类型, buy-market: 市价买, sell-market: 市价卖, buy-limit: 限价买, sell-limit: 限价卖
+// OrderMatchResponse holds a spot trade one of the user's orders made
+type OrderMatchResponse struct {
+	ID                uint64        `json:"id"`
+	OrderID           uint64        `json:"order-id"`
+	MatchID           uint64        `json:"match-id"`
+	TradeID           uint64        `json:"trade-id"`
+	Symbol            string        `json:"symbol"`
+	Type              string        `json:"type"`
+	Source            string        `json:"source"`
+	Role              string        `json:"role"`
+	Price             types.Number  `json:"price"`
+	FilledAmount      types.Number  `json:"filled-amount"`
+	FilledFees        types.Number  `json:"filled-fees"` // Negative for a rebate
+	FeeCurrency       currency.Code `json:"fee-currency"`
+	FilledPoints      types.Number  `json:"filled-points"`
+	FeeDeductCurrency currency.Code `json:"fee-deduct-currency"`
+	FeeDeductState    string        `json:"fee-deduct-state"`
+	CreatedAt         types.Time    `json:"created-at"`
 }
 
-// DepositAddress stores the users deposit address info
-type DepositAddress struct {
-	UserID     uint64 `json:"userId"`
-	Currency   string `json:"currency"`
-	Address    string `json:"address"`
-	AddressTag string `json:"addressTag"`
-	Chain      string `json:"chain"`
+// MarginAmountWireRequest specifies an amount in the borrowing or transfer currency
+type MarginAmountWireRequest struct {
+	Symbol   string `json:"symbol"`
+	Currency string `json:"currency"` // Lower case, as HTX requires
+	Amount   string `json:"amount"`
 }
 
-// ChainQuota stores the users currency chain quota
+// MarginRatesResponse holds a spot symbol's isolated margin loan rates and limits, by currency
+type MarginRatesResponse struct {
+	Symbol     string               `json:"symbol"`
+	Currencies []MarginRateCurrency `json:"currencies"`
+}
+
+// MarginRateCurrency holds the loan rates and limits of one of a symbol's currencies
+type MarginRateCurrency struct {
+	Currency          currency.Code `json:"currency"`
+	InterestRate      types.Number  `json:"interest-rate"`
+	MinimumLoanAmount types.Number  `json:"min-loan-amt"`
+	MaximumLoanAmount types.Number  `json:"max-loan-amt"`
+	LoanableAmount    types.Number  `json:"loanable-amt"`
+	ActualRate        types.Number  `json:"actual-rate"`
+}
+
+// MarginRepaymentWireRequest serialises the loan repayment amount as a decimal string
+type MarginRepaymentWireRequest struct {
+	Amount string `json:"amount"`
+}
+
+// MarginLoanOrdersRequest holds the filters for a spot symbol's isolated margin loans; the dates are UTC days
+type MarginLoanOrdersRequest struct {
+	Symbol    currency.Pair
+	StartDate time.Time
+	EndDate   time.Time
+	States    string // Comma-separated loan states
+	From      uint64 // The loan ID to page from
+	Direction string // next or prev
+	Size      uint64 // At most 100
+}
+
+// MarginLoanOrderResponse holds an isolated margin loan
+type MarginLoanOrderResponse struct {
+	ID               uint64        `json:"id"`
+	UserID           uint64        `json:"user-id"`
+	AccountID        uint64        `json:"account-id"`
+	Symbol           string        `json:"symbol"`
+	Currency         currency.Code `json:"currency"`
+	LoanAmount       types.Number  `json:"loan-amount"`
+	LoanBalance      types.Number  `json:"loan-balance"`
+	InterestRate     types.Number  `json:"interest-rate"`
+	InterestAmount   types.Number  `json:"interest-amount"`
+	InterestBalance  types.Number  `json:"interest-balance"`
+	CreatedAt        types.Time    `json:"created-at"`
+	AccruedAt        types.Time    `json:"accrued-at"`
+	UpdatedAt        types.Time    `json:"updated-at"`
+	State            string        `json:"state"`
+	PaidPoint        types.Number  `json:"paid-point"`
+	PaidCoin         types.Number  `json:"paid-coin"`
+	DeductRate       types.Number  `json:"deduct-rate"`
+	DeductCurrency   currency.Code `json:"deduct-currency"`
+	DeductAmount     types.Number  `json:"deduct-amount"`
+	HourInterestRate types.Number  `json:"hour-interest-rate"`
+	DayInterestRate  types.Number  `json:"day-interest-rate"`
+}
+
+// MarginAccountBalanceResponse holds an isolated margin account's balances and liquidation risk
+type MarginAccountBalanceResponse struct {
+	ID                     uint64           `json:"id"`
+	Type                   string           `json:"type"`
+	State                  string           `json:"state"`
+	Symbol                 string           `json:"symbol"`
+	ForcedLiquidationPrice types.Number     `json:"fl-price"`
+	ForcedLiquidationType  string           `json:"fl-type"`
+	RiskRate               types.Number     `json:"risk-rate"`
+	Balances               []AccountBalance `json:"list"`
+}
+
+// DepositAddressResponse holds one of the user's deposit addresses
+type DepositAddressResponse struct {
+	UserID          uint64        `json:"userId"`
+	Currency        currency.Code `json:"currency"`
+	Address         string        `json:"address"`
+	AddressTag      string        `json:"addressTag"`
+	Chain           string        `json:"chain"`
+	LastDepositID   uint64        `json:"last-deposit-id"`
+	LastDepositTime types.Time    `json:"last-deposit-time"`
+}
+
+// WithdrawQuotaResponse holds the user's withdrawal limits for a currency, by chain
+type WithdrawQuotaResponse struct {
+	Currency currency.Code `json:"currency"`
+	Chains   []ChainQuota  `json:"chains"`
+}
+
+// ChainQuota holds the user's withdrawal limits for a currency on one chain; -1 means no limit
 type ChainQuota struct {
 	Chain                         string       `json:"chain"`
-	MaxWithdrawAmount             types.Number `json:"maxWithdrawAmt"`
+	MaximumWithdrawAmount         types.Number `json:"maxWithdrawAmt"`
 	WithdrawQuotaPerDay           types.Number `json:"withdrawQuotaPerDay"`
 	RemainingWithdrawQuotaPerDay  types.Number `json:"remainWithdrawQuotaPerDay"`
 	WithdrawQuotaPerYear          types.Number `json:"withdrawQuotaPerYear"`
@@ -367,36 +502,81 @@ type ChainQuota struct {
 	RemainingWithdrawQuotaTotal   types.Number `json:"remainWithdrawQuotaTotal"`
 }
 
-// WithdrawQuota stores the users withdraw quotas
-type WithdrawQuota struct {
-	Currency string       `json:"currency"`
-	Chains   []ChainQuota `json:"chains"`
+// WithdrawRequest holds a withdrawal to make; Currency, Address and a positive Amount must be set
+type WithdrawRequest struct {
+	Currency   currency.Code
+	Address    string
+	AddressTag string
+	Chain      string // Required for a currency on more than one chain
+	Amount     float64
+	Fee        float64 // HTX works the fee out when it is zero
 }
 
-// SpotOrderType order type
-type SpotOrderType string
+// WithdrawWireRequest selects a withdrawal network and optional destination tag
+type WithdrawWireRequest struct {
+	Address    string `json:"address"`
+	Amount     string `json:"amount"`
+	Currency   string `json:"currency"` // Lower case, as HTX requires
+	Fee        string `json:"fee,omitempty"`
+	Chain      string `json:"chain,omitempty"`
+	AddressTag string `json:"addr-tag,omitempty"`
+}
 
-var (
-	// SpotOrderTypeBuyMarket buy market order
-	SpotOrderTypeBuyMarket = SpotOrderType("buy-market")
+// DepositWithdrawalHistoryRequest holds the filters for the user's deposits or withdrawals
+type DepositWithdrawalHistoryRequest struct {
+	Currency  currency.Code // Every currency when empty
+	Type      string        // deposit or withdraw
+	From      uint64        // The record ID to page from
+	Size      uint64        // At most 50
+	Direction string        // next or prev
+}
 
-	// SpotOrderTypeSellMarket sell market order
-	SpotOrderTypeSellMarket = SpotOrderType("sell-market")
+// DepositWithdrawalResponse holds one of the user's deposits or withdrawals
+type DepositWithdrawalResponse struct {
+	ID              uint64        `json:"id"`
+	Type            string        `json:"type"`
+	SubType         string        `json:"sub-type"`
+	Currency        currency.Code `json:"currency"`
+	TransactionHash string        `json:"tx-hash"`
+	Chain           string        `json:"chain"`
+	Amount          float64       `json:"amount"`
+	Address         string        `json:"address"`
+	AddressTag      string        `json:"address-tag"`
+	FromAddressTag  string        `json:"from-addr-tag"`
+	Fee             float64       `json:"fee"`
+	State           string        `json:"state"`
+	ErrorCode       string        `json:"error-code"`
+	ErrorMessage    string        `json:"error-msg"`
+	CreatedAt       types.Time    `json:"created-at"`
+	UpdatedAt       types.Time    `json:"updated-at"`
+}
 
-	// SpotOrderTypeBuyLimit buy limit order
-	SpotOrderTypeBuyLimit = SpotOrderType("buy-limit")
+// AggregatedBalanceResponse holds the user's and its sub-users' balances of a currency added together, by account type
+type AggregatedBalanceResponse struct {
+	Currency currency.Code `json:"currency"`
+	Type     string        `json:"type"`
+	Balance  types.Number  `json:"balance"`
+}
 
-	// SpotOrderTypeSellLimit sell limit order
-	SpotOrderTypeSellLimit = SpotOrderType("sell-limit")
-)
-
-//-----------
-
-// KlinesRequest represents Klines request data.
-type KlinesRequest struct {
-	Symbol currency.Pair // Symbol to be used; example btcusdt, bccbtc......
-	Period string        // Kline time interval; 1min, 5min, 15min......
-	Size   uint64        // Size; [1-2000]
+// FuturesBatchTickerResponse holds a derivative contract's rolling 24-hour summary with its best bid and ask, each a
+// price and a number of contracts
+type FuturesBatchTickerResponse struct {
+	ID             uint64       `json:"id"`
+	Timestamp      types.Time   `json:"ts"`
+	Ask            []float64    `json:"ask"`
+	Bid            []float64    `json:"bid"`
+	BusinessType   string       `json:"business_type"`
+	ContractCode   string       `json:"contract_code"`
+	Symbol         string       `json:"symbol"` // Set in place of ContractCode by the delivery futures endpoint
+	Open           types.Number `json:"open"`
+	Close          types.Number `json:"close"`
+	Low            types.Number `json:"low"`
+	High           types.Number `json:"high"`
+	Amount         types.Number `json:"amount"`
+	Count          uint64       `json:"count"`
+	Volume         types.Number `json:"vol"`
+	NumberOf       types.Number `json:"number_of"` // The number of contracts traded
+	TradePartition string       `json:"trade_partition"`
 }
 
 // OrderVars stores side, status and type for any order/trade
@@ -571,293 +751,9 @@ var (
 	}
 )
 
-// WithdrawalHistoryResponse lists deposits or withdrawals matching the requested filters.
-type WithdrawalHistoryResponse struct {
-	Status       string       `json:"status"`
-	Transactions []Withdrawal `json:"data"`
-}
-
-// Withdrawal contains details of a withdrawal
-type Withdrawal struct {
-	ID              uint64        `json:"id"`
-	Type            string        `json:"type"`
-	Currency        currency.Code `json:"currency"`
-	TransactionHash string        `json:"tx-hash"`
-	Chain           string        `json:"chain"`
-	Amount          float64       `json:"amount"`
-	SubType         string        `json:"sub-type"`
-	Address         string        `json:"address"`
-	AddressTag      string        `json:"address-tag"`
-	FromAddressTag  string        `json:"from-addr-tag"`
-	Fee             float64       `json:"fee"`
-	State           string        `json:"state"`
-	ErrorCode       string        `json:"error-code"`
-	ErrorMessage    string        `json:"error-msg"`
-	CreatedAt       types.Time    `json:"created-at"`
-	UpdatedAt       types.Time    `json:"updated-at"`
-}
-
 func isEmptyHTXData(data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
 	return len(trimmed) == 0 ||
 		bytes.Equal(trimmed, []byte(`""`)) ||
 		bytes.Equal(trimmed, []byte("null"))
-}
-
-// SpotKlineResponse contains spot candles ordered as supplied by the history endpoint.
-type SpotKlineResponse struct {
-	Response
-	Candles []KlineItem `json:"data"`
-}
-
-// MarketDetailMergedResponse wraps a rolling spot summary and the best bid and ask.
-type MarketDetailMergedResponse struct {
-	Response
-	Tick DetailMerged `json:"tick"`
-}
-
-// OrderBookResponse wraps a depth snapshot and the exchange response status.
-type OrderBookResponse struct {
-	Response
-	Depth Orderbook `json:"tick"`
-}
-
-// TradesResponse groups the latest executions under one exchange update.
-type TradesResponse struct {
-	Response
-	Tick TradesTick `json:"tick"`
-}
-
-// TradeHistoryResponse contains batches of recent spot executions.
-type TradeHistoryResponse struct {
-	Response
-	TradeHistory []TradeHistory `json:"data"`
-}
-
-// MarketDetailResponse wraps the rolling spot summary for one symbol.
-type MarketDetailResponse struct {
-	Response
-	Tick Detail `json:"tick"`
-}
-
-// SymbolsResponse lists the spot symbols and their trading rules.
-type SymbolsResponse struct {
-	Response
-	Symbols []Symbol `json:"data"`
-}
-
-// CurrenciesResponse lists the currency codes recognised by the spot API.
-type CurrenciesResponse struct {
-	Response
-	Currencies []currency.Code `json:"data"`
-}
-
-// FuturesBatchTickersResponse uses ticks for the list of derivative market summaries.
-type FuturesBatchTickersResponse struct {
-	Tickers []FuturesBatchTicker `json:"ticks"`
-}
-
-// CurrenciesIncludingChainsResponse lists supported networks and transfer rules for each currency.
-type CurrenciesIncludingChainsResponse struct {
-	Currencies []CurrencyChains `json:"data"`
-}
-
-// CurrentServerTimeResponse places the server Unix timestamp in data rather than ts.
-type CurrentServerTimeResponse struct {
-	Response
-	Timestamp types.Time `json:"data"`
-}
-
-// AccountsResponse lists the user accounts that can be selected for spot requests.
-type AccountsResponse struct {
-	Accounts []Account `json:"data"`
-}
-
-// AccountBalanceResponse groups the balances belonging to the requested account.
-type AccountBalanceResponse struct {
-	Balance AccountBalance `json:"data"`
-}
-
-// AggregatedBalanceResponse groups balances across the requested subaccounts.
-type AggregatedBalanceResponse struct {
-	AggregatedBalances []AggregatedBalance `json:"data"`
-}
-
-// spotOrderSubmissionRequest serialises spot order quantities and identifiers using HTX wire formats.
-type spotOrderSubmissionRequest struct {
-	AccountID     uint64 `json:"account-id,string"`
-	ClientOrderID string `json:"client-order-id,omitempty"`
-	Amount        string `json:"amount"`
-	Price         string `json:"price"`
-	Source        string `json:"source"`
-	Symbol        string `json:"symbol"`
-	Type          string `json:"type"`
-}
-
-// SpotOrderIDResponse decodes the quoted order ID returned by spot placement and cancellation.
-type SpotOrderIDResponse struct {
-	OrderID uint64 `json:"data,string"`
-}
-
-// cancelOpenOrdersBatchRequest scopes cancellation to a spot account and symbol.
-type cancelOpenOrdersBatchRequest struct {
-	AccountID string `json:"account-id"`
-	Symbol    string `json:"symbol"`
-}
-
-// OrderResponse wraps a spot order with its cumulative execution totals.
-type OrderResponse struct {
-	Order OrderInfo `json:"data"`
-}
-
-// OrderMatchResultsResponse contains the individual fills belonging to a spot order.
-type OrderMatchResultsResponse struct {
-	Orders []OrderMatchInfo `json:"data"`
-}
-
-// OrdersResponse contains spot orders matching the supplied filters.
-type OrdersResponse struct {
-	Orders []OrderInfo `json:"data"`
-}
-
-// marginAmountRequest specifies an amount in the borrowing or transfer currency.
-type marginAmountRequest struct {
-	Symbol   string `json:"symbol"`
-	Currency string `json:"currency"`
-	Amount   string `json:"amount"`
-}
-
-// MarginTransferResponse identifies an accepted transfer to or from a margin account.
-type MarginTransferResponse struct {
-	TransferID uint64 `json:"data"`
-}
-
-// MarginOrderResponse identifies a newly accepted margin loan.
-type MarginOrderResponse struct {
-	MarginOrderID uint64 `json:"data"`
-}
-
-// marginRepaymentRequest serialises the loan repayment amount as a decimal string.
-type marginRepaymentRequest struct {
-	Amount string `json:"amount"`
-}
-
-// MarginLoanOrdersResponse lists margin loans matching the supplied filters.
-type MarginLoanOrdersResponse struct {
-	MarginLoanOrders []MarginOrder `json:"data"`
-}
-
-// MarginAccountBalanceResponse groups balances and borrowing liabilities by margin account.
-type MarginAccountBalanceResponse struct {
-	Balances []MarginAccountBalance `json:"data"`
-}
-
-// WithdrawResponse identifies the withdrawal accepted or cancelled by HTX.
-type WithdrawResponse struct {
-	WithdrawID uint64 `json:"data"`
-}
-
-// withdrawalRequest selects a withdrawal network and optional destination tag.
-type withdrawalRequest struct {
-	Address  string `json:"address"`
-	Amount   string `json:"amount"`
-	Currency string `json:"currency"`
-	Fee      string `json:"fee,omitempty"`
-	Chain    string `json:"chain,omitempty"`
-	AddrTag  string `json:"addr-tag,omitempty"`
-}
-
-// DepositAddressResponse lists deposit addresses for the requested currency.
-type DepositAddressResponse struct {
-	DepositAddress []DepositAddress `json:"data"`
-}
-
-// WithdrawQuotasResponse reports the remaining withdrawal allowance for one currency.
-type WithdrawQuotasResponse struct {
-	WithdrawQuota WithdrawQuota `json:"data"`
-}
-
-// MarketSummary24HourTick is the rolling 24-hour market summary returned by the spot detail endpoint.
-type MarketSummary24HourTick struct {
-	Amount  float64 `json:"amount"`
-	Open    float64 `json:"open"`
-	Close   float64 `json:"close"`
-	High    float64 `json:"high"`
-	ID      uint64  `json:"id"`
-	Count   float64 `json:"count"`
-	Low     float64 `json:"low"`
-	Version uint64  `json:"version"`
-	Volume  float64 `json:"vol"`
-}
-
-// CurrencyChain describes deposits, withdrawals and confirmation requirements for one supported network.
-type CurrencyChain struct {
-	Chain                     string       `json:"chain"`
-	DisplayName               string       `json:"displayName"`
-	BaseChain                 string       `json:"baseChain"`
-	BaseChainProtocol         string       `json:"baseChainProtocol"`
-	IsDynamic                 bool         `json:"isDynamic"`
-	NumberOfConfirmations     uint16       `json:"numOfConfirmations"`
-	NumberOfFastConfirmations uint16       `json:"numOfFastConfirmations"`
-	DepositStatus             string       `json:"depositStatus"`
-	MinimumDepositAmount      types.Number `json:"minDepositAmt"`
-	WithdrawStatus            string       `json:"withdrawStatus"`
-	MinimumWithdrawalAmount   types.Number `json:"minWithdrawAmt"`
-	WithdrawPrecision         uint64       `json:"withdrawPrecision"`
-	MaximumWithdrawAmount     types.Number `json:"maxWithdrawAmt"`
-	WithdrawQuotaPerDay       types.Number `json:"withdrawQuotaPerDay"`
-	WithdrawQuotaPerYear      types.Number `json:"withdrawQuotaPerYear"`
-	WithdrawQuotaTotal        types.Number `json:"withdrawQuotaTotal"`
-	WithdrawFeeType           string       `json:"withdrawFeeType"`
-	TransactFeeWithdraw       types.Number `json:"transactFeeWithdraw"`
-	AddressWithTag            bool         `json:"addrWithTag"`
-	AddressDepositTag         bool         `json:"addrDepositTag"`
-}
-
-// MarginRate groups the borrowing currencies available for a margin trading symbol.
-type MarginRate struct {
-	Symbol     string               `json:"symbol"`
-	Currencies []MarginRateCurrency `json:"currencies"`
-}
-
-// OpenOrderCancellationResult reports cancellation counts and a cursor for orders still awaiting cancellation.
-type OpenOrderCancellationResult struct {
-	FailedCount  uint64 `json:"failed-count"`
-	NextID       int64  `json:"next-id"` // Signed because the API sends -1 when no open orders remain
-	SuccessCount uint64 `json:"success-count"`
-}
-
-// OrderCancellationFailure identifies an individual rejected cancellation within an otherwise successful batch request.
-type OrderCancellationFailure struct {
-	OrderID       string `json:"order-id"`
-	ClientOrderID string `json:"client-order-id"`
-	ErrorCode     string `json:"err-code"`
-	ErrorMessage  string `json:"err-msg"`
-}
-
-// TradesTick groups executions returned by the latest-trade endpoint.
-type TradesTick struct {
-	Trades []Trade `json:"data"`
-}
-
-// MarginRateCurrency describes the borrowing limits and interest rates for one margin currency.
-type MarginRateCurrency struct {
-	Currency       currency.Code `json:"currency"`
-	InterestRate   types.Number  `json:"interest-rate"`
-	MinLoanAmount  types.Number  `json:"min-loan-amt"`
-	MaxLoanAmount  types.Number  `json:"max-loan-amt"`
-	LoanableAmount types.Number  `json:"loanable-amt"`
-	ActualRate     types.Number  `json:"actual-rate"`
-}
-
-// CancelOrderBatchResponse contains the result of one batch cancellation request.
-type CancelOrderBatchResponse struct {
-	Response
-	Cancellations *CancelOrderBatch `json:"data"`
-}
-
-// cancelOrderBatchRequest accepts one identifier kind per request.
-type cancelOrderBatchRequest struct {
-	ClientOrderIDs []string `json:"client-order-ids,omitempty"`
-	OrderIDs       []string `json:"order-ids,omitempty"`
 }

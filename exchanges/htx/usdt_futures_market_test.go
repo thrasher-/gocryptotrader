@@ -1,8 +1,6 @@
 package htx
 
 import (
-	"context"
-	"net/http"
 	"testing"
 	"time"
 
@@ -10,292 +8,765 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/currency"
-	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
+func TestGetV5OpenInterest(t *testing.T) {
+	t.Parallel()
+	t.Run("no contract code", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetV5OpenInterest(t.Context(), currency.EMPTYPAIR)
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5OpenInterest must require a contract code")
+	})
+	t.Run("contract", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5OpenInterest(t.Context(), btcusdtPair)
+		require.NoError(t, err, "GetV5OpenInterest must not error")
+		require.NotNil(t, result, "GetV5OpenInterest must return the contract's open interest")
+		if mockTests {
+			exp := &V5OpenInterestResponse{
+				ContractCode:  "BTC-USDT",
+				Amount:        types.Number(9099.379),
+				Volume:        types.Number(9099379),
+				Value:         types.Number(559611808.5),
+				TradeAmount:   types.Number(7676.962),
+				TradeVolume:   types.Number(7676962),
+				TradeTurnover: types.Number(465200348.2946),
+			}
+			assert.Equal(t, exp, result, "GetV5OpenInterest should decode the contract's open interest")
+			return
+		}
+		assert.Equal(t, "BTC-USDT", result.ContractCode, "GetV5OpenInterest should return the requested contract")
+		assert.Positive(t, result.Volume.Float64(), "GetV5OpenInterest should return the contract's open volume")
+	})
+}
+
 func TestGetV5AssetsDeductionCurrencies(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5AssetsDeductionCurrencies(ctx)
-		require.NoError(t, err, "GetV5AssetsDeductionCurrencies live request must succeed")
-		require.NotNil(t, response, "live deduction currencies response must decode")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/assets_deduction_currency", `{"code":200,"data":{"currency":["USDT","HTX"]}}`, nil)
-	resp, err := h.GetV5AssetsDeductionCurrencies(t.Context())
+	result, err := e.GetV5AssetsDeductionCurrencies(t.Context())
 	require.NoError(t, err, "GetV5AssetsDeductionCurrencies must not error")
-	assert.Equal(t, []currency.Code{currency.USDT, currency.NewCode("HTX")}, resp.DeductionCurrencies.Currencies, "currencies should decode")
-
-	errorExchange := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/assets_deduction_currency", `{"code":400,"message":"invalid request"}`, nil)
-	_, err = errorExchange.GetV5AssetsDeductionCurrencies(t.Context())
-	require.ErrorContains(t, err, "invalid request", "GetV5AssetsDeductionCurrencies must return V5 API errors")
+	require.NotNil(t, result, "GetV5AssetsDeductionCurrencies must return the deduction currencies")
+	if mockTests {
+		exp := &V5AssetsDeductionCurrenciesResponse{
+			Currency: []currency.Code{
+				currency.NewCode("HTX"),
+			},
+		}
+		assert.Equal(t, exp, result, "GetV5AssetsDeductionCurrencies should decode the deduction currencies")
+		return
+	}
+	assert.NotEmpty(t, result.Currency, "GetV5AssetsDeductionCurrencies should return a currency")
 }
 
 func TestGetV5MultiAssetsMarginCurrencies(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5MultiAssetsMarginCurrencies(ctx)
-		require.NoError(t, err, "GetV5MultiAssetsMarginCurrencies live request must succeed")
-		require.NotNil(t, response, "live collateral currencies response must decode")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/multi_assets_margin", `{"code":200,"data":{"multi_assets":["USDT","BTC"]}}`, nil)
-	resp, err := h.GetV5MultiAssetsMarginCurrencies(t.Context())
+	result, err := e.GetV5MultiAssetsMarginCurrencies(t.Context())
 	require.NoError(t, err, "GetV5MultiAssetsMarginCurrencies must not error")
-	assert.Equal(t, []currency.Code{currency.USDT, currency.BTC}, resp.MarginCurrencies.Currencies, "currencies should decode")
+	require.NotNil(t, result, "GetV5MultiAssetsMarginCurrencies must return the collateral currencies")
+	if mockTests {
+		exp := &V5MultiAssetsMarginCurrenciesResponse{
+			MultiAssets: []currency.Code{
+				currency.BTC,
+				currency.NewCode("BETH"),
+				currency.ETH,
+				currency.NewCode("USDD"),
+				currency.USDT,
+				currency.USDC,
+				currency.TRX,
+				currency.NewCode("HTX"),
+			},
+		}
+		assert.Equal(t, exp, result, "GetV5MultiAssetsMarginCurrencies should decode the collateral currencies")
+		return
+	}
+	assert.Contains(t, result.MultiAssets, currency.USDT, "GetV5MultiAssetsMarginCurrencies should accept USDT as collateral")
 }
 
 func TestGetV5EliteAccountRatio(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("no contract code", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5EliteAccountRatio(ctx, btcusdtPair, "5min")
-		require.NoError(t, err, "GetV5EliteAccountRatio live request must succeed")
-		require.NotNil(t, response, "live account ratio response must decode")
+		_, err := e.GetV5EliteAccountRatio(t.Context(), currency.EMPTYPAIR, "5min")
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5EliteAccountRatio must require a contract code")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/elite_account_ratio", `{"code":200,"data":[{"contract_code":"BTC-USDT","buy_ratio":"0.6"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "contract code should be sent")
-		assert.Equal(t, "5min", r.URL.Query().Get("period"), "period should be sent")
+	t.Run("no period", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetV5EliteAccountRatio(t.Context(), btcusdtPair, "")
+		require.ErrorIs(t, err, errPeriodUnset, "GetV5EliteAccountRatio must require a period")
 	})
-	resp, err := h.GetV5EliteAccountRatio(t.Context(), btcusdtPair, "5min")
-	require.NoError(t, err, "GetV5EliteAccountRatio must not error")
-	require.Len(t, resp.Ratios, 1, "one ratio must decode")
-	assert.Equal(t, types.Number(0.6), resp.Ratios[0].BuyRatio, "buy ratio should decode")
+	t.Run("contract", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5EliteAccountRatio(t.Context(), btcusdtPair, "5min")
+		require.NoError(t, err, "GetV5EliteAccountRatio must not error")
+		if mockTests {
+			exp := []V5EliteRatioResponse{
+				{
+					Timestamp:    types.Time(time.Unix(1795395900, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.33),
+					SellRatio:    types.Number(0.17),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396200, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.33),
+					SellRatio:    types.Number(0.17),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396500, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.33),
+					SellRatio:    types.Number(0.16),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396800, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.33),
+					SellRatio:    types.Number(0.16),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795397100, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.33),
+					SellRatio:    types.Number(0.16),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5EliteAccountRatio should decode the account ratios")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5EliteAccountRatio must return a ratio")
+		assert.Equal(t, "BTC-USDT", result[0].ContractCode, "GetV5EliteAccountRatio should return the requested contract")
+	})
 }
 
 func TestGetV5ElitePositionRatio(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("no contract code", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5ElitePositionRatio(ctx, btcusdtPair, "5min")
-		require.NoError(t, err, "GetV5ElitePositionRatio live request must succeed")
-		require.NotNil(t, response, "live position ratio response must decode")
+		_, err := e.GetV5ElitePositionRatio(t.Context(), currency.EMPTYPAIR, "5min")
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5ElitePositionRatio must require a contract code")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/elite_position_ratio", `{"code":200,"data":[{"contract_code":"BTC-USDT","sell_ratio":"0.4"}]}`, nil)
-	resp, err := h.GetV5ElitePositionRatio(t.Context(), btcusdtPair, "5min")
-	require.NoError(t, err, "GetV5ElitePositionRatio must not error")
-	require.Len(t, resp.Ratios, 1, "one ratio must decode")
-	assert.Equal(t, types.Number(0.4), resp.Ratios[0].SellRatio, "sell ratio should decode")
+	t.Run("no period", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetV5ElitePositionRatio(t.Context(), btcusdtPair, "")
+		require.ErrorIs(t, err, errPeriodUnset, "GetV5ElitePositionRatio must require a period")
+	})
+	t.Run("contract", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5ElitePositionRatio(t.Context(), btcusdtPair, "5min")
+		require.NoError(t, err, "GetV5ElitePositionRatio must not error")
+		if mockTests {
+			exp := []V5EliteRatioResponse{
+				{
+					Timestamp:    types.Time(time.Unix(1795395900, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.464),
+					SellRatio:    types.Number(0.536),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396200, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.463),
+					SellRatio:    types.Number(0.537),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396500, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.465),
+					SellRatio:    types.Number(0.535),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795396800, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.464),
+					SellRatio:    types.Number(0.536),
+				},
+				{
+					Timestamp:    types.Time(time.Unix(1795397100, 0)),
+					ContractCode: "BTC-USDT",
+					BuyRatio:     types.Number(0.465),
+					SellRatio:    types.Number(0.535),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5ElitePositionRatio should decode the position ratios")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5ElitePositionRatio must return a ratio")
+		assert.Equal(t, "BTC-USDT", result[0].ContractCode, "GetV5ElitePositionRatio should return the requested contract")
+	})
 }
 
 func TestGetV5EstimatedSettlementPrice(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("contract", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5EstimatedSettlementPrice(ctx, currency.EMPTYPAIR)
-		require.NoError(t, err, "GetV5EstimatedSettlementPrice live request must succeed")
-		require.NotNil(t, response, "live estimated settlement response must decode")
+		result, err := e.GetV5EstimatedSettlementPrice(t.Context(), btcusdtPair)
+		require.NoError(t, err, "GetV5EstimatedSettlementPrice must not error")
+		if mockTests {
+			exp := []V5EstimatedSettlementPriceResponse{
+				{
+					ContractCode:             "BTC-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(61461.6),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5EstimatedSettlementPrice should decode the contract's estimate")
+			return
+		}
+		require.Len(t, result, 1, "GetV5EstimatedSettlementPrice must return the requested contract only")
+		assert.Equal(t, "BTC-USDT", result[0].ContractCode, "GetV5EstimatedSettlementPrice should return the requested contract")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/estimated_settlement_price", `{"code":200,"data":[{"contract_code":"BTC-USDT","estimated_settlement_price":"10"}]}`, nil)
-	resp, err := h.GetV5EstimatedSettlementPrice(t.Context(), currency.EMPTYPAIR)
-	require.NoError(t, err, "GetV5EstimatedSettlementPrice must not error")
-	require.Len(t, resp.SettlementPrices, 1, "one estimate must decode")
-	assert.Equal(t, types.Number(10), resp.SettlementPrices[0].EstimatedSettlementPrice, "settlement price should decode")
+	t.Run("every contract", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5EstimatedSettlementPrice(t.Context(), currency.EMPTYPAIR)
+		require.NoError(t, err, "GetV5EstimatedSettlementPrice must not error")
+		if mockTests {
+			exp := []V5EstimatedSettlementPriceResponse{
+				{
+					ContractCode:             "MDT-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(100.08),
+				},
+				{
+					ContractCode:             "SPOT-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(582.1),
+				},
+				{
+					ContractCode:             "TWLO-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(174.61),
+				},
+				{
+					ContractCode:             "ADI-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(355.8),
+				},
+				{
+					ContractCode:             "CVXSTOCK-USDT",
+					SettlementType:           "settlement",
+					EstimatedSettlementPrice: types.Number(208.66),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5EstimatedSettlementPrice should decode every contract's estimate")
+			return
+		}
+		assert.Greater(t, len(result), 1, "GetV5EstimatedSettlementPrice should return every contract")
+	})
 }
 
 func TestGetV5FundingRates(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("nil request", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5FundingRates(ctx, &V5FundingRatesRequest{ContractCodes: currency.Pairs{btcusdtPair}})
-		require.NoError(t, err, "GetV5FundingRates live request must succeed")
-		require.NotNil(t, response, "live funding rate response must decode")
+		_, err := e.GetV5FundingRates(t.Context(), nil)
+		require.ErrorIs(t, err, common.ErrNilPointer, "GetV5FundingRates must reject a nil request")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate", `{"code":200,"data":[{"contract_code":"BTC-USDT","funding_rate":"-0.0001","funding_time":"1782460800000","next_funding_time":"1782489600000","min_funding_rate":"-0.00375","max_funding_rate":"0.00375"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT,ETH-USDT", r.URL.Query().Get("contract_code"), "contract codes should be sent")
+	for _, tc := range []struct {
+		name  string
+		codes currency.Pairs
+	}{
+		{name: "no contracts"},
+		{name: "more contracts than the maximum", codes: make(currency.Pairs, 11)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{ContractCodes: tc.codes})
+			require.ErrorIs(t, err, errContractCodeLimitExceeded, "GetV5FundingRates must take between 1 and 10 contracts")
+		})
+	}
+	t.Run("empty contract code", func(t *testing.T) {
+		t.Parallel()
+		_, err := e.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{ContractCodes: currency.Pairs{btcusdtPair, currency.EMPTYPAIR}})
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5FundingRates must reject an empty contract code")
 	})
-	_, err := h.GetV5FundingRates(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "GetV5FundingRates must reject a nil request")
-	_, err = h.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{})
-	require.ErrorIs(t, err, errContractCodeLimitExceeded, "GetV5FundingRates must require contract codes")
-	tooMany := make(currency.Pairs, 11)
-	_, err = h.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{ContractCodes: tooMany})
-	require.ErrorIs(t, err, errContractCodeLimitExceeded, "GetV5FundingRates must enforce the documented contract limit")
-	resp, err := h.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{
-		ContractCodes: currency.Pairs{btcusdtPair, currency.NewPair(currency.ETH, currency.USDT)},
+	t.Run("contracts", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5FundingRates(t.Context(), &V5FundingRatesRequest{ContractCodes: currency.Pairs{btcusdtPair, ethusdtPair}})
+		require.NoError(t, err, "GetV5FundingRates must not error")
+		if mockTests {
+			exp := []V5FundingRateResponse{
+				{
+					ContractCode:       "BTC-USDT",
+					FundingRate:        types.Number(0.00009382113025727),
+					FundingTime:        types.Time(time.Unix(1795420800, 0)),
+					NextFundingTime:    types.Time(time.Unix(1795449600, 0)),
+					MinimumFundingRate: types.Number(-0.003),
+					MaximumFundingRate: types.Number(0.003),
+				},
+				{
+					ContractCode:       "ETH-USDT",
+					FundingRate:        types.Number(0.0000184545700872),
+					FundingTime:        types.Time(time.Unix(1795420800, 0)),
+					NextFundingTime:    types.Time(time.Unix(1795449600, 0)),
+					MinimumFundingRate: types.Number(-0.003),
+					MaximumFundingRate: types.Number(0.003),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5FundingRates should decode the contracts' funding rates")
+			return
+		}
+		require.Len(t, result, 2, "GetV5FundingRates must return the requested contracts")
+		assert.True(t, result[0].NextFundingTime.Time().After(result[0].FundingTime.Time()), "GetV5FundingRates should return the next funding time after the current one")
 	})
-	require.NoError(t, err, "GetV5FundingRates must not error")
-	require.Len(t, resp.FundingRates, 1, "one funding rate must decode")
-	assert.Equal(t, types.Number(-0.0001), resp.FundingRates[0].FundingRate, "funding rate should decode")
-	assert.Equal(t, types.Number(0.00375), resp.FundingRates[0].MaximumRate, "maximum funding rate should decode")
-	assert.False(t, resp.FundingRates[0].NextFundingTime.Time().IsZero(), "next funding time should decode")
 }
 
 func TestGetV5FundingRateHistory(t *testing.T) {
 	t.Parallel()
-	t.Run("documented response fields", func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *V5FundingRateHistoryRequest
+		err  error
+	}{
+		{name: "nil request", err: common.ErrNilPointer},
+		{name: "no contract code", req: &V5FundingRateHistoryRequest{Limit: 10}, err: currency.ErrCurrencyPairEmpty},
+		{name: "limit above the maximum", req: &V5FundingRateHistoryRequest{ContractCode: btcusdtPair, Limit: 101}, err: errLimitAboveMaximum},
+		{name: "start after end", req: &V5FundingRateHistoryRequest{ContractCode: btcusdtPair, StartTime: time.UnixMilli(2), EndTime: time.UnixMilli(1)}, err: common.ErrStartAfterEnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.GetV5FundingRateHistory(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "GetV5FundingRateHistory must reject an invalid request")
+		})
+	}
+	t.Run("contract", func(t *testing.T) {
 		t.Parallel()
-		h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[{"id":"9566","contract_code":"BTC-USDT","funding_rate":"-0.00375","funding_time":"1721887200000","funding_fee_type":"normal"}]}`, nil)
-		response, err := h.GetV5FundingRateHistory(t.Context(), &V5FundingRateHistoryRequest{ContractCode: "BTC-USDT"})
-		require.NoError(t, err, "documented response must decode")
-		require.NotNil(t, response, "documented response must be returned")
-		require.Len(t, response.FundingRates, 1, "funding history must retain the rate")
-		assert.Equal(t, "normal", response.FundingRates[0].FundingFeeType, "funding fee type should be retained")
-		assert.Equal(t, types.Number(-0.00375), response.FundingRates[0].FundingRate, "funding rate should retain its sign")
+		result, err := e.GetV5FundingRateHistory(t.Context(), &V5FundingRateHistoryRequest{ContractCode: btcusdtPair, Limit: 10})
+		require.NoError(t, err, "GetV5FundingRateHistory must not error")
+		if mockTests {
+			exp := []V5FundingRateHistoryResponse{
+				{
+					ID:             "15956",
+					ContractCode:   "BTC-USDT",
+					FundingRate:    types.Number(0.000058996903193694),
+					FundingTime:    types.Time(time.Unix(1795392000, 0)),
+					FundingFeeType: "normal",
+				},
+				{
+					ID:             "15954",
+					ContractCode:   "BTC-USDT",
+					FundingRate:    types.Number(0.000028041759300971),
+					FundingTime:    types.Time(time.Unix(1795363200, 0)),
+					FundingFeeType: "normal",
+				},
+				{
+					ID:             "15952",
+					ContractCode:   "BTC-USDT",
+					FundingRate:    types.Number(-0.000065270746578561),
+					FundingTime:    types.Time(time.Unix(1795334400, 0)),
+					FundingFeeType: "normal",
+				},
+				{
+					ID:             "15950",
+					ContractCode:   "BTC-USDT",
+					FundingRate:    types.Number(-0.00007856144917864),
+					FundingTime:    types.Time(time.Unix(1795305600, 0)),
+					FundingFeeType: "normal",
+				},
+				{
+					ID:             "15947",
+					ContractCode:   "BTC-USDT",
+					FundingRate:    types.Number(-0.000064444502719097),
+					FundingTime:    types.Time(time.Unix(1795276800, 0)),
+					FundingFeeType: "normal",
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5FundingRateHistory should decode the contract's funding rates")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5FundingRateHistory must return a funding rate")
+		assert.Equal(t, "BTC-USDT", result[0].ContractCode, "GetV5FundingRateHistory should return the requested contract")
 	})
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5FundingRateHistory(ctx, &V5FundingRateHistoryRequest{ContractCode: "BTC-USDT", Limit: 10})
-		require.NoError(t, err, "GetV5FundingRateHistory live request must succeed")
-		require.NotNil(t, response, "live funding history response must decode")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/funding_rate_history", `{"code":200,"data":[{"id":"9566","contract_code":"BTC-USDT","funding_rate":"-0.00375","funding_time":"1721887200000"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "contract code should be sent")
-		assert.Equal(t, "10", r.URL.Query().Get("limit"), "limit should be sent")
-		assert.Equal(t, "next", r.URL.Query().Get("direct"), "direction should be sent")
-	})
-	_, err := h.GetV5FundingRateHistory(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "GetV5FundingRateHistory must reject a nil request")
-	resp, err := h.GetV5FundingRateHistory(t.Context(), &V5FundingRateHistoryRequest{
-		ContractCode: "BTC-USDT",
-		StartTime:    time.UnixMilli(1),
-		EndTime:      time.UnixMilli(2),
-		From:         "1",
-		Limit:        10,
-		Direction:    "next",
-	})
-	require.NoError(t, err, "GetV5FundingRateHistory must not error")
-	require.Len(t, resp.FundingRates, 1, "one historical funding rate must decode")
-	assert.Equal(t, "9566", resp.FundingRates[0].ID, "funding-rate ID should decode")
-	assert.Equal(t, types.Number(-0.00375), resp.FundingRates[0].FundingRate, "funding rate should decode")
 }
 
 func TestGetV5PriceLimits(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("contract", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5PriceLimits(ctx, btcusdtPair)
-		require.NoError(t, err, "GetV5PriceLimits live request must succeed")
-		require.NotNil(t, response, "live price limits response must decode")
+		result, err := e.GetV5PriceLimits(t.Context(), btcusdtPair)
+		require.NoError(t, err, "GetV5PriceLimits must not error")
+		if mockTests {
+			exp := []V5PriceLimitResponse{
+				{
+					ContractCode: "BTC-USDT",
+					HighLimit:    types.Number(64549.6),
+					LowLimit:     types.Number(58402.1),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5PriceLimits should decode the contract's price limits")
+			return
+		}
+		require.Len(t, result, 1, "GetV5PriceLimits must return the requested contract only")
+		assert.Greater(t, result[0].HighLimit.Float64(), result[0].LowLimit.Float64(), "GetV5PriceLimits should return a high limit above the low limit")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/price_limit", `{"code":200,"data":[{"contract_code":"BTC-USDT","high_limit":"88660.5","low_limit":"100"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "contract code should be sent")
+	t.Run("every contract", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5PriceLimits(t.Context(), currency.EMPTYPAIR)
+		require.NoError(t, err, "GetV5PriceLimits must not error")
+		if mockTests {
+			exp := []V5PriceLimitResponse{
+				{
+					ContractCode: "BTC-USDT",
+					HighLimit:    types.Number(64551.1),
+					LowLimit:     types.Number(58403.4),
+				},
+				{
+					ContractCode: "BTC-USDT-261127",
+					HighLimit:    types.Number(62715.2),
+					LowLimit:     types.Number(60255.8),
+				},
+				{
+					ContractCode: "BTC-USDT-261204",
+					HighLimit:    types.Number(62716.2),
+					LowLimit:     types.Number(60256.8),
+				},
+				{
+					ContractCode: "ETH-USDT-261127",
+					HighLimit:    types.Number(1767.78),
+					LowLimit:     types.Number(1698.46),
+				},
+				{
+					ContractCode: "ETH-USDT-261204",
+					HighLimit:    types.Number(1767.68),
+					LowLimit:     types.Number(1698.37),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5PriceLimits should decode every contract's price limits")
+			return
+		}
+		assert.Greater(t, len(result), 1, "GetV5PriceLimits should return every contract")
 	})
-	resp, err := h.GetV5PriceLimits(t.Context(), btcusdtPair)
-	require.NoError(t, err, "GetV5PriceLimits must not error")
-	require.Len(t, resp.PriceLimits, 1, "one price limit must decode")
-	assert.Equal(t, types.Number(88660.5), resp.PriceLimits[0].High, "high limit should decode")
-	assert.Equal(t, types.Number(100), resp.PriceLimits[0].Low, "low limit should decode")
 }
 
 func TestGetV5LiquidationOrders(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
-		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5LiquidationOrders(ctx, &V5LiquidationOrdersRequest{ContractCode: "BTC-USDT", Limit: 10})
-		require.NoError(t, err, "GetV5LiquidationOrders live request must succeed")
-		require.NotNil(t, response, "live liquidation orders response must decode")
-	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/liquidation_orders", `{"code":200,"data":[{"id":"1","volume":"2"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "contract code should be sent")
-		assert.Equal(t, "10", r.URL.Query().Get("limit"), "limit should be sent")
-	})
-	_, err := h.GetV5LiquidationOrders(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "GetV5LiquidationOrders must reject nil request")
-	resp, err := h.GetV5LiquidationOrders(t.Context(), &V5LiquidationOrdersRequest{
-		ContractCode: "BTC-USDT",
-		Pair:         "BTC-USDT",
-		StartTime:    time.UnixMilli(1),
-		EndTime:      time.UnixMilli(2),
-		Direction:    "next",
-		From:         "1",
-		Limit:        10,
-	})
-	require.NoError(t, err, "GetV5LiquidationOrders must not error")
-	require.Len(t, resp.LiquidationOrders, 1, "one liquidation must decode")
-	assert.Equal(t, types.Number(2), resp.LiquidationOrders[0].Volume, "volume should decode")
+	for _, tc := range []struct {
+		name string
+		req  *V5LiquidationOrdersRequest
+		err  error
+	}{
+		{name: "nil request", err: common.ErrNilPointer},
+		{name: "no contract code or pair", req: &V5LiquidationOrdersRequest{Limit: 10}, err: errContractCodeOrPairUnset},
+		{name: "limit above the maximum", req: &V5LiquidationOrdersRequest{ContractCode: btcusdtPair, Limit: 101}, err: errLimitAboveMaximum},
+		{name: "start after end", req: &V5LiquidationOrdersRequest{Pair: btcusdtPair, StartTime: time.UnixMilli(2), EndTime: time.UnixMilli(1)}, err: common.ErrStartAfterEnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.GetV5LiquidationOrders(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "GetV5LiquidationOrders must reject an invalid request")
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		req  *V5LiquidationOrdersRequest
+	}{
+		{name: "contract", req: &V5LiquidationOrdersRequest{ContractCode: btcusdtPair, Limit: 10}},
+		{name: "pair", req: &V5LiquidationOrdersRequest{Pair: btcusdtPair, Limit: 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			result, err := e.GetV5LiquidationOrders(t.Context(), tc.req)
+			require.NoErrorf(t, err, "GetV5LiquidationOrders must not error for a %s", tc.name)
+			if mockTests {
+				exp := []V5LiquidationOrderResponse{
+					{
+						ID:              "187231485841",
+						ContractCode:    "BTC-USDT",
+						LiquidationTime: types.Time(time.UnixMilli(1795398449451)),
+						Side:            "sell",
+						PositionSide:    "long",
+						Volume:          types.Number(16),
+						Amount:          types.Number(16),
+						BankruptPrice:   types.Number(60730.7),
+						TradeTurnover:   types.Number(971.6912),
+					},
+					{
+						ID:              "125879072803",
+						ContractCode:    "BTC-USDT",
+						LiquidationTime: types.Time(time.UnixMilli(1795401717493)),
+						Side:            "sell",
+						PositionSide:    "long",
+						Volume:          types.Number(1050),
+						Amount:          types.Number(1050),
+						BankruptPrice:   types.Number(60419.9),
+						TradeTurnover:   types.Number(63440.895),
+					},
+					{
+						ID:              "125235206943",
+						ContractCode:    "BTC-USDT",
+						LiquidationTime: types.Time(time.UnixMilli(1795401717425)),
+						Side:            "sell",
+						PositionSide:    "long",
+						Volume:          types.Number(59),
+						Amount:          types.Number(59),
+						BankruptPrice:   types.Number(60413.5),
+						TradeTurnover:   types.Number(3564.3965),
+					},
+					{
+						ID:              "125235199520",
+						ContractCode:    "BTC-USDT",
+						LiquidationTime: types.Time(time.UnixMilli(1795401713461)),
+						Side:            "sell",
+						PositionSide:    "both",
+						Volume:          types.Number(8),
+						Amount:          types.Number(8),
+						BankruptPrice:   types.Number(60429.6),
+						TradeTurnover:   types.Number(483.4368),
+					},
+					{
+						ID:              "124914767709",
+						ContractCode:    "BTC-USDT",
+						LiquidationTime: types.Time(time.UnixMilli(1795401717496)),
+						Side:            "buy",
+						PositionSide:    "long",
+						Volume:          types.Number(1050),
+						Amount:          types.Number(1050),
+						BankruptPrice:   types.Number(60419.9),
+						TradeTurnover:   types.Number(63440.895),
+					},
+				}
+				assert.Equalf(t, exp, result, "GetV5LiquidationOrders should decode the %s's liquidation orders", tc.name)
+				return
+			}
+			for i := range result {
+				assert.Equalf(t, "BTC-USDT", result[i].ContractCode, "GetV5LiquidationOrders should return the requested %s's orders", tc.name)
+			}
+		})
+	}
 }
 
 func TestGetV5MarketRiskLimit(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("no contract code", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5MarketRiskLimit(ctx, btcusdtPair, "cross", "1")
-		require.NoError(t, err, "GetV5MarketRiskLimit live request must succeed")
-		require.NotNil(t, response, "live risk limits response must decode")
+		_, err := e.GetV5MarketRiskLimit(t.Context(), currency.EMPTYPAIR, "cross", 1)
+		require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetV5MarketRiskLimit must require a contract code")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/risk/limit", `{"code":200,"data":[{"contract_code":"BTC-USDT","max_lever":"20"}]}`, nil)
-	resp, err := h.GetV5MarketRiskLimit(t.Context(), btcusdtPair, "cross", "1")
-	require.NoError(t, err, "GetV5MarketRiskLimit must not error")
-	require.Len(t, resp.RiskLimits, 1, "one risk limit must decode")
-	assert.Equal(t, types.Number(20), resp.RiskLimits[0].MaximumLeverage, "maximum leverage should decode")
+	t.Run("one tier", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5MarketRiskLimit(t.Context(), btcusdtPair, "cross", 1)
+		require.NoError(t, err, "GetV5MarketRiskLimit must not error")
+		if mockTests {
+			exp := []V5MarketRiskLimitResponse{
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  1,
+					MaximumLeverage:       types.Number(200),
+					MaintenanceMarginRate: types.Number(0.0028),
+					MaximumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  2,
+					MaximumLeverage:       types.Number(175),
+					MaintenanceMarginRate: types.Number(0.003),
+					MaximumVolume:         types.Number(450000),
+					MinimumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  3,
+					MaximumLeverage:       types.Number(150),
+					MaintenanceMarginRate: types.Number(0.0035),
+					MaximumVolume:         types.Number(500000),
+					MinimumVolume:         types.Number(450000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  4,
+					MaximumLeverage:       types.Number(125),
+					MaintenanceMarginRate: types.Number(0.004),
+					MaximumVolume:         types.Number(600000),
+					MinimumVolume:         types.Number(500000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  5,
+					MaximumLeverage:       types.Number(100),
+					MaintenanceMarginRate: types.Number(0.0055),
+					MaximumVolume:         types.Number(3600000),
+					MinimumVolume:         types.Number(600000),
+					VolumeUnit:            "usdt",
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5MarketRiskLimit should decode the contract's first tier")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5MarketRiskLimit must return a tier")
+		assert.Equal(t, uint64(1), result[0].Tier, "GetV5MarketRiskLimit should return the requested tier")
+	})
+	t.Run("every tier", func(t *testing.T) {
+		t.Parallel()
+		result, err := e.GetV5MarketRiskLimit(t.Context(), btcusdtPair, "", 0)
+		require.NoError(t, err, "GetV5MarketRiskLimit must not error")
+		if mockTests {
+			exp := []V5MarketRiskLimitResponse{
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  1,
+					MaximumLeverage:       types.Number(200),
+					MaintenanceMarginRate: types.Number(0.0028),
+					MaximumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  2,
+					MaximumLeverage:       types.Number(175),
+					MaintenanceMarginRate: types.Number(0.003),
+					MaximumVolume:         types.Number(450000),
+					MinimumVolume:         types.Number(400000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  3,
+					MaximumLeverage:       types.Number(150),
+					MaintenanceMarginRate: types.Number(0.0035),
+					MaximumVolume:         types.Number(500000),
+					MinimumVolume:         types.Number(450000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  4,
+					MaximumLeverage:       types.Number(125),
+					MaintenanceMarginRate: types.Number(0.004),
+					MaximumVolume:         types.Number(600000),
+					MinimumVolume:         types.Number(500000),
+					VolumeUnit:            "usdt",
+				},
+				{
+					ContractCode:          "BTC-USDT",
+					MarginMode:            "cross",
+					Tier:                  5,
+					MaximumLeverage:       types.Number(100),
+					MaintenanceMarginRate: types.Number(0.0055),
+					MaximumVolume:         types.Number(3600000),
+					MinimumVolume:         types.Number(600000),
+					VolumeUnit:            "usdt",
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5MarketRiskLimit should decode the contract's tiers")
+			return
+		}
+		assert.Greater(t, len(result), 1, "GetV5MarketRiskLimit should return every tier")
+	})
 }
 
 func TestGetV5SettlementHistory(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *V5SettlementHistoryRequest
+		err  error
+	}{
+		{name: "nil request", err: common.ErrNilPointer},
+		{name: "no contract code", req: &V5SettlementHistoryRequest{Limit: 10}, err: currency.ErrCurrencyPairEmpty},
+		{name: "limit above the maximum", req: &V5SettlementHistoryRequest{ContractCode: btcusdtPair, Limit: 101}, err: errLimitAboveMaximum},
+		{name: "start after end", req: &V5SettlementHistoryRequest{ContractCode: btcusdtPair, StartTime: time.UnixMilli(2), EndTime: time.UnixMilli(1)}, err: common.ErrStartAfterEnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := e.GetV5SettlementHistory(t.Context(), tc.req)
+			require.ErrorIs(t, err, tc.err, "GetV5SettlementHistory must reject an invalid request")
+		})
+	}
+	t.Run("contract", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5SettlementHistory(ctx, &V5SettlementHistoryRequest{ContractCode: "BTC-USDT", Limit: 10})
-		require.NoError(t, err, "GetV5SettlementHistory live request must succeed")
-		require.NotNil(t, response, "live settlement history response must decode")
+		result, err := e.GetV5SettlementHistory(t.Context(), &V5SettlementHistoryRequest{ContractCode: btcusdtPair, Limit: 10})
+		require.NoError(t, err, "GetV5SettlementHistory must not error")
+		if mockTests {
+			exp := []V5SettlementHistoryResponse{
+				{
+					ID:              "15956",
+					ContractCode:    "BTC-USDT",
+					SettlementTime:  types.Time(time.Unix(1795392000, 0)),
+					SettlementPrice: types.Number(61252.2),
+				},
+				{
+					ID:              "15954",
+					ContractCode:    "BTC-USDT",
+					SettlementTime:  types.Time(time.Unix(1795363200, 0)),
+					SettlementPrice: types.Number(60866.9),
+				},
+				{
+					ID:              "15952",
+					ContractCode:    "BTC-USDT",
+					SettlementTime:  types.Time(time.Unix(1795334400, 0)),
+					SettlementPrice: types.Number(59146.2),
+				},
+				{
+					ID:              "15950",
+					ContractCode:    "BTC-USDT",
+					SettlementTime:  types.Time(time.Unix(1795305600, 0)),
+					SettlementPrice: types.Number(60178.9),
+				},
+				{
+					ID:              "15947",
+					ContractCode:    "BTC-USDT",
+					SettlementTime:  types.Time(time.Unix(1795276800, 0)),
+					SettlementPrice: types.Number(59897.9),
+				},
+			}
+			assert.Equal(t, exp, result, "GetV5SettlementHistory should decode the contract's settlements")
+			return
+		}
+		require.NotEmpty(t, result, "GetV5SettlementHistory must return a settlement")
+		assert.Positive(t, result[0].SettlementPrice.Float64(), "GetV5SettlementHistory should return a settlement price")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/settlement_history", `{"code":200,"data":[{"id":"1","settlement_price":"10"}]}`, func(r *http.Request) {
-		assert.Equal(t, "BTC-USDT", r.URL.Query().Get("contract_code"), "contract code should be sent")
-	})
-	_, err := h.GetV5SettlementHistory(t.Context(), nil)
-	require.ErrorIs(t, err, common.ErrNilPointer, "GetV5SettlementHistory must reject nil request")
-	resp, err := h.GetV5SettlementHistory(t.Context(), &V5SettlementHistoryRequest{
-		ContractCode: "BTC-USDT",
-		StartTime:    time.UnixMilli(1),
-		EndTime:      time.UnixMilli(2),
-		Direction:    "next",
-		From:         "1",
-		Limit:        10,
-	})
-	require.NoError(t, err, "GetV5SettlementHistory must not error")
-	require.Len(t, resp.Settlements, 1, "one settlement must decode")
-	assert.Equal(t, types.Number(10), resp.Settlements[0].SettlementPrice, "settlement price should decode")
 }
 
-func TestGetV5OpenInterest(t *testing.T) {
+func TestV5HistoryParams(t *testing.T) {
 	t.Parallel()
-	t.Run("live", func(t *testing.T) {
+	t.Run("every parameter", func(t *testing.T) {
 		t.Parallel()
-		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{public: true})
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		response, err := h.GetV5OpenInterest(ctx, btcusdtPair)
-		require.NoError(t, err, "GetV5OpenInterest live request must succeed")
-		require.NotNil(t, response, "live open interest response must decode")
-		assert.Equal(t, "BTC-USDT", response.OpenInterest.ContractCode, "open interest should belong to the requested contract")
+		params, err := v5HistoryParams(time.UnixMilli(1700000000000), time.UnixMilli(1700000060000), "15956", v5HistoryLimit, "next")
+		require.NoError(t, err, "v5HistoryParams must not error")
+		exp := "direct=next&end_time=1700000060000&from=15956&limit=100&start_time=1700000000000"
+		assert.Equal(t, exp, params.Encode(), "v5HistoryParams should send every parameter set")
 	})
-	h := newHTTPTestExchange(t, exchange.RestUSDTMargined, http.MethodGet, "/v5/market/open_interest", `{"code":200,"success":true,"data":{"contract_code":"BTC-USDT"}}`, nil)
-	resp, err := h.GetV5OpenInterest(t.Context(), btcusdtPair)
-	require.NoError(t, err, "GetV5OpenInterest must not error")
-	require.NotNil(t, resp, "decoded open interest must be returned")
-	assert.Equal(t, "BTC-USDT", resp.OpenInterest.ContractCode, "contract code should decode")
+	t.Run("no parameters", func(t *testing.T) {
+		t.Parallel()
+		params, err := v5HistoryParams(time.Time{}, time.Time{}, "", 0, "")
+		require.NoError(t, err, "v5HistoryParams must not error")
+		assert.Empty(t, params, "v5HistoryParams should send no parameters unset")
+	})
+	t.Run("equal window bounds", func(t *testing.T) {
+		t.Parallel()
+		_, err := v5HistoryParams(time.UnixMilli(1), time.UnixMilli(1), "", 0, "")
+		assert.NoError(t, err, "v5HistoryParams should accept a window starting and ending together")
+	})
+	t.Run("limit above the maximum", func(t *testing.T) {
+		t.Parallel()
+		_, err := v5HistoryParams(time.Time{}, time.Time{}, "", v5HistoryLimit+1, "")
+		assert.ErrorIs(t, err, errLimitAboveMaximum, "v5HistoryParams should reject a limit above the maximum")
+	})
+	t.Run("start after end", func(t *testing.T) {
+		t.Parallel()
+		_, err := v5HistoryParams(time.UnixMilli(2), time.UnixMilli(1), "", 0, "")
+		assert.ErrorIs(t, err, common.ErrStartAfterEnd, "v5HistoryParams should reject a window starting after it ends")
+	})
+}
+
+func TestFormatV5ContractCode(t *testing.T) {
+	t.Parallel()
+	_, err := e.formatV5ContractCode(currency.EMPTYPAIR)
+	require.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "formatV5ContractCode must reject an empty contract code")
+	code, err := e.formatV5ContractCode(currency.NewBTCUSDT())
+	require.NoError(t, err, "formatV5ContractCode must not error")
+	assert.Equal(t, "BTC-USDT", code, "formatV5ContractCode should format the contract code as HTX expects")
 }

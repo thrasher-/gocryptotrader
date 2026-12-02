@@ -1,11 +1,8 @@
 package htx
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,747 +11,709 @@ import (
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/common"
-	"github.com/thrasher-corp/gocryptotrader/common/crypto"
 	"github.com/thrasher-corp/gocryptotrader/currency"
-	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 )
 
-const v3HistoryDirectionNext = "next"
+const (
+	// pageDirectionNext asks HTX's paged endpoints for records after the cursor, oldest first
+	pageDirectionNext = "next"
+	// futuresHistoryAll selects every trade type, and every order rather than finished ones only, in a history request
+	futuresHistoryAll = "all"
+	// futuresHistoryWindowMaximum is the longest window HTX's V3 delivery history endpoints search
+	futuresHistoryWindowMaximum = 48 * time.Hour
+	// futuresMarketHistoryMaximum is the most candles or trades a delivery market history request returns
+	futuresMarketHistoryMaximum = 2000
+	// deliveryAliasRefreshInterval bounds how often a delivered contract that HTX still lists under its alias is
+	// fetched again while HTX rolls its contracts over
+	deliveryAliasRefreshInterval = time.Minute
+)
 
-// FuturesGetContractInfo gets contract info for futures
-func (e *Exchange) FuturesGetContractInfo(ctx context.Context, symbol, contractType string, code currency.Pair) (*FuturesContractInfoResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
+// tradableDeliveryContractStatuses are the statuses of delivery contracts that trade: listed, and settling or settled
+// as HTX settles every contract daily
+var tradableDeliveryContractStatuses = []uint64{1, 5, 7}
+
+// aliasContract is the dated contract a delivery alias stands for
+type aliasContract struct {
+	expiry   currency.Code
+	delivery time.Time
+}
+
+// FuturesGetContractInfo gets delivery contracts' size, price tick and lifecycle; symbol, contractType and code each
+// narrow the contracts returned when set
+func (e *Exchange) FuturesGetContractInfo(ctx context.Context, symbol currency.Code, contractType string, code currency.Pair) ([]FuturesContractInfoResponse, error) {
+	params, err := e.futuresContractParams(symbol, contractType, code)
+	if err != nil {
+		return nil, err
 	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		params.Set("contract_type", t)
+	var resp DataResponse[[]FuturesContractInfoResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_contract_info", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesIndexPriceInfo gets the index price of an underlying, or of every underlying when symbol is empty
+func (e *Exchange) FuturesIndexPriceInfo(ctx context.Context, symbol currency.Code) ([]FuturesIndexPriceResponse, error) {
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesIndexPriceResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_index", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesContractPriceLimitations gets the highest buy and lowest sell prices delivery contracts allow; symbol,
+// contractType and code each narrow the contracts returned when set
+func (e *Exchange) FuturesContractPriceLimitations(ctx context.Context, symbol currency.Code, contractType string, code currency.Pair) ([]FuturesPriceLimitResponse, error) {
+	params, err := e.futuresContractParams(symbol, contractType, code)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesPriceLimitResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_price_limit", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesContractOpenInterest gets delivery contracts' open interest; symbol, contractType and code each narrow the
+// contracts returned when set, and code may be an alias such as BTC-CW
+func (e *Exchange) FuturesContractOpenInterest(ctx context.Context, symbol currency.Code, contractType string, code currency.Pair) ([]FuturesOpenInterestResponse, error) {
+	params, err := e.futuresContractParams(symbol, contractType, currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
 	}
 	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.Futures)
+		if code, err = e.resolveDeliveryAlias(ctx, code); err != nil {
+			return nil, err
+		}
+		codeValue, err := e.formatFuturesPair(code)
 		if err != nil {
 			return nil, err
 		}
 		params.Set("contract_code", codeValue)
 	}
-	path := common.EncodeURLValues("/api/v1/contract_contract_info", params)
-	resp := new(FuturesContractInfoResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp DataResponse[[]FuturesOpenInterestResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_open_interest", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesIndexPriceInfo gets index price info for a futures contract
-func (e *Exchange) FuturesIndexPriceInfo(ctx context.Context, symbol currency.Code) (*FuturesContractIndexPriceInfoResponse, error) {
-	params := url.Values{}
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("symbol", codeValue)
-	}
-	path := common.EncodeURLValues("/api/v1/contract_index", params)
-	resp := new(FuturesContractIndexPriceInfoResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesContractPriceLimitations gets price limits for a futures contract
-func (e *Exchange) FuturesContractPriceLimitations(ctx context.Context, symbol, contractType string, code currency.Pair) (*FuturesContractIndexPriceInfoResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		params.Set("contract_type", t)
-	}
-	if !code.IsEmpty() {
-		codeValue, err := e.FormatSymbol(code, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("contract_code", codeValue)
-	}
-	path := common.EncodeURLValues("/api/v1/contract_price_limit", params)
-	resp := new(FuturesContractIndexPriceInfoResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesContractOpenInterest gets open interest data for futures contracts
-func (e *Exchange) FuturesContractOpenInterest(ctx context.Context, symbol, contractType string, code currency.Pair) (*FuturesContractOpenInterestResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		params.Set("contract_type", t)
-	}
-	if !code.IsEmpty() {
-		codeValue, err := e.formatFuturesPair(code, true)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("contract_code", codeValue)
-	}
-	path := common.EncodeURLValues("/api/v1/contract_open_interest", params)
-	resp := new(FuturesContractOpenInterestResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesGetEstimatedDeliveryPrice gets estimated delivery price info for futures
+// FuturesGetEstimatedDeliveryPrice gets an underlying's estimated delivery price
 func (e *Exchange) FuturesGetEstimatedDeliveryPrice(ctx context.Context, symbol currency.Code) (*FuturesEstimatedDeliveryPriceResponse, error) {
-	params := url.Values{}
-	codeValue, err := e.formatFuturesCode(symbol)
+	if symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
 	if err != nil {
 		return nil, err
 	}
-	params.Set("symbol", codeValue)
-	path := common.EncodeURLValues("/api/v1/contract_delivery_price", params)
-	resp := new(FuturesEstimatedDeliveryPriceResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp DataResponse[*FuturesEstimatedDeliveryPriceResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_delivery_price", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesGetMarketDepth gets market depth data for futures contracts
-func (e *Exchange) FuturesGetMarketDepth(ctx context.Context, symbol currency.Pair, dataType string) (*FuturesOrderbook, error) {
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesGetMarketDepth gets a delivery contract's order book; symbol is an alias such as BTC-CW or a contract code
+// such as BTC-261127, and dataType sets the depth and price aggregation, such as step0
+func (e *Exchange) FuturesGetMarketDepth(ctx context.Context, symbol currency.Pair, dataType string) (*FuturesMarketDepthResponse, error) {
+	symbolValue, err := e.formatFuturesPair(symbol)
 	if err != nil {
 		return nil, err
+	}
+	if dataType == "" {
+		return nil, errDepthTypeUnset
 	}
 	params := url.Values{}
 	params.Set("symbol", symbolValue)
 	params.Set("type", dataType)
-	path := common.EncodeURLValues("/market/depth", params)
-
-	tempData := new(FuturesMarketDepthResponse)
-	if err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, tempData); err != nil {
-		return nil, err
-	}
-
-	resp := FuturesOrderbook{
-		Symbol: symbolValue,
-		Bids:   make([]obItem, len(tempData.Tick.Bids)),
-		Asks:   make([]obItem, len(tempData.Tick.Asks)),
-	}
-	for x := range tempData.Tick.Asks {
-		resp.Asks[x] = obItem{
-			Price:    tempData.Tick.Asks[x][0],
-			Quantity: tempData.Tick.Asks[x][1],
-		}
-	}
-	for y := range tempData.Tick.Bids {
-		resp.Bids[y] = obItem{
-			Price:    tempData.Tick.Bids[y][0],
-			Quantity: tempData.Tick.Bids[y][1],
-		}
-	}
-	return &resp, nil
+	var resp TickResponse[*FuturesMarketDepthResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/market/depth", params), &resp)
+	return resp.Tick, err
 }
 
-// FuturesGetKline gets kline data for futures
-func (e *Exchange) FuturesGetKline(ctx context.Context, symbol currency.Pair, period string, size uint64, startTime, endTime time.Time) (*FuturesKlineResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesGetKline gets a delivery contract's candles
+func (e *Exchange) FuturesGetKline(ctx context.Context, req *FuturesKlineRequest) ([]FuturesKlineResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	symbolValue, err := e.formatFuturesPair(req.Symbol)
 	if err != nil {
 		return nil, err
 	}
-	params.Set("symbol", symbolValue)
-	if !common.StringSliceCompareInsensitive(validFuturesPeriods, period) {
+	if !common.StringSliceCompareInsensitive(validFuturesPeriods, req.Period) {
 		return nil, common.ErrInvalidPeriod
 	}
-	params.Set("period", period)
-	if size > 0 {
-		params.Set("size", strconv.FormatUint(size, 10))
+	params := url.Values{}
+	params.Set("symbol", symbolValue)
+	params.Set("period", req.Period)
+	if req.Size != 0 {
+		params.Set("size", strconv.FormatUint(req.Size, 10))
 	}
-	if !startTime.IsZero() || !endTime.IsZero() {
-		if err := common.StartEndTimeCheck(startTime, endTime); err != nil {
+	if !req.StartTime.IsZero() || !req.EndTime.IsZero() {
+		if err := common.StartEndTimeCheck(req.StartTime, req.EndTime); err != nil {
 			return nil, err
 		}
-		params.Set("from", strconv.FormatInt(startTime.Unix(), 10))
-		params.Set("to", strconv.FormatInt(endTime.Unix(), 10))
+		params.Set("from", strconv.FormatInt(req.StartTime.Unix(), 10))
+		params.Set("to", strconv.FormatInt(req.EndTime.Unix(), 10))
 	}
-	path := common.EncodeURLValues("/market/history/kline", params)
-	resp := new(FuturesKlineResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp DataResponse[[]FuturesKlineResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/market/history/kline", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesGetMarketOverview gets market overview data for futures
+// FuturesGetMarketOverview gets a delivery contract's rolling 24 hour summary and its best bid and ask
 func (e *Exchange) FuturesGetMarketOverview(ctx context.Context, symbol currency.Pair) (*FuturesMarketOverviewResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+	symbolValue, err := e.formatFuturesPair(symbol)
 	if err != nil {
 		return nil, err
 	}
+	params := url.Values{}
 	params.Set("symbol", symbolValue)
-	path := common.EncodeURLValues("/market/detail/merged", params)
-	resp := new(FuturesMarketOverviewResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp TickResponse[*FuturesMarketOverviewResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/market/detail/merged", params), &resp)
+	return resp.Tick, err
 }
 
-// FuturesLastTrade gets last trade data for a futures contract
-func (e *Exchange) FuturesLastTrade(ctx context.Context, symbol currency.Pair) (*FuturesLastTradeResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesLastTrade gets a delivery contract's latest trades
+func (e *Exchange) FuturesLastTrade(ctx context.Context, symbol currency.Pair) (*FuturesTradeBatchResponse, error) {
+	symbolValue, err := e.formatFuturesPair(symbol)
 	if err != nil {
 		return nil, err
 	}
+	params := url.Values{}
 	params.Set("symbol", symbolValue)
-	path := common.EncodeURLValues("/market/trade", params)
-	resp := new(FuturesLastTradeResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp TickResponse[*FuturesTradeBatchResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/market/trade", params), &resp)
+	return resp.Tick, err
 }
 
-// FuturesRequestPublicBatchTrades gets public batch trades for a futures contract
-func (e *Exchange) FuturesRequestPublicBatchTrades(ctx context.Context, symbol currency.Pair, size uint64) (*FuturesBatchTradesForContractResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesRequestPublicBatchTrades gets a delivery contract's recent trades, between 1 and 2000 of them
+func (e *Exchange) FuturesRequestPublicBatchTrades(ctx context.Context, symbol currency.Pair, size uint64) ([]FuturesTradeBatchResponse, error) {
+	symbolValue, err := e.formatFuturesPair(symbol)
 	if err != nil {
 		return nil, err
 	}
+	if size == 0 || size > futuresMarketHistoryMaximum {
+		return nil, fmt.Errorf("%w: %d is not between 1 and %d", errInvalidSize, size, futuresMarketHistoryMaximum)
+	}
+	params := url.Values{}
 	params.Set("symbol", symbolValue)
-	if size > 0 {
-		params.Set("size", strconv.FormatUint(size, 10))
-	}
-	path := common.EncodeURLValues("/market/history/trade", params)
-	resp := new(FuturesBatchTradesForContractResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesQueryTieredAdjustmentFactor gets tiered adjustment factor for futures contracts
-func (e *Exchange) FuturesQueryTieredAdjustmentFactor(ctx context.Context, symbol currency.Code) (*FuturesTieredAdjustmentFactorInfoResponse, error) {
-	params := url.Values{}
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("symbol", codeValue)
-	}
-	path := common.EncodeURLValues("/api/v1/contract_adjustfactor", params)
-	resp := new(FuturesTieredAdjustmentFactorInfoResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesQueryHisOpenInterest gets open interest for futures contract
-func (e *Exchange) FuturesQueryHisOpenInterest(ctx context.Context, symbol, contractType, period, amountType string, size uint64) (*FuturesOpenInterestResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
-	contractType = strings.ToLower(contractType)
-	if _, ok := contractExpiryNames[contractType]; !ok {
-		return nil, fmt.Errorf("%w: %v", errInvalidContractType, contractType)
-	}
-	params.Set("contract_type", contractType)
-	if !common.StringSliceCompareInsensitive(validPeriods, period) {
-		return nil, common.ErrInvalidPeriod
-	}
-	params.Set("period", period)
-	if size == 0 || size > 200 {
-		return nil, errInvalidSize
-	}
 	params.Set("size", strconv.FormatUint(size, 10))
-	validAmount, ok := validAmountType[amountType]
-	if !ok {
-		return nil, errInvalidAmountType
-	}
-	params.Set("amount_type", strconv.FormatUint(validAmount, 10))
-	path := common.EncodeURLValues("/api/v1/contract_his_open_interest", params)
-	resp := new(FuturesOpenInterestResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp DataResponse[[]FuturesTradeBatchResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/market/history/trade", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesQuerySystemStatus gets system status data
-func (e *Exchange) FuturesQuerySystemStatus(ctx context.Context, symbol currency.Code) (*FuturesContractOpenInterestResponse, error) {
-	params := url.Values{}
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		params.Set("symbol", codeValue)
-	}
-	path := common.EncodeURLValues("/api/v1/contract_api_state", params)
-	resp := new(FuturesContractOpenInterestResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesQueryTopAccountsRatio gets top accounts' ratio
-func (e *Exchange) FuturesQueryTopAccountsRatio(ctx context.Context, symbol, period string) (*FuturesTopAccountsLongShortRatioResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
-	if !common.StringSliceCompareInsensitive(validPeriods, period) {
-		return nil, common.ErrInvalidPeriod
-	}
-	params.Set("period", period)
-	path := common.EncodeURLValues("/api/v1/contract_elite_account_ratio", params)
-	resp := new(FuturesTopAccountsLongShortRatioResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesQueryTopPositionsRatio gets top positions' long/short ratio for futures
-func (e *Exchange) FuturesQueryTopPositionsRatio(ctx context.Context, symbol, period string) (*FuturesTopPositionsLongShortRatioResponse, error) {
-	params := url.Values{}
-	if symbol != "" {
-		params.Set("symbol", symbol)
-	}
-	if !common.StringSliceCompareInsensitive(validPeriods, period) {
-		return nil, common.ErrInvalidPeriod
-	}
-	params.Set("period", period)
-	path := common.EncodeURLValues("/api/v1/contract_elite_position_ratio", params)
-	resp := new(FuturesTopPositionsLongShortRatioResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesLiquidationOrders gets liquidation orders for futures contracts
-func (e *Exchange) FuturesLiquidationOrders(ctx context.Context, symbol currency.Code, tradeType string, startTime, endTime uint64, direction string, fromID uint64) (*SwapLiquidationOrdersResponse, error) {
-	tType, ok := validTradeTypes[tradeType]
-	if !ok {
-		return nil, errInvalidTradeType
-	}
-	params := url.Values{}
-	params.Set("symbol", symbol.String())
-	params.Set("trade_type", strconv.FormatUint(tType, 10))
-
-	if startTime != 0 {
-		params.Set("start_time", strconv.FormatUint(startTime, 10))
-	}
-	if endTime != 0 {
-		params.Set("end_time", strconv.FormatUint(endTime, 10))
-	}
-	if direction != "" {
-		params.Set("direct", direction)
-	}
-	if fromID != 0 {
-		params.Set("from_id", strconv.FormatUint(fromID, 10))
-	}
-	path := common.EncodeURLValues("/api/v3/contract_liquidation_orders", params)
-	resp := new(SwapLiquidationOrdersResponse)
-	err := e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
-}
-
-// FuturesIndexKline gets index kline data for futures contracts
-func (e *Exchange) FuturesIndexKline(ctx context.Context, symbol currency.Pair, period string, size uint64) (*FuturesIndexKlineResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesQueryTieredAdjustmentFactor gets the margin adjustment factors of an underlying, or of every underlying when
+// symbol is empty
+func (e *Exchange) FuturesQueryTieredAdjustmentFactor(ctx context.Context, symbol currency.Code) ([]FuturesTieredAdjustmentFactorResponse, error) {
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
 	if err != nil {
 		return nil, err
 	}
-	params.Set("symbol", symbolValue)
+	var resp DataResponse[[]FuturesTieredAdjustmentFactorResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_adjustfactor", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesQueryHisOpenInterest gets the historical open interest of an underlying's contract type
+func (e *Exchange) FuturesQueryHisOpenInterest(ctx context.Context, req *FuturesHistoricalOpenInterestRequest) (*FuturesHistoricalOpenInterestResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.Symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	if req.ContractType == "" {
+		return nil, fmt.Errorf("%w: contract type unset", errInvalidContractType)
+	}
+	params, err := e.futuresContractParams(req.Symbol, req.ContractType, currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
+	}
+	if !common.StringSliceCompareInsensitive(validPeriods, req.Period) {
+		return nil, common.ErrInvalidPeriod
+	}
+	if req.Size == 0 || req.Size > 200 {
+		return nil, fmt.Errorf("%w: %d is not between 1 and 200", errInvalidSize, req.Size)
+	}
+	amountType, ok := validAmountType[req.AmountType]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidAmountType, req.AmountType)
+	}
+	params.Set("period", req.Period)
+	params.Set("size", strconv.FormatUint(req.Size, 10))
+	params.Set("amount_type", strconv.FormatUint(amountType, 10))
+	var resp DataResponse[*FuturesHistoricalOpenInterestResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_his_open_interest", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesQuerySystemStatus gets the operations an underlying's delivery contracts allow, or every underlying's when
+// symbol is empty
+func (e *Exchange) FuturesQuerySystemStatus(ctx context.Context, symbol currency.Code) ([]FuturesSystemStatusResponse, error) {
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesSystemStatusResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_api_state", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesQueryTopAccountsRatio gets the long/short ratios of an underlying's elite trader accounts
+func (e *Exchange) FuturesQueryTopAccountsRatio(ctx context.Context, symbol currency.Code, period string) (*FuturesTopAccountsRatioResponse, error) {
+	params, err := e.futuresEliteRatioParams(symbol, period)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[*FuturesTopAccountsRatioResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_elite_account_ratio", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesQueryTopPositionsRatio gets the long/short ratios of an underlying's elite trader positions
+func (e *Exchange) FuturesQueryTopPositionsRatio(ctx context.Context, symbol currency.Code, period string) (*FuturesTopPositionsRatioResponse, error) {
+	params, err := e.futuresEliteRatioParams(symbol, period)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[*FuturesTopPositionsRatioResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v1/contract_elite_position_ratio", params), &resp)
+	return resp.Data, err
+}
+
+func (e *Exchange) futuresEliteRatioParams(symbol currency.Code, period string) (url.Values, error) {
+	if symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	if !common.StringSliceCompareInsensitive(validPeriods, period) {
+		return nil, common.ErrInvalidPeriod
+	}
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
+	}
+	params.Set("period", period)
+	return params, nil
+}
+
+// FuturesLiquidationOrders gets an underlying's delivery liquidation orders
+func (e *Exchange) FuturesLiquidationOrders(ctx context.Context, req *FuturesLiquidationOrdersRequest) ([]FuturesLiquidationOrderResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.Symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	tradeType, ok := validFuturesTradeType[req.TradeType]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidTradeType, req.TradeType)
+	}
+	if !req.StartTime.IsZero() && !req.EndTime.IsZero() && req.StartTime.After(req.EndTime) {
+		return nil, common.ErrStartAfterEnd
+	}
+	params, err := e.futuresContractParams(req.Symbol, "", currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
+	}
+	params.Set("trade_type", strconv.FormatUint(tradeType, 10))
+	if !req.StartTime.IsZero() {
+		params.Set("start_time", strconv.FormatInt(req.StartTime.UnixMilli(), 10))
+	}
+	if !req.EndTime.IsZero() {
+		params.Set("end_time", strconv.FormatInt(req.EndTime.UnixMilli(), 10))
+	}
+	if req.Direction != "" {
+		params.Set("direct", req.Direction)
+	}
+	if req.FromID != 0 {
+		params.Set("from_id", strconv.FormatUint(req.FromID, 10))
+	}
+	var resp DataResponse[[]FuturesLiquidationOrderResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/api/v3/contract_liquidation_orders", params), &resp)
+	return resp.Data, err
+}
+
+// FuturesIndexKline gets an index's candles; symbol is the index, such as BTC-USD, and size is between 1 and 2000
+func (e *Exchange) FuturesIndexKline(ctx context.Context, symbol currency.Pair, period string, size uint64) ([]FuturesKlineResponse, error) {
+	if symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyPairEmpty
+	}
 	if !common.StringSliceCompareInsensitive(validFuturesPeriods, period) {
 		return nil, common.ErrInvalidPeriod
 	}
-	params.Set("period", period)
-	if size == 0 || size > 2000 {
-		return nil, errInvalidSize
+	if size == 0 || size > futuresMarketHistoryMaximum {
+		return nil, fmt.Errorf("%w: %d is not between 1 and %d", errInvalidSize, size, futuresMarketHistoryMaximum)
 	}
+	params := url.Values{}
+	params.Set("symbol", symbol.Format(currency.PairFormat{Delimiter: currency.DashDelimiter, Uppercase: true}).String())
+	params.Set("period", period)
 	params.Set("size", strconv.FormatUint(size, 10))
-	path := common.EncodeURLValues("/index/market/history/index", params)
-	resp := new(FuturesIndexKlineResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	var resp DataResponse[[]FuturesKlineResponse]
+	err := e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/index/market/history/index", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesGetBasis gets basis data futures contracts
-func (e *Exchange) FuturesGetBasis(ctx context.Context, symbol currency.Pair, period, basisPriceType string, size uint64) (*FuturesBasisResponse, error) {
-	params := url.Values{}
-	symbolValue, err := e.formatFuturesPair(symbol, false)
+// FuturesGetBasis gets a delivery contract's basis for each period; basisPriceType sets the price the basis is taken
+// from, the open price when empty, and size is between 1 and 2000
+func (e *Exchange) FuturesGetBasis(ctx context.Context, symbol currency.Pair, period, basisPriceType string, size uint64) ([]FuturesBasisResponse, error) {
+	symbolValue, err := e.formatFuturesPair(symbol)
 	if err != nil {
 		return nil, err
 	}
-	params.Set("symbol", symbolValue)
 	if !common.StringSliceCompareInsensitive(validFuturesPeriods, period) {
 		return nil, common.ErrInvalidPeriod
 	}
+	if basisPriceType != "" && !common.StringSliceCompareInsensitive(validBasisPriceTypes, basisPriceType) {
+		return nil, fmt.Errorf("%w: %q", errInvalidBasisPriceType, basisPriceType)
+	}
+	if size == 0 || size > futuresMarketHistoryMaximum {
+		return nil, fmt.Errorf("%w: %d is not between 1 and %d", errInvalidSize, size, futuresMarketHistoryMaximum)
+	}
+	params := url.Values{}
+	params.Set("symbol", symbolValue)
 	params.Set("period", period)
 	if basisPriceType != "" {
-		if common.StringSliceCompareInsensitive(validBasisPriceTypes, basisPriceType) {
-			params.Set("basis_price_type", basisPriceType)
-		}
+		params.Set("basis_price_type", basisPriceType)
 	}
-	if size > 0 && size <= 2000 {
-		params.Set("size", strconv.FormatUint(size, 10))
-	}
-	path := common.EncodeURLValues("/index/market/history/basis", params)
-	resp := new(FuturesBasisResponse)
-	err = e.SendHTTPRequest(ctx, exchange.RestFutures, path, resp)
-	return resp, err
+	params.Set("size", strconv.FormatUint(size, 10))
+	var resp DataResponse[[]FuturesBasisResponse]
+	err = e.SendHTTPRequest(ctx, exchange.RestFutures, common.EncodeURLValues("/index/market/history/basis", params), &resp)
+	return resp.Data, err
 }
 
-// FuturesGetAccountInfo gets user info for futures account
-func (e *Exchange) FuturesGetAccountInfo(ctx context.Context, symbol currency.Code) (*FuturesUserAccountResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesUserAccountResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_account_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetPositionsInfo gets positions info for futures account
-func (e *Exchange) FuturesGetPositionsInfo(ctx context.Context, symbol currency.Code) (*FuturesUsersPositionsInfoResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesUsersPositionsInfoResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_position_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetAllSubAccountAssets gets assets info for all futures subaccounts
-func (e *Exchange) FuturesGetAllSubAccountAssets(ctx context.Context, symbol currency.Code) (*FuturesSubAccountAssetsInfoResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesSubAccountAssetsInfoResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_account_list", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetSingleSubAccountInfo gets assets info for a futures subaccount
-func (e *Exchange) FuturesGetSingleSubAccountInfo(ctx context.Context, symbol, subUID string) (*FuturesSingleSubAccountAssetsInfoResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	req["sub_uid"] = subUID
-	resp := new(FuturesSingleSubAccountAssetsInfoResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_account_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetSingleSubPositions gets positions info for a single sub account
-func (e *Exchange) FuturesGetSingleSubPositions(ctx context.Context, symbol, subUID string) (*FuturesSingleSubAccountPositionsInfoResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	req["sub_uid"] = subUID
-	resp := new(FuturesSingleSubAccountPositionsInfoResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_position_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetFinancialRecords gets financial records for futures
-func (e *Exchange) FuturesGetFinancialRecords(ctx context.Context, symbol, recordType string, lookbackDays, fromID, limit uint64) (*FuturesFinancialRecordsResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	if recordType != "" {
-		rType, ok := validFuturesRecordTypes[recordType]
-		if !ok {
-			return nil, errInvalidRecordType
-		}
-		req["type"] = rType
-	}
-	if err := addV3HistoryTimeRange(req, lookbackDays); err != nil {
+// FuturesGetAccountInfo gets the delivery account's balances, or its balance in symbol when set
+func (e *Exchange) FuturesGetAccountInfo(ctx context.Context, symbol currency.Code) ([]FuturesAccountInfoResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
 		return nil, err
 	}
-	if fromID != 0 {
-		req["from_id"] = fromID
-	}
-	if limit != 0 {
-		req["limit"] = limit
-	}
-	req["direct"] = v3HistoryDirectionNext
-	resp := new(FuturesFinancialRecordsResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_financial_record", nil, req, resp)
-	return resp, err
+	var resp DataResponse[[]FuturesAccountInfoResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_account_info", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesGetSettlementRecords gets settlement records for futures
-func (e *Exchange) FuturesGetSettlementRecords(ctx context.Context, symbol currency.Code, pageIndex, pageSize uint64, startTime, endTime time.Time) (*FuturesSettlementRecordsResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
+// FuturesGetPositionsInfo gets the delivery account's positions, or its positions in symbol when set
+func (e *Exchange) FuturesGetPositionsInfo(ctx context.Context, symbol currency.Code) ([]FuturesPositionResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
 	}
-	if pageSize != 0 {
-		req["page_size"] = pageSize
+	var resp DataResponse[[]FuturesPositionResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_position_info", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetAllSubAccountAssets gets every sub-account's delivery balances, or their balances in symbol when set
+func (e *Exchange) FuturesGetAllSubAccountAssets(ctx context.Context, symbol currency.Code) ([]FuturesSubAccountAssetsResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
 	}
-	if !startTime.IsZero() || !endTime.IsZero() {
-		if err := common.StartEndTimeCheck(startTime, endTime); err != nil {
+	var resp DataResponse[[]FuturesSubAccountAssetsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_account_list", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetSingleSubAccountInfo gets a sub-account's delivery balances, or its balance in symbol when set
+func (e *Exchange) FuturesGetSingleSubAccountInfo(ctx context.Context, symbol currency.Code, subUID uint64) ([]FuturesAccountInfoResponse, error) {
+	if subUID == 0 {
+		return nil, errSubAccountUIDUnset
+	}
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	body["sub_uid"] = subUID
+	var resp DataResponse[[]FuturesAccountInfoResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_account_info", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetSingleSubPositions gets a sub-account's delivery positions, or its positions in symbol when set
+func (e *Exchange) FuturesGetSingleSubPositions(ctx context.Context, symbol currency.Code, subUID uint64) ([]FuturesPositionResponse, error) {
+	if subUID == 0 {
+		return nil, errSubAccountUIDUnset
+	}
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	body["sub_uid"] = subUID
+	var resp DataResponse[[]FuturesPositionResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_sub_position_info", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetFinancialRecords gets an underlying's delivery financial records
+func (e *Exchange) FuturesGetFinancialRecords(ctx context.Context, req *FuturesFinancialRecordsRequest) ([]FuturesFinancialRecordResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	if req.RecordType != "" {
+		recordType, ok := validFuturesRecordTypes[req.RecordType]
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", errInvalidRecordType, req.RecordType)
+		}
+		body["type"] = recordType
+	}
+	if err := setFuturesHistoryWindow(body, req.StartTime, req.EndTime); err != nil {
+		return nil, err
+	}
+	setFuturesHistoryPaging(body, req.Direction, req.FromID, req.Limit)
+	var resp DataResponse[[]FuturesFinancialRecordResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_financial_record", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetSettlementRecords gets a page of an underlying's delivery settlements
+func (e *Exchange) FuturesGetSettlementRecords(ctx context.Context, req *FuturesSettlementRecordsRequest) (*FuturesSettlementRecordsResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	if !req.StartTime.IsZero() || !req.EndTime.IsZero() {
+		if err := common.StartEndTimeCheck(req.StartTime, req.EndTime); err != nil {
 			return nil, err
 		}
-		req["start_time"] = strconv.FormatInt(startTime.Unix()*1000, 10)
-		req["end_time"] = strconv.FormatInt(endTime.Unix()*1000, 10)
+		body["start_time"] = req.StartTime.UnixMilli()
+		body["end_time"] = req.EndTime.UnixMilli()
 	}
-	resp := new(FuturesSettlementRecordsResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_user_settlement_records", nil, req, resp)
-	return resp, err
+	setFuturesPage(body, req.PageIndex, req.PageSize)
+	var resp DataResponse[*FuturesSettlementRecordsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_user_settlement_records", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesGetOrderLimits gets order limits for futures contracts
-func (e *Exchange) FuturesGetOrderLimits(ctx context.Context, symbol, orderPriceType string) (*FuturesContractOrderLimitResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	if orderPriceType != "" {
-		if !common.StringSliceCompareInsensitive(validFuturesOrderPriceTypes, orderPriceType) {
-			return nil, errInvalidOrderPriceType
-		}
-		req["order_price_type"] = orderPriceType
-	}
-	resp := new(FuturesContractOrderLimitResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_limit", nil, req, resp)
-	return resp, err
-}
-
-// FuturesContractTradingFee gets futures contract trading fees
-func (e *Exchange) FuturesContractTradingFee(ctx context.Context, symbol currency.Code) (*FuturesContractTradingFeeResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesContractTradingFeeResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_fee", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetTransferLimits gets transfer limits for futures
-func (e *Exchange) FuturesGetTransferLimits(ctx context.Context, symbol currency.Code) (*FuturesTransferLimitResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesTransferLimitResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_transfer_limit", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetPositionLimits gets position limits for futures
-func (e *Exchange) FuturesGetPositionLimits(ctx context.Context, symbol currency.Code) (*FuturesPositionLimitResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesPositionLimitResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_position_limit", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetAssetsAndPositions gets assets and positions for futures
-func (e *Exchange) FuturesGetAssetsAndPositions(ctx context.Context, symbol currency.Code) (*FuturesAssetsAndPositionsResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	resp := new(FuturesAssetsAndPositionsResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_account_position_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesTransfer transfers assets between master and subaccounts
-func (e *Exchange) FuturesTransfer(ctx context.Context, subUID, symbol, transferType string, amount float64) (*FuturesAccountTransferResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	req["subUid"] = subUID
-	req["amount"] = amount
-	if !common.StringSliceCompareInsensitive(validTransferType, transferType) {
-		return nil, errInvalidTransferType
-	}
-	req["type"] = transferType
-	resp := new(FuturesAccountTransferResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_master_sub_transfer", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetTransferRecords gets transfer records data for futures
-func (e *Exchange) FuturesGetTransferRecords(ctx context.Context, symbol, transferType string, createDate, pageIndex, pageSize uint64) (*FuturesTransferRecordsResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	if !common.StringSliceCompareInsensitive(validTransferType, transferType) {
-		return nil, errInvalidTransferType
-	}
-	req["type"] = transferType
-	if createDate > 90 {
-		return nil, errInvalidCreateDate
-	}
-	req["create_date"] = strconv.FormatUint(createDate, 10)
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
-	}
-	if pageSize > 0 && pageSize <= 50 {
-		req["page_size"] = pageSize
-	}
-	resp := new(FuturesTransferRecordsResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_master_sub_transfer_record", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetAvailableLeverage gets available leverage data for futures
-func (e *Exchange) FuturesGetAvailableLeverage(ctx context.Context, symbol currency.Code) (*FuturesAvailableLeverageResponse, error) {
-	req := make(map[string]any)
-	if !symbol.IsEmpty() {
-		codeValue, err := e.formatFuturesCode(symbol)
-		if err != nil {
-			return nil, err
-		}
-		req["symbol"] = codeValue
-	}
-	resp := new(FuturesAvailableLeverageResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_available_level_rate", nil, req, resp)
-	return resp, err
-}
-
-// FuturesSwitchLeverage changes the leverage used by coin-margined delivery contracts.
-func (e *Exchange) FuturesSwitchLeverage(ctx context.Context, symbol currency.Code, leverage uint64) error {
-	req := &FuturesSwitchLeverageRequest{
-		Symbol:       symbol.String(),
-		LeverageRate: leverage,
-	}
-	var resp *FuturesSwitchLeverageResponse
-	return e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_switch_lever_rate", nil, req, &resp)
-}
-
-// FuturesOrder places an order for futures
-func (e *Exchange) FuturesOrder(ctx context.Context, contractCode currency.Pair, symbol, contractType, clientOrderID, direction, offset, orderPriceType string, price, volume float64, leverageRate uint64) (*FuturesOrderResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		req["contract_type"] = t
-	}
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
-	}
-	if clientOrderID != "" {
-		// HTX accepts client order IDs from 1 to the largest signed 64-bit integer.
-		id, err := strconv.ParseUint(clientOrderID, 10, 63)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errInvalidClientOrderID, err)
-		}
-		if id == 0 {
-			return nil, errInvalidClientOrderID
-		}
-		req["client_order_id"] = id
-	}
-	req["direction"] = direction
-	if !common.StringSliceCompareInsensitive(validOffsetTypes, offset) {
-		return nil, errInvalidOffsetAmounts
-	}
+// FuturesGetOrderLimits gets the most contracts an order of orderPriceType can open or close, for an underlying when
+// symbol is set or every underlying when empty
+func (e *Exchange) FuturesGetOrderLimits(ctx context.Context, symbol currency.Code, orderPriceType string) (*FuturesOrderLimitsResponse, error) {
 	if !common.StringSliceCompareInsensitive(validFuturesOrderPriceTypes, orderPriceType) {
-		return nil, errInvalidOrderPriceType
+		return nil, fmt.Errorf("%w: %q", errInvalidOrderPriceType, orderPriceType)
 	}
-	req["order_price_type"] = orderPriceType
-	req["lever_rate"] = leverageRate
-	req["volume"] = volume
-	req["price"] = price
-	req["offset"] = offset
-	resp := new(FuturesOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order", nil, req, resp)
-	return resp, err
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	body["order_price_type"] = orderPriceType
+	var resp DataResponse[*FuturesOrderLimitsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_limit", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesPlaceBatchOrder places a batch of orders for futures
-func (e *Exchange) FuturesPlaceBatchOrder(ctx context.Context, data []*FuturesBatchOrderRequest) (*FuturesBatchOrderResponse, error) {
-	req := make(map[string]any)
-	if len(data) == 0 {
+// FuturesContractTradingFee gets the delivery fee rates of an underlying, or of every underlying when symbol is empty
+func (e *Exchange) FuturesContractTradingFee(ctx context.Context, symbol currency.Code) ([]FuturesTradingFeeResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesTradingFeeResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_fee", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetTransferLimits gets the limits on transfers in and out of the delivery account, for an underlying when
+// symbol is set or every underlying when empty
+func (e *Exchange) FuturesGetTransferLimits(ctx context.Context, symbol currency.Code) ([]FuturesTransferLimitResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesTransferLimitResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_transfer_limit", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetPositionLimits gets the largest delivery positions the account may hold, in an underlying when symbol is
+// set or every underlying when empty
+func (e *Exchange) FuturesGetPositionLimits(ctx context.Context, symbol currency.Code) ([]FuturesPositionLimitResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesPositionLimitResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_position_limit", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetAssetsAndPositions gets the delivery account's balance in an underlying and its positions in it
+func (e *Exchange) FuturesGetAssetsAndPositions(ctx context.Context, symbol currency.Code) ([]FuturesAssetsAndPositionsResponse, error) {
+	body, err := e.futuresRequiredSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesAssetsAndPositionsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_account_position_info", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesTransfer transfers an underlying between the master account's and a sub-account's delivery accounts
+func (e *Exchange) FuturesTransfer(ctx context.Context, req *FuturesTransferRequest) (*FuturesTransferResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.SubUID == 0 {
+		return nil, errSubAccountUIDUnset
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	if req.Amount <= 0 {
+		return nil, fmt.Errorf("%w: %v", errInvalidTransferAmount, req.Amount)
+	}
+	transferType := strings.ToLower(req.Type)
+	if !slices.Contains(validTransferType, transferType) {
+		return nil, fmt.Errorf("%w: %q", errInvalidTransferType, req.Type)
+	}
+	body["sub_uid"] = req.SubUID
+	body["amount"] = req.Amount
+	body["type"] = transferType
+	if req.ClientOrderID != "" {
+		clientOrderID, err := parseFuturesClientOrderID(req.ClientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		body["client_order_id"] = clientOrderID
+	}
+	var resp DataResponse[*FuturesTransferResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestFutures, http.MethodPost, "/api/v1/contract_master_sub_transfer", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetTransferRecords gets a page of an underlying's transfers between the master account and sub-accounts
+func (e *Exchange) FuturesGetTransferRecords(ctx context.Context, req *FuturesTransferRecordsRequest) (*FuturesTransferRecordsResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	if req.TransferType != "" {
+		transferType, ok := futuresTransferRecordTypes[strings.ToLower(req.TransferType)]
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", errInvalidTransferType, req.TransferType)
+		}
+		body["transfer_type"] = transferType
+	}
+	if req.CreateDate == 0 || req.CreateDate > 90 {
+		return nil, fmt.Errorf("%w: %d days is not between 1 and 90", errInvalidCreateDate, req.CreateDate)
+	}
+	body["create_date"] = req.CreateDate
+	setFuturesPage(body, req.PageIndex, req.PageSize)
+	var resp DataResponse[*FuturesTransferRecordsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_master_sub_transfer_record", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetAvailableLeverage gets the leverage rates an underlying's delivery contracts allow, or every underlying's
+// when symbol is empty
+func (e *Exchange) FuturesGetAvailableLeverage(ctx context.Context, symbol currency.Code) ([]FuturesAvailableLeverageResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[[]FuturesAvailableLeverageResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_available_level_rate", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesSwitchLeverage switches the leverage rate of an underlying's delivery contracts
+func (e *Exchange) FuturesSwitchLeverage(ctx context.Context, symbol currency.Code, leverage uint64) (*FuturesSwitchLeverageResponse, error) {
+	if symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	if leverage == 0 {
+		return nil, fmt.Errorf("%w: %d", errInvalidLeverage, leverage)
+	}
+	symbolValue, err := e.formatFuturesCode(symbol)
+	if err != nil {
+		return nil, err
+	}
+	req := &FuturesSwitchLeverageRequest{Symbol: symbolValue, LeverageRate: leverage}
+	var resp DataResponse[*FuturesSwitchLeverageResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_switch_lever_rate", nil, req, &resp)
+	return resp.Data, err
+}
+
+// FuturesOrder places a delivery order
+func (e *Exchange) FuturesOrder(ctx context.Context, req *FuturesOrderRequest) (*FuturesOrderResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresOrderBody(req)
+	if err != nil {
+		return nil, err
+	}
+	var resp DataResponse[*FuturesOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestFutures, http.MethodPost, "/api/v1/contract_order", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesPlaceBatchOrder places between 1 and 10 delivery orders
+func (e *Exchange) FuturesPlaceBatchOrder(ctx context.Context, orders []*FuturesOrderRequest) (*FuturesBatchOrderResponse, error) {
+	if len(orders) == 0 {
 		return nil, errEmptyOrderBatch
 	}
-	if len(data) > 10 {
+	if len(orders) > 10 {
 		return nil, errBatchOrderLimitExceeded
 	}
-	for x := range data {
-		if data[x] == nil {
-			return nil, common.ErrNilPointer
+	ordersData := make([]map[string]any, len(orders))
+	for i := range orders {
+		if orders[i] == nil {
+			return nil, fmt.Errorf("%w: order %d", common.ErrNilPointer, i)
 		}
-		if data[x].ContractCode != "" {
-			unformattedPair, err := currency.NewPairFromString(data[x].ContractCode)
-			if err != nil {
-				return nil, err
-			}
-			formattedPair, err := e.FormatExchangeCurrency(unformattedPair, asset.Futures)
-			if err != nil {
-				return nil, err
-			}
-			data[x].ContractCode = formattedPair.String()
+		body, err := e.futuresOrderBody(orders[i])
+		if err != nil {
+			return nil, fmt.Errorf("order %d: %w", i, err)
 		}
-		if data[x].ContractType != "" {
-			if _, ok := contractExpiryNames[strings.ToLower(data[x].ContractType)]; !ok {
-				return nil, fmt.Errorf("%w %v", errInvalidContractType, data[x].ContractType)
-			}
-		}
-		if !common.StringSliceCompareInsensitive(validOffsetTypes, data[x].Offset) {
-			return nil, errInvalidOffsetAmounts
-		}
-		if !common.StringSliceCompareInsensitive(validFuturesOrderPriceTypes, data[x].OrderPriceType) {
-			return nil, errInvalidOrderPriceType
-		}
+		ordersData[i] = body
 	}
-	req["orders_data"] = data
-	resp := new(FuturesBatchOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_batchorder", nil, req, resp)
-	return resp, err
+	var resp DataResponse[*FuturesBatchOrderResponse]
+	err := e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestFutures, http.MethodPost, "/api/v1/contract_batchorder", nil, map[string]any{"orders_data": ordersData}, &resp)
+	return resp.Data, err
 }
 
-// FuturesCancelOrder cancels a futures order
-func (e *Exchange) FuturesCancelOrder(ctx context.Context, baseCurrency currency.Code, orderID, clientOrderID string) (*FuturesCancelOrderResponse, error) {
+// futuresOrderBody validates a delivery order and returns the body HTX takes it in
+func (e *Exchange) futuresOrderBody(req *FuturesOrderRequest) (map[string]any, error) {
+	body, err := e.futuresOrderContractBody(req.Symbol, req.ContractType, req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	if req.ClientOrderID != "" {
+		clientOrderID, err := parseFuturesClientOrderID(req.ClientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		body["client_order_id"] = clientOrderID
+	}
+	if !common.StringSliceCompareInsensitive(validOffsetTypes, req.Offset) {
+		return nil, fmt.Errorf("%w: %q", errInvalidOffsetAmounts, req.Offset)
+	}
+	if !common.StringSliceCompareInsensitive(validFuturesOrderPriceTypes, req.OrderPriceType) {
+		return nil, fmt.Errorf("%w: %q", errInvalidOrderPriceType, req.OrderPriceType)
+	}
+	body["price"] = req.Price
+	body["volume"] = req.Volume
+	body["direction"] = req.Direction
+	body["offset"] = req.Offset
+	body["lever_rate"] = req.LeverageRate
+	body["order_price_type"] = req.OrderPriceType
+	return body, nil
+}
+
+// FuturesCancelOrder cancels up to 10 of an underlying's delivery orders, by order IDs or client order IDs separated
+// by commas
+func (e *Exchange) FuturesCancelOrder(ctx context.Context, symbol currency.Code, orderID, clientOrderID string) (*FuturesCancelOrderResponse, error) {
 	if orderID == "" && clientOrderID == "" {
 		return nil, order.ErrOrderIDNotSet
 	}
@@ -764,236 +723,266 @@ func (e *Exchange) FuturesCancelOrder(ctx context.Context, baseCurrency currency
 	if strings.Count(orderID+clientOrderID, ",") >= 10 {
 		return nil, errCancelOrderLimitExceeded
 	}
-	req := make(map[string]any)
-	if baseCurrency.IsEmpty() {
-		return nil, fmt.Errorf("cannot cancel futures order %w", currency.ErrCurrencyCodeEmpty)
-	}
-	req["symbol"] = baseCurrency.String() // Upper and lower case are supported
-	if orderID != "" {
-		req["order_id"] = orderID
-	}
-	if clientOrderID != "" {
-		req["client_order_id"] = clientOrderID
-	}
-	resp := new(FuturesCancelOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_cancel", nil, req, resp)
-	return resp, err
-}
-
-// FuturesCancelAllOrders cancels all futures order for a given symbol
-func (e *Exchange) FuturesCancelAllOrders(ctx context.Context, contractCode currency.Pair, symbol, contractType string) (*FuturesCancelOrderResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
-	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		req["contract_type"] = t
-	}
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
-	}
-	resp := new(FuturesCancelOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_cancelall", nil, req, resp)
-	return resp, err
-}
-
-// FuturesFlashCloseOrder flash closes a futures order
-func (e *Exchange) FuturesFlashCloseOrder(ctx context.Context, contractCode currency.Pair, symbol, contractType, direction, orderPriceType, clientOrderID string, volume float64) (*FuturesOrderResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		req["contract_type"] = t
-	}
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
-	}
-	req["direction"] = direction
-	req["volume"] = volume
-	if clientOrderID != "" {
-		req["client_order_id"] = clientOrderID
-	}
-	if orderPriceType != "" {
-		if !common.StringSliceCompareInsensitive(validOPTypes, orderPriceType) {
-			return nil, errInvalidOrderPriceType
-		}
-		req["orderPriceType"] = orderPriceType
-	}
-	resp := new(FuturesOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/lightning_close_position", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetOrderInfo gets order info for futures
-func (e *Exchange) FuturesGetOrderInfo(ctx context.Context, symbol, clientOrderID, orderID string) (*FuturesOrderInfoResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if orderID != "" {
-		req["order_id"] = orderID
-	}
-	if clientOrderID != "" {
-		req["client_order_id"] = clientOrderID
-	}
-	resp := new(FuturesOrderInfoResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_info", nil, req, resp)
-	return resp, err
-}
-
-// FuturesOrderDetails gets order details for futures orders
-func (e *Exchange) FuturesOrderDetails(ctx context.Context, symbol, orderID, orderType string, createdAt time.Time, pageIndex, pageSize uint64) (*FuturesOrderDetailsResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	req["order_id"] = orderID
-	if !createdAt.IsZero() {
-		req["created_at"] = strconv.FormatInt(createdAt.UnixMilli(), 10)
-	}
-	oType, ok := validOrderType[orderType]
-	if !ok {
-		return nil, errInvalidOrderType
-	}
-	req["order_type"] = oType
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
-	}
-	if pageSize != 0 {
-		req["page_size"] = pageSize
-	}
-	resp := new(FuturesOrderDetailsResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_detail", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetOpenOrders gets order details for futures orders
-func (e *Exchange) FuturesGetOpenOrders(ctx context.Context, symbol currency.Code, pageIndex, pageSize uint64) (*FuturesOpenOrdersResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
-	}
-	if pageSize != 0 {
-		req["page_size"] = pageSize
-	}
-	resp := new(FuturesOpenOrdersResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_openorders", nil, req, resp)
-	return resp, err
-}
-
-// FuturesGetOrderHistory gets order history for futures using a lookback of at most two days.
-func (e *Exchange) FuturesGetOrderHistory(ctx context.Context, contractCode currency.Pair, symbol, tradeType, reqType, orderType string, status []order.Status, lookbackDays, fromID, limit uint64) (*FuturesOrderHistoryResponse, error) {
-	if lookbackDays > 2 {
-		return nil, errInvalidLookbackDays
-	}
-	var startTime, endTime time.Time
-	if lookbackDays != 0 {
-		endTime = time.Now().UTC()
-		startTime = endTime.AddDate(0, 0, -int(lookbackDays))
-	}
-	return e.FuturesGetOrderHistoryByTimeRange(ctx, contractCode, symbol, tradeType, reqType, orderType, status, startTime, endTime, fromID, limit)
-}
-
-// FuturesGetOrderHistoryByTimeRange gets futures order history for an explicit interval.
-func (e *Exchange) FuturesGetOrderHistoryByTimeRange(ctx context.Context, contractCode currency.Pair, symbol, tradeType, reqType, orderType string, status []order.Status, startTime, endTime time.Time, fromID, limit uint64) (*FuturesOrderHistoryResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	tType, ok := validFuturesTradeType[tradeType]
-	if !ok {
-		return nil, errInvalidTradeType
-	}
-	req["trade_type"] = tType
-	rType, ok := validFuturesReqType[reqType]
-	if !ok {
-		return nil, errInvalidRequestType
-	}
-	req["type"] = rType
-	reqStatus, err := formatFuturesOrderStatuses(status)
+	body, err := e.futuresRequiredSymbolBody(symbol)
 	if err != nil {
 		return nil, err
 	}
-	req["status"] = reqStatus
-	if startTime.IsZero() != endTime.IsZero() {
-		return nil, errInvalidCreateDate
+	if orderID != "" {
+		body["order_id"] = orderID
 	}
-	if !startTime.IsZero() {
-		if err := common.StartEndTimeCheck(startTime, endTime); err != nil {
-			return nil, err
-		}
-		if endTime.Sub(startTime) > 48*time.Hour {
-			return nil, errHistoryTimeRangeExceeded
-		}
-		req["start_time"] = startTime.UTC().UnixMilli()
-		req["end_time"] = endTime.UTC().UnixMilli()
+	if clientOrderID != "" {
+		body["client_order_id"] = clientOrderID
 	}
-	req["direct"] = v3HistoryDirectionNext
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract"] = codeValue
-	}
-	if orderType != "" {
-		oType, ok := validFuturesOrderTypes[orderType]
-		if !ok {
-			return nil, errInvalidOrderType
-		}
-		req["order_type"] = oType
-	}
-	if fromID != 0 {
-		req["from_id"] = fromID
-	}
-	if limit != 0 {
-		req["limit"] = limit
-	}
-	resp := new(FuturesOrderHistoryResponse)
-	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_hisorders", nil, req, resp)
-	return resp, err
+	var resp DataResponse[*FuturesCancelOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_cancel", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesTradeHistory gets trade history data for futures
-func (e *Exchange) FuturesTradeHistory(ctx context.Context, contractCode currency.Pair, symbol, tradeType string, lookbackDays, fromID, limit uint64) (*FuturesTradeHistoryResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	tType, ok := validTradeType[tradeType]
-	if !ok {
-		return nil, errInvalidTradeType
+// FuturesCancelAllOrders cancels an underlying's delivery orders, narrowed by the request's other filters when set
+func (e *Exchange) FuturesCancelAllOrders(ctx context.Context, req *FuturesCancelAllOrdersRequest) (*FuturesCancelOrderResponse, error) {
+	body, err := e.futuresCancelAllBody(req)
+	if err != nil {
+		return nil, err
 	}
-	req["trade_type"] = tType
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
+	var resp DataResponse[*FuturesCancelOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_cancelall", nil, body, &resp)
+	return resp.Data, err
+}
+
+// futuresCancelAllBody validates a request to cancel an underlying's orders and returns the body HTX takes it in
+func (e *Exchange) futuresCancelAllBody(req *FuturesCancelAllOrdersRequest) (map[string]any, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.Symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	params, err := e.futuresContractParams(req.Symbol, req.ContractType, req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	body := bodyFromParams(params)
+	if req.Direction != "" {
+		body["direction"] = req.Direction
+	}
+	if req.Offset != "" {
+		if !common.StringSliceCompareInsensitive(validOffsetTypes, req.Offset) {
+			return nil, fmt.Errorf("%w: %q", errInvalidOffset, req.Offset)
+		}
+		body["offset"] = req.Offset
+	}
+	return body, nil
+}
+
+// FuturesFlashCloseOrder closes a delivery position at the best prices available
+func (e *Exchange) FuturesFlashCloseOrder(ctx context.Context, req *FuturesFlashCloseOrderRequest) (*FuturesOrderResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresOrderContractBody(req.Symbol, req.ContractType, req.ContractCode)
+	if err != nil {
+		return nil, err
+	}
+	if req.ClientOrderID != "" {
+		clientOrderID, err := parseFuturesClientOrderID(req.ClientOrderID)
 		if err != nil {
 			return nil, err
 		}
-		req["contract"] = codeValue
+		body["client_order_id"] = clientOrderID
 	}
-	if lookbackDays == 0 {
-		return nil, errInvalidLookbackDays
+	if req.OrderPriceType != "" {
+		if !common.StringSliceCompareInsensitive(validOPTypes, req.OrderPriceType) {
+			return nil, fmt.Errorf("%w: %q", errInvalidOrderPriceType, req.OrderPriceType)
+		}
+		body["order_price_type"] = req.OrderPriceType
 	}
-	if err := addV3HistoryTimeRange(req, lookbackDays); err != nil {
+	body["volume"] = req.Volume
+	body["direction"] = req.Direction
+	var resp DataResponse[*FuturesOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestFutures, http.MethodPost, "/api/v1/lightning_close_position", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetOrderInfo gets an underlying's delivery orders by order IDs or client order IDs separated by commas
+func (e *Exchange) FuturesGetOrderInfo(ctx context.Context, symbol currency.Code, clientOrderID, orderID string) ([]FuturesOrderInfoResponse, error) {
+	if orderID == "" && clientOrderID == "" {
+		return nil, order.ErrOrderIDNotSet
+	}
+	body, err := e.futuresRequiredSymbolBody(symbol)
+	if err != nil {
 		return nil, err
 	}
-	req["direct"] = v3HistoryDirectionNext
+	if orderID != "" {
+		body["order_id"] = orderID
+	}
+	if clientOrderID != "" {
+		body["client_order_id"] = clientOrderID
+	}
+	var resp DataResponse[[]FuturesOrderInfoResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_info", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesOrderDetails gets a delivery order and a page of its fills
+func (e *Exchange) FuturesOrderDetails(ctx context.Context, req *FuturesOrderDetailsRequest) (*FuturesOrderDetailsResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.OrderID == 0 {
+		return nil, order.ErrOrderIDNotSet
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	body["order_id"] = req.OrderID
+	if !req.CreatedAt.IsZero() {
+		body["created_at"] = req.CreatedAt.UnixMilli()
+	}
+	if req.OrderType != "" {
+		orderType, ok := validOrderType[req.OrderType]
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", errInvalidOrderType, req.OrderType)
+		}
+		body["order_type"] = orderType
+	}
+	setFuturesPage(body, req.PageIndex, req.PageSize)
+	var resp DataResponse[*FuturesOrderDetailsResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_order_detail", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetOpenOrders gets a page of the account's open delivery orders, in an underlying when symbol is set or
+// every underlying when empty
+func (e *Exchange) FuturesGetOpenOrders(ctx context.Context, symbol currency.Code, pageIndex, pageSize uint64) (*FuturesOpenOrdersResponse, error) {
+	body, err := e.futuresSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	setFuturesPage(body, pageIndex, pageSize)
+	var resp DataResponse[*FuturesOpenOrdersResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_openorders", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesGetOrderHistory gets an underlying's delivery orders created within a window of at most 48 hours, or the last
+// 48 hours when the window is unset
+func (e *Exchange) FuturesGetOrderHistory(ctx context.Context, req *FuturesOrderHistoryRequest) ([]FuturesOrderHistoryResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	tradeType, ok := validFuturesTradeType[req.TradeType]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidTradeType, req.TradeType)
+	}
+	requestType, ok := validFuturesReqType[req.Type]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidRequestType, req.Type)
+	}
+	statuses, err := formatFuturesOrderStatuses(req.Statuses)
+	if err != nil {
+		return nil, err
+	}
+	if req.StartTime.IsZero() != req.EndTime.IsZero() {
+		return nil, fmt.Errorf("%w: the start and end times must be set together", errInvalidCreateDate)
+	}
+	if !req.StartTime.IsZero() {
+		if err := common.StartEndTimeCheck(req.StartTime, req.EndTime); err != nil {
+			return nil, err
+		}
+		if err := setFuturesHistoryWindow(body, req.StartTime, req.EndTime); err != nil {
+			return nil, err
+		}
+	}
+	if !req.ContractCode.IsEmpty() {
+		codeValue, err := e.FormatSymbol(req.ContractCode, asset.Futures)
+		if err != nil {
+			return nil, err
+		}
+		body["contract"] = codeValue
+	}
+	if req.OrderType != "" {
+		orderType, ok := validFuturesOrderTypes[req.OrderType]
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", errInvalidOrderType, req.OrderType)
+		}
+		body["order_type"] = orderType
+	}
+	body["trade_type"] = tradeType
+	body["type"] = requestType
+	body["status"] = statuses
+	setFuturesHistoryPaging(body, req.Direction, req.FromID, req.Limit)
+	var resp DataResponse[[]FuturesOrderHistoryResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_hisorders", nil, body, &resp)
+	return resp.Data, err
+}
+
+// FuturesTradeHistory gets an underlying's delivery fills within a window of at most 48 hours, or the last 48 hours
+// when the window is unset
+func (e *Exchange) FuturesTradeHistory(ctx context.Context, req *FuturesTradeHistoryRequest) ([]FuturesTradeHistoryResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	body, err := e.futuresRequiredSymbolBody(req.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	tradeType, ok := validTradeType[req.TradeType]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidTradeType, req.TradeType)
+	}
+	if err := setFuturesHistoryWindow(body, req.StartTime, req.EndTime); err != nil {
+		return nil, err
+	}
+	if !req.ContractCode.IsEmpty() {
+		codeValue, err := e.FormatSymbol(req.ContractCode, asset.Futures)
+		if err != nil {
+			return nil, err
+		}
+		body["contract"] = codeValue
+	}
+	body["trade_type"] = tradeType
+	setFuturesHistoryPaging(body, req.Direction, req.FromID, req.Limit)
+	var resp DataResponse[[]FuturesTradeHistoryResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_matchresults", nil, body, &resp)
+	return resp.Data, err
+}
+
+// setFuturesHistoryWindow sets the start and end times of a V3 history request, which may be set alone
+func setFuturesHistoryWindow(body map[string]any, start, end time.Time) error {
+	if !start.IsZero() && !end.IsZero() {
+		if start.After(end) {
+			return common.ErrStartAfterEnd
+		}
+		if end.Sub(start) > futuresHistoryWindowMaximum {
+			return fmt.Errorf("%w: %s", errHistoryTimeRangeExceeded, end.Sub(start))
+		}
+	}
+	if !start.IsZero() {
+		body["start_time"] = start.UnixMilli()
+	}
+	if !end.IsZero() {
+		body["end_time"] = end.UnixMilli()
+	}
+	return nil
+}
+
+// setFuturesHistoryPaging sets the paging of a V3 history request, which HTX pages forwards unless told otherwise
+func setFuturesHistoryPaging(body map[string]any, direction string, fromID, limit uint64) {
+	if direction == "" {
+		direction = pageDirectionNext
+	}
+	body["direct"] = direction
 	if fromID != 0 {
-		req["from_id"] = fromID
+		body["from_id"] = fromID
 	}
 	if limit != 0 {
-		req["limit"] = limit
+		body["limit"] = limit
 	}
-	resp := new(FuturesTradeHistoryResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v3/contract_matchresults", nil, req, resp)
-	return resp, err
 }
 
 func addV3HistoryTimeRange(req map[string]any, lookbackDays uint64) error {
@@ -1024,219 +1013,215 @@ func formatFuturesOrderStatuses(statuses []order.Status) (string, error) {
 	return strings.Join(formatted, ","), nil
 }
 
-// FuturesPlaceTriggerOrder places a trigger order for futures
-func (e *Exchange) FuturesPlaceTriggerOrder(ctx context.Context, contractCode currency.Pair, symbol, contractType, triggerType, orderPriceType, direction, offset string, triggerPrice, orderPrice, volume float64, leverageRate uint64) (*FuturesTriggerOrderResponse, error) {
-	req := make(map[string]any)
-	if symbol != "" {
-		req["symbol"] = symbol
+// FuturesPlaceTriggerOrder places a delivery trigger order
+func (e *Exchange) FuturesPlaceTriggerOrder(ctx context.Context, req *FuturesTriggerOrderRequest) (*FuturesTriggerOrderResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
 	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		req["contract_type"] = t
+	body, err := e.futuresOrderContractBody(req.Symbol, req.ContractType, req.ContractCode)
+	if err != nil {
+		return nil, err
 	}
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
-	}
-	tType, ok := validTriggerType[triggerType]
+	triggerType, ok := validTriggerType[req.TriggerType]
 	if !ok {
-		return nil, errInvalidTriggerType
+		return nil, fmt.Errorf("%w: %q", errInvalidTriggerType, req.TriggerType)
 	}
-	req["trigger_type"] = tType
-	req["direction"] = direction
-	if !common.StringSliceCompareInsensitive(validOffsetTypes, offset) {
-		return nil, errInvalidOffset
+	if !common.StringSliceCompareInsensitive(validOffsetTypes, req.Offset) {
+		return nil, fmt.Errorf("%w: %q", errInvalidOffset, req.Offset)
 	}
-	req["offset"] = offset
-	req["trigger_price"] = triggerPrice
-	req["volume"] = volume
-	req["lever_rate"] = leverageRate
-	req["order_price"] = orderPrice
-	if !common.StringSliceCompareInsensitive(validOrderPriceType, orderPriceType) {
-		return nil, errInvalidOrderPriceType
+	if req.OrderPriceType != "" {
+		if !common.StringSliceCompareInsensitive(validOrderPriceType, req.OrderPriceType) {
+			return nil, fmt.Errorf("%w: %q", errInvalidOrderPriceType, req.OrderPriceType)
+		}
+		body["order_price_type"] = req.OrderPriceType
 	}
-	req["order_price_type"] = orderPriceType
-	resp := new(FuturesTriggerOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_order", nil, req, resp)
-	return resp, err
+	body["trigger_type"] = triggerType
+	body["trigger_price"] = req.TriggerPrice
+	body["order_price"] = req.OrderPrice
+	body["volume"] = req.Volume
+	body["direction"] = req.Direction
+	body["offset"] = req.Offset
+	body["lever_rate"] = req.LeverageRate
+	var resp DataResponse[*FuturesTriggerOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(request.WithRetryNotAllowed(ctx), exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_order", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesCancelTriggerOrder cancels trigger order for futures
-func (e *Exchange) FuturesCancelTriggerOrder(ctx context.Context, symbol, orderID string) (*FuturesCancelOrderResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	req["order_id"] = orderID
-	resp := new(FuturesCancelOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_cancel", nil, req, resp)
-	return resp, err
+// FuturesCancelTriggerOrder cancels up to 10 of an underlying's delivery trigger orders, by order IDs separated by
+// commas
+func (e *Exchange) FuturesCancelTriggerOrder(ctx context.Context, symbol currency.Code, orderID string) (*FuturesCancelOrderResponse, error) {
+	if orderID == "" {
+		return nil, order.ErrOrderIDNotSet
+	}
+	if strings.Count(orderID, ",") >= 10 {
+		return nil, errCancelOrderLimitExceeded
+	}
+	body, err := e.futuresRequiredSymbolBody(symbol)
+	if err != nil {
+		return nil, err
+	}
+	body["order_id"] = orderID
+	var resp DataResponse[*FuturesCancelOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_cancel", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesCancelAllTriggerOrders cancels all trigger order for futures
-func (e *Exchange) FuturesCancelAllTriggerOrders(ctx context.Context, contractCode currency.Pair, symbol, contractType string) (*FuturesCancelOrderResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
+// FuturesCancelAllTriggerOrders cancels an underlying's delivery trigger orders, narrowed by the request's other
+// filters when set
+func (e *Exchange) FuturesCancelAllTriggerOrders(ctx context.Context, req *FuturesCancelAllOrdersRequest) (*FuturesCancelOrderResponse, error) {
+	body, err := e.futuresCancelAllBody(req)
+	if err != nil {
+		return nil, err
 	}
-	if t := strings.ToLower(contractType); t != "" {
-		if _, ok := contractExpiryNames[t]; !ok {
-			return nil, fmt.Errorf("%w: %v", errInvalidContractType, t)
-		}
-		req["contract_type"] = t
-	}
-	resp := new(FuturesCancelOrderResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_cancelall", nil, req, resp)
-	return resp, err
+	var resp DataResponse[*FuturesCancelOrderResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_cancelall", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesQueryTriggerOpenOrders queries open trigger orders for futures
-func (e *Exchange) FuturesQueryTriggerOpenOrders(ctx context.Context, contractCode currency.Pair, symbol string, pageIndex, pageSize uint64) (*FuturesTriggerOpenOrdersResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
+// FuturesQueryTriggerOpenOrders gets a page of an underlying's open delivery trigger orders
+func (e *Exchange) FuturesQueryTriggerOpenOrders(ctx context.Context, req *FuturesTriggerOpenOrdersRequest) (*FuturesTriggerOpenOrdersResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
 	}
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
+	if req.Symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
 	}
-	if pageSize != 0 {
-		req["page_size"] = pageSize
+	params, err := e.futuresContractParams(req.Symbol, "", req.ContractCode)
+	if err != nil {
+		return nil, err
 	}
-	resp := new(FuturesTriggerOpenOrdersResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_openorders", nil, req, resp)
-	return resp, err
-}
-
-// FuturesQueryTriggerOrderHistory queries trigger order history for futures
-func (e *Exchange) FuturesQueryTriggerOrderHistory(ctx context.Context, contractCode currency.Pair, symbol, tradeType, status string, createDate, pageIndex, pageSize uint64) (*FuturesTriggerOrderHistoryResponse, error) {
-	req := make(map[string]any)
-	req["symbol"] = symbol
-	if !contractCode.IsEmpty() {
-		codeValue, err := e.FormatSymbol(contractCode, asset.Futures)
-		if err != nil {
-			return nil, err
-		}
-		req["contract_code"] = codeValue
-	}
-	if tradeType != "" {
-		tType, ok := validTradeType[tradeType]
+	body := bodyFromParams(params)
+	if req.TradeType != "" {
+		tradeType, ok := validTradeType[req.TradeType]
 		if !ok {
-			return nil, errInvalidTradeType
+			return nil, fmt.Errorf("%w: %q", errInvalidTradeType, req.TradeType)
 		}
-		req["trade_type"] = tType
+		body["trade_type"] = tradeType
 	}
-	validStatus, ok := validStatusTypes[status]
-	if !ok {
-		return nil, errInvalidOrderStatus
-	}
-	req["status"] = validStatus
-	if createDate == 0 || createDate > 90 {
-		return nil, errInvalidCreateDate
-	}
-	req["create_date"] = createDate
-	if pageIndex != 0 {
-		req["page_index"] = pageIndex
-	}
-	if pageSize != 0 {
-		req["page_size"] = pageSize
-	}
-	resp := new(FuturesTriggerOrderHistoryResponse)
-	err := e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_hisorders", nil, req, resp)
-	return resp, err
+	setFuturesPage(body, req.PageIndex, req.PageSize)
+	var resp DataResponse[*FuturesTriggerOpenOrdersResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_openorders", nil, body, &resp)
+	return resp.Data, err
 }
 
-// FuturesAuthenticatedHTTPRequest sends authenticated requests to the HTX API
-func (e *Exchange) FuturesAuthenticatedHTTPRequest(ctx context.Context, ep exchange.URL, method, endpoint string, values url.Values, data, result any) error {
-	creds, err := e.GetCredentials(ctx)
+// FuturesQueryTriggerOrderHistory gets a page of an underlying's finished delivery trigger orders
+func (e *Exchange) FuturesQueryTriggerOrderHistory(ctx context.Context, req *FuturesTriggerOrderHistoryRequest) (*FuturesTriggerOrderHistoryResponse, error) {
+	if req == nil {
+		return nil, common.ErrNilPointer
+	}
+	if req.Symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
+	}
+	params, err := e.futuresContractParams(req.Symbol, "", req.ContractCode)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	ePoint, err := e.API.Endpoints.GetURL(ep)
-	if err != nil {
-		return err
+	tradeType, ok := validTradeType[req.TradeType]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidTradeType, req.TradeType)
 	}
-	if ep == exchange.RestFutures {
-		// prevent signature errors for non-standard paths until we can
-		// have a method to force update endpoints
-		ePoint = strings.TrimSuffix(ePoint, "/")
+	status, ok := validStatusTypes[req.Status]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", errInvalidOrderStatus, req.Status)
 	}
-	signatureHost, err := getSignatureHost(ePoint)
-	if err != nil {
-		return err
+	if req.CreateDate == 0 || req.CreateDate > 90 {
+		return nil, fmt.Errorf("%w: %d days is not between 1 and 90", errInvalidCreateDate, req.CreateDate)
 	}
-	if values == nil {
-		values = url.Values{}
-	}
+	body := bodyFromParams(params)
+	body["trade_type"] = tradeType
+	body["status"] = status
+	body["create_date"] = req.CreateDate
+	setFuturesPage(body, req.PageIndex, req.PageSize)
+	var resp DataResponse[*FuturesTriggerOrderHistoryResponse]
+	err = e.FuturesAuthenticatedHTTPRequest(ctx, exchange.RestFutures, http.MethodPost, "/api/v1/contract_trigger_hisorders", nil, body, &resp)
+	return resp.Data, err
+}
 
-	response := &httpResponse{
-		Result:        result,
-		Authenticated: true,
-		Futures:       true,
-		Version5:      strings.HasPrefix(endpoint, "/v5/") || strings.Contains(endpoint, "/v3/"),
-	}
-	newRequest := func() (*request.Item, error) {
-		values.Del("Signature")
-		values.Set("AccessKeyId", creds.Key)
-		values.Set("SignatureMethod", "HmacSHA256")
-		values.Set("SignatureVersion", "2")
-		values.Set("Timestamp", time.Now().UTC().Format("2006-01-02T15:04:05"))
-		sigPath := method + "\n" + signatureHost + "\n" + endpoint + "\n" + values.Encode()
-		headers := make(map[string]string)
-		if method == http.MethodGet {
-			headers["Content-Type"] = "application/x-www-form-urlencoded"
-		} else {
-			headers["Content-Type"] = "application/json"
-		}
-
-		hmac, err := crypto.GetHMAC(crypto.HashSHA256, []byte(sigPath), []byte(creds.Secret))
+// futuresContractParams formats the symbol, contract type and contract code delivery endpoints choose contracts by,
+// leaving out those unset
+func (e *Exchange) futuresContractParams(symbol currency.Code, contractType string, code currency.Pair) (url.Values, error) {
+	params := url.Values{}
+	if !symbol.IsEmpty() {
+		symbolValue, err := e.formatFuturesCode(symbol)
 		if err != nil {
 			return nil, err
 		}
-
-		values.Set("Signature", base64.StdEncoding.EncodeToString(hmac))
-		var body io.Reader
-		var payload []byte
-		if data != nil {
-			payload, err = json.Marshal(data)
-			if err != nil {
-				return nil, err
-			}
-			body = bytes.NewBuffer(payload)
+		params.Set("symbol", symbolValue)
+	}
+	if contractType != "" {
+		contractTypeValue := strings.ToLower(contractType)
+		if _, ok := contractExpiryNames[contractTypeValue]; !ok {
+			return nil, fmt.Errorf("%w: %q", errInvalidContractType, contractType)
 		}
+		params.Set("contract_type", contractTypeValue)
+	}
+	if !code.IsEmpty() {
+		codeValue, err := e.FormatSymbol(code, asset.Futures)
+		if err != nil {
+			return nil, err
+		}
+		params.Set("contract_code", codeValue)
+	}
+	return params, nil
+}
 
-		return &request.Item{
-			Method:                 method,
-			Path:                   common.EncodeURLValues(ePoint+endpoint, values),
-			Headers:                headers,
-			Body:                   body,
-			Result:                 response,
-			Verbose:                e.Verbose,
-			HTTPDebugging:          e.HTTPDebugging,
-			HTTPRecording:          e.HTTPRecording,
-			HTTPMockDataSliceLimit: e.HTTPMockDataSliceLimit,
-		}, nil
+// futuresOrderContractBody returns the body of an order narrowed to its contract, which ContractCode, or Symbol and
+// ContractType, choose
+func (e *Exchange) futuresOrderContractBody(symbol currency.Code, contractType string, code currency.Pair) (map[string]any, error) {
+	if code.IsEmpty() && (symbol.IsEmpty() || contractType == "") {
+		return nil, errContractUnset
 	}
+	params, err := e.futuresContractParams(symbol, contractType, code)
+	if err != nil {
+		return nil, err
+	}
+	return bodyFromParams(params), nil
+}
 
-	if err := e.SendPayload(ctx, getRateLimitID(ep, endpoint, method, true), newRequest, request.AuthenticatedRequest); err != nil {
-		return err
+// futuresSymbolBody returns the body of an account endpoint, narrowed to symbol when set
+func (e *Exchange) futuresSymbolBody(symbol currency.Code) (map[string]any, error) {
+	params, err := e.futuresContractParams(symbol, "", currency.EMPTYPAIR)
+	if err != nil {
+		return nil, err
 	}
-	if !response.Received && result != nil {
-		return common.AppendError(errExpectedResponseBody, request.ErrAuthRequestFailed)
+	return bodyFromParams(params), nil
+}
+
+// futuresRequiredSymbolBody returns the body of an account endpoint that requires a symbol
+func (e *Exchange) futuresRequiredSymbolBody(symbol currency.Code) (map[string]any, error) {
+	if symbol.IsEmpty() {
+		return nil, currency.ErrCurrencyCodeEmpty
 	}
-	return nil
+	return e.futuresSymbolBody(symbol)
+}
+
+func bodyFromParams(params url.Values) map[string]any {
+	body := make(map[string]any, len(params))
+	for key := range params {
+		body[key] = params.Get(key)
+	}
+	return body
+}
+
+func setFuturesPage(body map[string]any, pageIndex, pageSize uint64) {
+	if pageIndex != 0 {
+		body["page_index"] = pageIndex
+	}
+	if pageSize != 0 {
+		body["page_size"] = pageSize
+	}
+}
+
+// parseFuturesClientOrderID parses a client order ID, which HTX takes from 1 to the largest signed 64-bit integer
+func parseFuturesClientOrderID(clientOrderID string) (uint64, error) {
+	id, err := strconv.ParseUint(clientOrderID, 10, 63)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errInvalidClientOrderID, err)
+	}
+	if id == 0 {
+		return 0, fmt.Errorf("%w: zero", errInvalidClientOrderID)
+	}
+	return id, nil
 }
 
 func (e *Exchange) formatFuturesCode(p currency.Code) (string, error) {
@@ -1250,16 +1235,12 @@ func (e *Exchange) formatFuturesCode(p currency.Code) (string, error) {
 	return p.Lower().String(), nil
 }
 
-// formatFuturesPair handles pairs in the format as "BTC-NW" and "BTC210827"
-func (e *Exchange) formatFuturesPair(p currency.Pair, convertQuoteToExpiry bool) (string, error) {
+// formatFuturesPair formats a delivery contract as an alias, such as BTC_CW, or a contract code, such as BTC210827
+func (e *Exchange) formatFuturesPair(p currency.Pair) (string, error) {
+	if p.IsEmpty() {
+		return "", currency.ErrCurrencyPairEmpty
+	}
 	if slices.Contains(validContractExpiryCodes, strings.ToUpper(p.Quote.String())) {
-		if convertQuoteToExpiry {
-			cp, err := e.pairFromContractExpiryCode(p)
-			if err != nil {
-				return "", err
-			}
-			return cp.String(), nil
-		}
 		return p.Format(currency.PairFormat{Delimiter: "_", Uppercase: true}).String(), nil
 	}
 	if p.Quote.IsStableCurrency() {
@@ -1269,16 +1250,66 @@ func (e *Exchange) formatFuturesPair(p currency.Pair, convertQuoteToExpiry bool)
 	return e.FormatSymbol(p, asset.Futures)
 }
 
-// pairFromContractExpiryCode converts a pair with contract expiry shorthand in the Quote to a concrete tradable pair
-// We need this because some apis, such as ticker, use BTC_CW, NW, CQ, NQ
-// Other apis, such as contract_info, use contract type of this_week, next_week, quarter (sic), and next_quater
-func (e *Exchange) pairFromContractExpiryCode(p currency.Pair) (currency.Pair, error) {
-	e.futureContractCodesMutex.RLock()
-	defer e.futureContractCodesMutex.RUnlock()
-	exp, ok := e.futureContractCodes[p.Quote.String()]
-	if !ok {
-		return p, fmt.Errorf("%w: %s", errInvalidContractType, p.Quote.String())
+// resolveDeliveryAlias returns the dated contract a delivery alias pair, such as BTC-CW, stands for, fetching the
+// aliases from HTX when the alias is unknown or its contract has delivered; other pairs are returned unchanged
+func (e *Exchange) resolveDeliveryAlias(ctx context.Context, p currency.Pair) (currency.Pair, error) {
+	alias := strings.ToUpper(p.Quote.String())
+	if !slices.Contains(validContractExpiryCodes, alias) {
+		return p, nil
 	}
-	p.Quote = exp
+	e.deliveryAliasesMu.RLock()
+	contract, ok := e.deliveryAliases[alias]
+	now := e.currentTime()
+	stale := !ok || (!contract.delivery.IsZero() && !now.Before(contract.delivery) && now.Sub(e.deliveryAliasesUpdated) >= deliveryAliasRefreshInterval)
+	e.deliveryAliasesMu.RUnlock()
+	if stale {
+		if err := e.refreshDeliveryAliases(ctx); err != nil {
+			return currency.EMPTYPAIR, err
+		}
+		e.deliveryAliasesMu.RLock()
+		contract, ok = e.deliveryAliases[alias]
+		e.deliveryAliasesMu.RUnlock()
+		if !ok {
+			return currency.EMPTYPAIR, fmt.Errorf("%w: %s", errInvalidContractType, alias)
+		}
+	}
+	p.Quote = contract.expiry
 	return p, nil
+}
+
+// refreshDeliveryAliases fetches the delivery contracts HTX lists and caches the contract each alias stands for
+func (e *Exchange) refreshDeliveryAliases(ctx context.Context) error {
+	contracts, err := e.FuturesGetContractInfo(ctx, currency.EMPTYCODE, "", currency.EMPTYPAIR)
+	if err != nil {
+		return err
+	}
+	return e.cacheDeliveryAliases(contracts)
+}
+
+// cacheDeliveryAliases caches the contract HTX lists under each delivery alias
+func (e *Exchange) cacheDeliveryAliases(contracts []FuturesContractInfoResponse) error {
+	aliases := make(map[string]aliasContract, len(validContractExpiryCodes))
+	for i := range contracts {
+		c := &contracts[i]
+		alias, ok := contractExpiryNames[c.ContractType]
+		if !ok || !slices.Contains(tradableDeliveryContractStatuses, c.ContractStatus) {
+			continue
+		}
+		pair, err := currency.NewPairFromString(c.ContractCode)
+		if err != nil {
+			return err
+		}
+		if cached, ok := aliases[alias]; ok {
+			if !cached.expiry.Equal(pair.Quote) {
+				return fmt.Errorf("%w: %s (%s vs %s)", errInconsistentContractExpiry, alias, cached.expiry, pair.Quote)
+			}
+			continue
+		}
+		aliases[alias] = aliasContract{expiry: pair.Quote, delivery: c.DeliveryTime.Time()}
+	}
+	e.deliveryAliasesMu.Lock()
+	e.deliveryAliases = aliases
+	e.deliveryAliasesUpdated = e.currentTime()
+	e.deliveryAliasesMu.Unlock()
+	return nil
 }

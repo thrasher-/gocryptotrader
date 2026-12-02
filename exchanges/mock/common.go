@@ -26,7 +26,8 @@ func MatchURLVals(v1, v2 url.Values) bool {
 	}
 
 	for key, val := range v1 {
-		if key == "nonce" || key == "signature" || key == "sign" || key == "timestamp" || key == "tonce" || key == "key" || key == "api_key" { // delta values
+		switch strings.ToLower(key) {
+		case "nonce", "signature", "sign", "timestamp", "tonce", "key", "api_key": // delta values, which venues spell in either case
 			if _, ok := v2[key]; !ok {
 				return false
 			}
