@@ -3,13 +3,15 @@ package stats
 import (
 	"sync"
 
+	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
 
 var (
-	// items holds stat items
+	// Items stay in insertion order so equal prices and volumes sort as before.
 	items     []Item
+	itemIndex = make(map[key.ExchangeAssetPair]int)
 	statMutex sync.Mutex
 )
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
@@ -57,21 +58,24 @@ func Append(exchange string, p currency.Pair, a asset.Item, price, volume float6
 		Volume:    volume,
 	}
 
+	itemIndex[key.NewExchangeAssetPair(exchange, a, p)] = len(items)
 	items = append(items, i)
 }
 
-// alreadyExistsRequiresLock checks to see if Item info already exists
-// requires a locking beforehand because of globals
+// alreadyExistsRequiresLock updates the first recorded orientation of the pair.
+// The caller must hold statMutex.
 func alreadyExistsRequiresLock(exchange string, p currency.Pair, assetType asset.Item, price, volume float64) bool {
-	for i := range items {
-		if items[i].Exchange == exchange &&
-			items[i].Pair.EqualIncludeReciprocal(p) &&
-			items[i].AssetType == assetType {
-			items[i].Price, items[i].Volume = price, volume
-			return true
+	k := key.NewExchangeAssetPair(exchange, assetType, p)
+	i, ok := itemIndex[k]
+	if !ok {
+		k.Base, k.Quote = k.Quote, k.Base
+		i, ok = itemIndex[k]
+		if !ok {
+			return false
 		}
 	}
-	return false
+	items[i].Price, items[i].Volume = price, volume
+	return true
 }
 
 // AlreadyExists checks to see if Item info already exists

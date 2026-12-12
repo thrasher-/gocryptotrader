@@ -492,26 +492,28 @@ func TestConnectionMessageErrors(t *testing.T) { //nolint:tparallel // top-level
 
 	t.Run("single connection preflight", func(t *testing.T) {
 		t.Run("pre-connect hook", func(t *testing.T) {
-			ws := newConfiguredSingleManager(t)
-			var calls int
-			lockFree := true
-			ws.preConnect = func(context.Context) {
-				calls++
-				// Preparation must not hold m.m, or a slow exchange lookup queues order requests behind it.
-				if ws.m.TryLock() {
-					ws.m.Unlock()
-				} else {
-					lockFree = false
+			synctest.Test(t, func(t *testing.T) {
+				ws := newConfiguredSingleManager(t)
+				var calls int
+				lockFree := true
+				ws.preConnect = func(context.Context) {
+					calls++
+					// Preparation must not hold m.m, or a slow exchange lookup queues order requests behind it.
+					if ws.m.TryLock() {
+						ws.m.Unlock()
+					} else {
+						lockFree = false
+					}
 				}
-			}
 
-			require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded, "Connect must continue after preparation")
-			assert.Equal(t, 1, calls, "Connect should run preparation before connecting")
-			require.NoError(t, ws.Shutdown(), "Shutdown must not error")
-			require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded, "Connect must retry after preparation")
-			assert.Equal(t, 2, calls, "Connect should retry preparation on a later connection attempt")
-			assert.True(t, lockFree, "Connect should run preparation without holding the manager lock")
-			require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+				require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded, "Connect must continue after preparation")
+				assert.Equal(t, 1, calls, "Connect should run preparation before connecting")
+				require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+				require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded, "Connect must retry after preparation")
+				assert.Equal(t, 2, calls, "Connect should retry preparation on a later connection attempt")
+				assert.True(t, lockFree, "Connect should run preparation without holding the manager lock")
+				require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+			})
 		})
 
 		t.Run("disabled websocket", func(t *testing.T) {
@@ -555,47 +557,46 @@ func TestConnectionMessageErrors(t *testing.T) { //nolint:tparallel // top-level
 	})
 
 	t.Run("single connection requires subscriptions", func(t *testing.T) {
-		ws := newConfiguredSingleManager(t)
+		synctest.Test(t, func(t *testing.T) {
+			ws := newConfiguredSingleManager(t)
 
-		require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded)
-		require.NoError(t, ws.Shutdown())
+			require.ErrorIs(t, ws.Connect(t.Context()), ErrSubscriptionsNotAdded, "Connect must reject missing subscriptions")
+			require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+		})
 	})
 
 	t.Run("single connection forwards read errors to data handler", func(t *testing.T) {
-		ws := newConfiguredSingleManager(t)
-		ws.Subscriber = func(subs subscription.List) error {
-			for _, sub := range subs {
-				if err := ws.subscriptions.Add(sub); err != nil {
-					return err
+		synctest.Test(t, func(t *testing.T) {
+			ws := newConfiguredSingleManager(t)
+			ws.Subscriber = func(subs subscription.List) error {
+				for _, sub := range subs {
+					if err := ws.subscriptions.Add(sub); err != nil {
+						return err
+					}
 				}
+				return nil
 			}
-			return nil
-		}
 
-		require.NoError(t, ws.Connect(t.Context()), "Connect must not error")
+			require.NoError(t, ws.Connect(t.Context()), "Connect must not error")
 
-		checkToRoutineResult := func(t *testing.T) {
-			t.Helper()
-
-			v, ok := <-ws.DataHandler.C
-			require.True(t, ok, "ToRoutine must not be closed on us")
-
-			switch err := v.Data.(type) {
-			case *gws.CloseError:
-				assert.Equal(t, "SpecialText", err.Text, "Should get correct Close Error")
-			case error:
-				assert.ErrorIs(t, err, errDastardlyReason, "Should get the correct error")
-			default:
-				assert.Failf(t, "Wrong data type sent to ToRoutine", "Got type: %T", err)
+			readError := func(t *testing.T) error {
+				t.Helper()
+				synctest.Wait()
+				require.Len(t, ws.DataHandler.C, 1, "the monitor must forward exactly one read error")
+				v, ok := <-ws.DataHandler.C
+				require.True(t, ok, "the data handler must remain open")
+				err, ok := v.Data.(error)
+				require.Truef(t, ok, "the data handler must receive an error, got %T", v.Data)
+				return err
 			}
-		}
 
-		ws.TrafficAlert <- struct{}{}
-		ws.ReadMessageErrors <- errDastardlyReason
-		checkToRoutineResult(t)
+			ws.TrafficAlert <- struct{}{}
+			ws.ReadMessageErrors <- errDastardlyReason
+			assert.ErrorIs(t, readError(t), errDastardlyReason, "the handler should receive the original error")
 
-		ws.ReadMessageErrors <- &gws.CloseError{Code: 1006, Text: "SpecialText"}
-		checkToRoutineResult(t)
+			ws.ReadMessageErrors <- &gws.CloseError{Code: 1006, Text: "SpecialText"}
+			assert.Equal(t, &gws.CloseError{Code: 1006, Text: "SpecialText"}, readError(t), "the handler should receive the close code and text")
+		})
 	})
 
 	t.Run("multi connection", func(t *testing.T) {
@@ -866,27 +867,28 @@ func TestGenerateSubscriptionsReceivesCallerContext(t *testing.T) {
 	for _, multi := range []bool{false, true} {
 		t.Run(fmt.Sprintf("multi connection %t", multi), func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ws := NewManager()
+				t.Cleanup(func() { cleanupManagerMonitors(t, ws) })
+				var seen []any
+				generate := func(ctx context.Context) (subscription.List, error) {
+					seen = append(seen, ctx.Value(contextKey{}))
+					return nil, nil
+				}
+				setup := newDefaultSetup()
+				setup.UseMultiConnectionManagement = multi
+				setup.GenerateSubscriptions = generate
+				require.NoError(t, ws.Setup(setup), "Setup must not error")
+				ws.trafficTimeout = time.Minute
+				if multi {
+					ws.connectionManager = []*websocket{{setup: &ConnectionSetup{URL: "wss://testConnectionURL", GenerateSubscriptions: generate}}}
+				}
 
-			ws := NewManager()
-			t.Cleanup(func() { cleanupManagerMonitors(t, ws) })
-			var seen []any
-			generate := func(ctx context.Context) (subscription.List, error) {
-				seen = append(seen, ctx.Value(contextKey{}))
-				return nil, nil
-			}
-			setup := newDefaultSetup()
-			setup.UseMultiConnectionManagement = multi
-			setup.GenerateSubscriptions = generate
-			require.NoError(t, ws.Setup(setup), "Setup must not error")
-			ws.trafficTimeout = time.Minute
-			if multi {
-				ws.connectionManager = []*websocket{{setup: &ConnectionSetup{URL: "wss://testConnectionURL", GenerateSubscriptions: generate}}}
-			}
-
-			require.NoError(t, ws.Connect(context.WithValue(t.Context(), contextKey{}, "connect")), "Connect must not error")
-			require.NoError(t, ws.FlushChannels(context.WithValue(t.Context(), contextKey{}, "flush")), "FlushChannels must not error")
-			assert.Equal(t, []any{"connect", "flush"}, seen, "generator should receive the contexts passed to Connect and FlushChannels")
-			require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+				require.NoError(t, ws.Connect(context.WithValue(t.Context(), contextKey{}, "connect")), "Connect must not error")
+				require.NoError(t, ws.FlushChannels(context.WithValue(t.Context(), contextKey{}, "flush")), "FlushChannels must not error")
+				assert.Equal(t, []any{"connect", "flush"}, seen, "generator should receive the contexts passed to Connect and FlushChannels")
+				require.NoError(t, ws.Shutdown(), "Shutdown must not error")
+			})
 		})
 	}
 }

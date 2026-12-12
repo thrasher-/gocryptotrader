@@ -337,16 +337,23 @@ func TestRateLimitBarrier(t *testing.T) {
 
 	t.Run("participant reuse", func(t *testing.T) {
 		t.Parallel()
-		contexts, err := NewRateLimitBarrierContexts(t.Context(), 2)
-		require.NoError(t, err)
-		left := NewRateLimitWithWeight(time.Second, 1, 1)
-		right := NewRateLimitWithWeight(time.Second, 1, 1)
-		errs := make(chan error, 2)
-		go func() { errs <- left.RateLimit(contexts[0]) }()
-		go func() { errs <- right.RateLimit(contexts[1]) }()
-		require.NoError(t, <-errs)
-		require.NoError(t, <-errs)
-		require.NoError(t, left.RateLimit(contexts[0]), "post-acceptance calls must use ordinary rate limiting")
+		synctest.Test(t, func(t *testing.T) { //nolint:thelper,nolintlint // synctest provides its own test context
+			contexts, err := NewRateLimitBarrierContexts(t.Context(), 2)
+			require.NoError(t, err, "barrier creation must succeed")
+			left := NewRateLimitWithWeight(time.Second, 1, 1)
+			right := NewRateLimitWithWeight(time.Second, 1, 1)
+			errs := make(chan error, 2)
+			go func() { errs <- left.RateLimit(contexts[0]) }()
+			go func() { errs <- right.RateLimit(contexts[1]) }()
+			synctest.Wait()
+			require.Len(t, errs, 2, "both participants must be admitted immediately")
+			for range 2 {
+				require.NoError(t, <-errs, "barrier admission must succeed")
+			}
+			start := time.Now()
+			require.NoError(t, left.RateLimit(contexts[0]), "post-acceptance calls must use ordinary rate limiting")
+			assert.Equal(t, time.Second, time.Since(start), "reusing a participant should wait one refill interval")
+		})
 	})
 
 	t.Run("cancellation rejects peer without consuming capacity", func(t *testing.T) {

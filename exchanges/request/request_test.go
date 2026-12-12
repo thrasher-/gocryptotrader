@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -29,10 +28,7 @@ import (
 
 const unexpected = "unexpected values"
 
-var (
-	testURL     string
-	serverLimit *RateLimiterWithWeight
-)
+var testURL string
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -137,9 +133,6 @@ func TestTrackingReporterLatency(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	serverLimitInterval := time.Millisecond * 500
-	serverLimit = NewWeightedRateLimitByDuration(serverLimitInterval)
-	serverLimitRetry := NewWeightedRateLimitByDuration(serverLimitInterval)
 	sm := http.NewServeMux()
 	sm.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -151,43 +144,6 @@ func TestMain(m *testing.M) {
 	sm.HandleFunc("/error", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, err := io.WriteString(w, `{"error":true}`)
-		if err != nil {
-			log.Fatal(err)
-		}
-	})
-	sm.HandleFunc("/timeout", func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(time.Millisecond * 100)
-		w.WriteHeader(http.StatusGatewayTimeout)
-	})
-	sm.HandleFunc("/rate", func(w http.ResponseWriter, _ *http.Request) {
-		if !serverLimit.limiter.Allow() {
-			http.Error(w,
-				http.StatusText(http.StatusTooManyRequests),
-				http.StatusTooManyRequests)
-			_, err := io.WriteString(w, `{"response":false}`)
-			if err != nil {
-				log.Fatal(err)
-			}
-			return
-		}
-		_, err := io.WriteString(w, `{"response":true}`)
-		if err != nil {
-			log.Fatal(err)
-		}
-	})
-	sm.HandleFunc("/rate-retry", func(w http.ResponseWriter, _ *http.Request) {
-		if !serverLimitRetry.limiter.Allow() {
-			w.Header().Add("Retry-After", strconv.Itoa(int(math.Round(serverLimitInterval.Seconds()))))
-			http.Error(w,
-				http.StatusText(http.StatusTooManyRequests),
-				http.StatusTooManyRequests)
-			_, err := io.WriteString(w, `{"response":false}`)
-			if err != nil {
-				log.Fatal(err)
-			}
-			return
-		}
-		_, err := io.WriteString(w, `{"response":true}`)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -307,6 +263,7 @@ func TestDoRequest(t *testing.T) {
 	t.Parallel()
 	r, err := New("test", new(http.Client), WithLimiter(globalshell))
 	require.NoError(t, err, "New requester must not error")
+	t.Cleanup(func() { assert.NoError(t, r.Shutdown(), "Shutdown should not error") })
 
 	ctx := t.Context()
 	err = (*Requester)(nil).SendPayload(ctx, Unset, nil, UnauthenticatedRequest)
@@ -355,20 +312,6 @@ func TestDoRequest(t *testing.T) {
 	}, UnauthenticatedRequest)
 	require.ErrorIs(t, err, newError)
 
-	r._HTTPClient, err = newProtectedClient(common.NewHTTPClientWithTimeout(0))
-	require.NoError(t, err, "newProtectedClient must not error")
-
-	// timeout checker
-	err = r._HTTPClient.setHTTPClientTimeout(time.Millisecond * 50)
-	require.NoError(t, err, "setHTTPClientTimeout must not error")
-	err = r.SendPayload(ctx, UnAuth, func() (*Item, error) {
-		return &Item{Path: testURL + "/timeout"}, nil
-	}, UnauthenticatedRequest)
-	require.ErrorIs(t, err, errFailedToRetryRequest)
-	// reset timeout
-	err = r._HTTPClient.setHTTPClientTimeout(0)
-	require.NoError(t, err, "setHTTPClientTimeout must not error")
-
 	// Check JSON
 	var resp struct {
 		Response bool `json:"response"`
@@ -403,30 +346,73 @@ func TestDoRequest(t *testing.T) {
 	require.NoError(t, err, "SendPayload must not error")
 	require.False(t, respErr.Error, "Error must be false")
 
-	// Check client side rate limit
-	var ec common.ErrorCollector
-	for range 5 {
-		ec.Go(func() error {
-			var resp struct {
-				Response bool `json:"response"`
-			}
-			if err := r.SendPayload(ctx, Auth, func() (*Item, error) {
-				return &Item{
-					Method: http.MethodGet,
-					Path:   testURL + "/rate",
-					Result: &resp,
-				}, nil
-			}, AuthenticatedRequest); err != nil {
-				return fmt.Errorf("SendPayload error: %w", err)
-			}
-			if !resp.Response {
-				return fmt.Errorf("unexpected response: %+v", resp)
-			}
-			return nil
+	t.Run("client timeout", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) { //nolint:thelper,nolintlint // synctest provides its own test context
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				// Both responses take longer than the initial client timeout.
+				time.Sleep(100 * time.Millisecond)
+				if req.URL.Path == "/timeout" {
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			r, err := New("test", server.Client(), WithLimiter(NewBasicRateLimit(time.Second, 100, 1)))
+			require.NoError(t, err, "New requester must not error")
+			t.Cleanup(func() { assert.NoError(t, r.Shutdown(), "Shutdown should not error") })
+			require.NoError(t, r.SetHTTPClientTimeout(50*time.Millisecond), "SetHTTPClientTimeout must set the timeout")
+			err = r.SendPayload(t.Context(), UnAuth, func() (*Item, error) {
+				return &Item{Path: server.URL + "/timeout"}, nil
+			}, UnauthenticatedRequest)
+			require.ErrorIs(t, err, errFailedToRetryRequest, "client timeouts must be reported")
+			assert.ErrorIs(t, err, errExceedsMaxRetries, "client timeouts should exhaust retries")
+			assert.ErrorIs(t, err, context.DeadlineExceeded, "the client deadline should cause the failure")
+			require.NoError(t, r.SetHTTPClientTimeout(0), "SetHTTPClientTimeout must reset the timeout")
+			err = r.SendPayload(t.Context(), UnAuth, func() (*Item, error) {
+				return &Item{Path: server.URL}, nil
+			}, UnauthenticatedRequest)
+			require.NoError(t, err, "a request after resetting the timeout must succeed")
 		})
-	}
-
-	require.NoError(t, ec.Collect(), "Collect must return no errors")
+	})
+	t.Run("client rate limiting", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) { //nolint:thelper,nolintlint // synctest provides its own test context
+			limit := NewWeightedRateLimitByDuration(500 * time.Millisecond)
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if !limit.limiter.Allow() {
+					http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+					return
+				}
+				_, err := io.WriteString(w, `{"response":true}`)
+				assert.NoError(t, err, "writing a response should succeed")
+			}))
+			const interval = 600 * time.Millisecond
+			r, err := New("test", server.Client(), WithLimiter(RateLimitDefinitions{Auth: NewWeightedRateLimitByDuration(interval)}))
+			require.NoError(t, err, "New requester must not error")
+			t.Cleanup(func() { assert.NoError(t, r.Shutdown(), "Shutdown should not error") })
+			start := time.Now()
+			var ec common.ErrorCollector
+			for range 5 {
+				ec.Go(func() error {
+					var resp struct {
+						Response bool `json:"response"`
+					}
+					if err := r.SendPayload(WithRetryNotAllowed(t.Context()), Auth, func() (*Item, error) {
+						return &Item{Method: http.MethodGet, Path: server.URL + "/rate", Result: &resp}, nil
+					}, AuthenticatedRequest); err != nil {
+						return fmt.Errorf("SendPayload error: %w", err)
+					}
+					if !resp.Response {
+						return fmt.Errorf("unexpected response: %+v", resp)
+					}
+					return nil
+				})
+			}
+			require.NoError(t, ec.Collect(), "all five requests must succeed")
+			assert.Equal(t, 4*interval, time.Since(start), "five requests should take four refill intervals")
+		})
+	})
 }
 
 func TestExecuteRequestClosesResponseBody(t *testing.T) {
@@ -1013,34 +999,46 @@ func TestDoRequest_NoContent(t *testing.T) {
 func TestDoRequest_Retries(t *testing.T) {
 	t.Parallel()
 
-	r, err := New("test", new(http.Client), WithBackoff(func(int) time.Duration { return 0 }))
-	require.NoError(t, err, "New requester must not error")
+	synctest.Test(t, func(t *testing.T) { //nolint:thelper,nolintlint // synctest provides its own test context
+		var attempts atomic.Int32
+		limit := NewWeightedRateLimitByDuration(500 * time.Millisecond)
+		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			if !limit.limiter.Allow() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+				return
+			}
+			_, err := io.WriteString(w, `{"response":true}`)
+			assert.NoError(t, err, "writing a response should succeed")
+		}))
+		r, err := New("test", server.Client(), WithBackoff(func(int) time.Duration { return 0 }))
+		require.NoError(t, err, "New requester must not error")
+		t.Cleanup(func() { assert.NoError(t, r.Shutdown(), "Shutdown should not error") })
+		start := time.Now()
+		var ec common.ErrorCollector
+		for range 4 {
+			ec.Go(func() error {
+				var resp struct {
+					Response bool `json:"response"`
+				}
+				if err := r.SendPayload(t.Context(), Auth, func() (*Item, error) {
+					// Skip the timed mutex so that concurrent requests cannot block the simulated clock.
+					return &Item{Method: http.MethodGet, Path: server.URL + "/rate-retry", Result: &resp, NonceEnabled: true}, nil
+				}, AuthenticatedRequest); err != nil {
+					return fmt.Errorf("SendPayload error: %w", err)
+				}
+				if !resp.Response {
+					return fmt.Errorf("unexpected response: %+v", resp)
+				}
+				return nil
+			})
+		}
 
-	var ec common.ErrorCollector
-	for range 4 {
-		ec.Go(func() error {
-			var resp struct {
-				Response bool `json:"response"`
-			}
-			itemFn := func() (*Item, error) {
-				return &Item{
-					Method: http.MethodGet,
-					Path:   testURL + "/rate-retry",
-					Result: &resp,
-				}, nil
-			}
-
-			if err := r.SendPayload(t.Context(), Auth, itemFn, AuthenticatedRequest); err != nil {
-				return fmt.Errorf("SendPayload error: %w", err)
-			}
-			if !resp.Response {
-				return fmt.Errorf("unexpected response: %+v", resp)
-			}
-			return nil
-		})
-	}
-
-	require.NoError(t, ec.Collect(), "Collect must return no errors")
+		require.NoError(t, ec.Collect(), "Collect must return no errors")
+		assert.Equal(t, int32(10), attempts.Load(), "the four requests should take one, two, three and four attempts")
+		assert.Equal(t, 3*time.Second, time.Since(start), "the last request should wait three Retry-After intervals")
+	})
 }
 
 func TestDoRequest_RetryNonRecoverable(t *testing.T) {
@@ -1262,33 +1260,27 @@ func TestSetProxy(t *testing.T) {
 }
 
 func TestBasicLimiter(t *testing.T) {
-	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-	})}
-	r, err := New("test", client, WithLimiter(NewBasicRateLimit(time.Second, 1, 1)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	i := Item{Path: "http://www.google.com", Method: http.MethodGet}
-	ctx := t.Context()
-
-	tn := time.Now()
-	err = r.SendPayload(ctx, Unset, func() (*Item, error) { return &i, nil }, UnauthenticatedRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = r.SendPayload(ctx, Unset, func() (*Item, error) { return &i, nil }, UnauthenticatedRequest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if time.Since(tn) < time.Second {
-		t.Error("rate limit issues")
-	}
-
-	ctx, cancel := context.WithDeadline(ctx, tn.Add(time.Nanosecond))
-	defer cancel()
-	err = r.SendPayload(ctx, Unset, func() (*Item, error) { return &i, nil }, UnauthenticatedRequest)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) { //nolint:thelper,nolintlint // synctest provides its own test context
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		})}
+		r, err := New("test", client, WithLimiter(NewBasicRateLimit(time.Second, 1, 1)))
+		require.NoError(t, err, "New requester must not error")
+		t.Cleanup(func() { assert.NoError(t, r.Shutdown(), "Shutdown should not error") })
+		i := Item{Path: "http://www.google.com", Method: http.MethodGet}
+		send := func(ctx context.Context) error {
+			return r.SendPayload(ctx, Unset, func() (*Item, error) { return &i, nil }, UnauthenticatedRequest)
+		}
+		start := time.Now()
+		require.NoError(t, send(t.Context()), "the first request must succeed")
+		assert.Zero(t, time.Since(start), "the first request should be immediate")
+		require.NoError(t, send(t.Context()), "the second request must succeed")
+		assert.Equal(t, time.Second, time.Since(start), "the next request should wait one interval")
+		ctx, cancel := context.WithDeadline(t.Context(), start.Add(time.Nanosecond))
+		defer cancel()
+		require.ErrorIs(t, send(ctx), context.DeadlineExceeded, "an expired deadline must prevent the request")
+	})
 }
 
 func TestSendPayloadRateLimitBarrierWithoutLimiter(t *testing.T) {

@@ -43,7 +43,7 @@ func renameExchange(config []byte, from, to string) ([]byte, error) {
 	if err != nil {
 		return config, err
 	}
-	var renames []int
+	renames := make(map[int]bool)
 	var held bool
 	for i := range exchanges {
 		var exchange struct {
@@ -56,22 +56,26 @@ func renameExchange(config []byte, from, to string) ([]byte, error) {
 		case strings.EqualFold(exchange.Name, to):
 			held = true
 		case strings.EqualFold(exchange.Name, from):
-			renames = append(renames, i)
+			renames[i] = true
 		}
 	}
 	if held && len(renames) != 0 {
 		return config, fmt.Errorf("%w: remove either %s or %s", errExchangeNameConflict, from, to)
 	}
-	for _, i := range renames {
-		if config, err = setString(config, to, "exchanges", index(i), "name"); err != nil {
-			return config, err
-		}
-	}
 	renameBankAccount := func(account []byte) ([]byte, error) {
 		return renameListed(account, "supportedExchanges", from, to)
 	}
-	for i := range exchanges {
-		if config, err = editArray(config, renameBankAccount, "exchanges", index(i), "bankAccounts"); err != nil {
+	// Resolve bank accounts within each exchange. Looking up each nested path
+	// from the root repeatedly scans the entire exchanges array.
+	for i, entry := range exchanges {
+		edited, err := editArray(entry, renameBankAccount, "bankAccounts")
+		if err == nil && renames[i] {
+			edited, err = setString(edited, to, "name")
+		}
+		if err == nil && string(edited) != string(entry) {
+			config, err = set(config, edited, "exchanges", index(i))
+		}
+		if err != nil {
 			return config, err
 		}
 	}

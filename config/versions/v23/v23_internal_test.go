@@ -156,6 +156,25 @@ func TestRenameExchange(t *testing.T) {
 		assert.Equal(t, in, string(out), "renameExchange should return the config unchanged on error")
 	})
 
+	t.Run("invalid name after a matching exchange", func(t *testing.T) {
+		t.Parallel()
+		in := `{"exchanges":[{"name":"GateIO","bankAccounts":[{"supportedExchanges":"GateIO"}]},{"name":42}]}`
+		out, err := renameExchange([]byte(in), oldName, newName)
+		var typeErr *json.UnmarshalTypeError
+		require.ErrorAs(t, err, &typeErr, "an invalid name must return the JSON type error")
+		assert.Equal(t, in, string(out), "an invalid entry should leave earlier entries untouched")
+	})
+
+	t.Run("malformed client accounts after an exchange rename", func(t *testing.T) {
+		t.Parallel()
+		in := `{"exchanges":[{"name":"GateIO"}],"bankAccounts":[1,]}`
+		out, err := renameExchange([]byte(in), oldName, newName)
+		var syntaxErr *json.SyntaxError
+		require.ErrorAs(t, err, &syntaxErr, "an invalid account must return the JSON syntax error")
+		want := []byte(`{"exchanges":[{"name":"Gate"}],"bankAccounts":[1,]}`)
+		assert.Equal(t, want, out, "the result should include the completed exchange rename")
+	})
+
 	for _, tc := range []struct {
 		name, input, from, to, expected string
 		err                             error
@@ -173,6 +192,48 @@ func TestRenameExchange(t *testing.T) {
 			from:     oldName,
 			to:       newName,
 			expected: `{"exchanges":[{"name":"Kraken","bankAccounts":[{"supportedExchanges":"Kraken,Gate"},{"supportedExchanges":"ALL"}]}]}`,
+		},
+		{
+			name:     "a null entry leaves the neighbouring exchange in place",
+			input:    `{"exchanges":[null,{"name":"GateIO"}]}`,
+			from:     oldName,
+			to:       newName,
+			expected: `{"exchanges":[null,{"name":"Gate"}]}`,
+		},
+		{
+			name:     "destination with an outdated exchange list",
+			input:    `{"exchanges":[{"name":"Gate","bankAccounts":[{"supportedExchanges":"GateIO, Kraken"}]}]}`,
+			from:     oldName,
+			to:       newName,
+			expected: `{"exchanges":[{"name":"Gate","bankAccounts":[{"supportedExchanges":"Gate, Kraken"}]}]}`,
+		},
+		{
+			name:     "an exchange already matching both names keeps its spelling",
+			input:    `{"exchanges":[{"name":"gate"}]}`,
+			from:     "GATE",
+			to:       newName,
+			expected: `{"exchanges":[{"name":"gate"}]}`,
+		},
+		{
+			name:     "rename an exchange and its bank accounts together",
+			input:    `{"Exchanges":[{"Name":"GateIO","BankAccounts":[{"SupportedExchanges":"gateio, Kraken"}],"enabled":false},{"name":"Kraken","bankAccounts":[{"supportedExchanges":"GateIOX"}]},{"name":"GATEIO","other":42}]}`,
+			from:     oldName,
+			to:       newName,
+			expected: `{"Exchanges":[{"Name":"Gate","BankAccounts":[{"SupportedExchanges":"Gate, Kraken"}],"enabled":false},{"name":"Kraken","bankAccounts":[{"supportedExchanges":"GateIOX"}]},{"name":"Gate","other":42}]}`,
+		},
+		{
+			name:     "downgrade bank accounts on other exchanges",
+			input:    `{"exchanges":[{"name":"Kraken","bankAccounts":[{"supportedExchanges":"ALL"},{"supportedExchanges":"Gate,GateIOX"}]},{"name":"Gate","bankAccounts":[{"supportedExchanges":"gate"}]}]}`,
+			from:     newName,
+			to:       oldName,
+			expected: `{"exchanges":[{"name":"Kraken","bankAccounts":[{"supportedExchanges":"ALL"},{"supportedExchanges":"GateIO,GateIOX"}]},{"name":"GateIO","bankAccounts":[{"supportedExchanges":"GateIO"}]}]}`,
+		},
+		{
+			name:  "destination before source leaves the entire document unchanged",
+			input: `{"exchanges":[{"name":"Gate","bankAccounts":[{"supportedExchanges":"GateIO"}]},{"name":"gateio"}]}`,
+			from:  oldName,
+			to:    newName,
+			err:   errExchangeNameConflict,
 		},
 		{
 			name:     "client bank accounts",
@@ -208,6 +269,13 @@ func TestRenameExchange(t *testing.T) {
 			from:  oldName,
 			to:    newName,
 			err:   errExchangeNameConflict,
+		},
+		{
+			name:  "cannot set a name on a null entry",
+			input: `{"exchanges":[null]}`,
+			from:  "",
+			to:    newName,
+			err:   jsonparser.KeyPathNotFoundError,
 		},
 		{
 			name:  "unterminated exchanges",
