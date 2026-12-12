@@ -348,8 +348,7 @@ func TestGetActiveOrdersToleratesUncatalogedSymbol(t *testing.T) {
 		_, _ = w.Write([]byte(`[{"symbol":"BTCUSDT","orderId":"b1","price":"20000","origQty":"1","executedQty":"1","cummulativeQuoteQty":"20000","type":"LIMIT","side":"BUY","status":"FILLED","time":1736409765000},{"symbol":"DOGEUSDT","orderId":"d1","price":"0.1","origQty":"100","executedQty":"0","type":"LIMIT","side":"BUY","status":"NEW","time":1736409765000}]`))
 	}))
 	btc := currency.NewBTCUSDT()
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, false), "storing available pairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, true), "storing enabled pairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{btc})
 
 	orders, err := e.GetActiveOrders(t.Context(), &order.MultiOrderRequest{AssetType: asset.Spot, Pairs: currency.Pairs{btc}, Side: order.AnySide, Type: order.AnyType})
 	require.NoError(t, err, "GetActiveOrders must not fail the whole listing because of one uncataloged symbol")
@@ -374,8 +373,7 @@ func TestUpdateOrderbookStampsVenueTime(t *testing.T) {
 		_, _ = w.Write([]byte(`{"lastUpdateId":123456,"bids":[["20000","1"]],"asks":[["20001","2"]],"timestamp":1736409765000}`))
 	}))
 	btc := currency.NewBTCUSDT()
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, false), "storing available pairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, true), "storing enabled pairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{btc})
 
 	ob, err := e.UpdateOrderbook(t.Context(), btc, asset.Spot)
 	require.NoError(t, err, "UpdateOrderbook must not error")
@@ -912,8 +910,7 @@ func TestGetActiveOrdersAverageExecutedPrice(t *testing.T) {
 		_, _ = w.Write([]byte("[" + filledMarketOrderSDK77 + "]"))
 	}))
 	kas := currency.NewPair(currency.NewCode("KAS"), currency.USDT)
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{kas}, false), "storing available pairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{kas}, true), "storing enabled pairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{kas})
 	orders, err := e.GetActiveOrders(t.Context(), &order.MultiOrderRequest{AssetType: asset.Spot, Pairs: currency.Pairs{kas}, Side: order.AnySide, Type: order.AnyType})
 	require.NoError(t, err, "GetActiveOrders must not error")
 	require.Len(t, orders, 1, "the single order must be returned")
@@ -990,8 +987,7 @@ func TestGetOrderHistoryReportsTriggerPrice(t *testing.T) {
 	e := newSignedTestExchange(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`[{"symbol":"KASUSDT","orderId":"1","price":"0.035","origQty":"100","executedQty":"0","stopPrice":"0.03","type":"LIMIT","side":"SELL","status":"NEW","time":1736409765000}]`))
 	}))
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{kas}, false), "storing available pairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{kas}, true), "storing enabled pairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{kas})
 	orders, err := e.GetOrderHistory(t.Context(), &order.MultiOrderRequest{
 		AssetType: asset.Spot, Pairs: currency.Pairs{kas}, Side: order.AnySide, Type: order.AnyType,
 	})

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -160,17 +159,15 @@ func TestGetAccountBalanceTags(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, privateAccBalance, r.URL.Path, "request path should be the balance endpoint")
-				_, err := fmt.Fprintf(w, `{"status":"0000","data":%s}`, tc.data)
-				assert.NoError(t, err, "writing the balance response should not error")
-			}))
 			ex := new(Exchange)
 			require.NoError(t, testexch.Setup(ex), "Setup must not error")
 			ex.API.AuthenticatedSupport = true
 			ex.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, privateAccBalance, r.URL.Path, "request path should be the balance endpoint")
+				_, err := fmt.Fprintf(w, `{"status":"0000","data":%s}`, tc.data)
+				assert.NoError(t, err, "writing the balance response should not error")
+			}, exchange.RestSpot)
 
 			got, err := ex.GetAccountBalance(t.Context(), "")
 			require.ErrorIs(t, err, tc.err, "GetAccountBalance must return the expected error")

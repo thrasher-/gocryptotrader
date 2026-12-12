@@ -637,6 +637,7 @@ func withdrawalType(t WithdrawalType) string {
 }
 
 // GetRecentTrades returns the most recent trades for a currency and asset
+// Bitstamp only exposes recent trades, so GetHistoricTrades uses the unsupported default
 func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, assetType asset.Item) ([]trade.Data, error) {
 	if p.IsEmpty() {
 		return nil, currency.ErrCurrencyPairEmpty
@@ -676,17 +677,14 @@ func (e *Exchange) GetRecentTrades(ctx context.Context, p currency.Pair, assetTy
 	return resp, nil
 }
 
-// GetHistoricTrades is not supported as the API only returns recent trades
-func (e *Exchange) GetHistoricTrades(_ context.Context, _ currency.Pair, _ asset.Item, _, _ time.Time) ([]trade.Data, error) {
-	return nil, common.ErrFunctionNotSupported
-}
-
 // SubmitOrder submits a new order
 // Market orders with a QuoteAmount are placed as instant orders, which do not support reduce only orders. Perpetual
 // contract orders use cross margin unless isolated margin is requested, and are sent with a leverage, as the API
 // requires one on limit, market and instant buy orders; when Leverage is not set, the current leverage setting is
 // fetched first, which costs a request before the order is placed.
 // Trailing stop orders follow the market by a TrackingValue percentage once the TriggerPrice is reached
+// Bitstamp replaces a modified order with a new ID the order manager cannot track. Fills in flight can also
+// push the replacement amount past the requested total, so ModifyOrder remains unsupported
 func (e *Exchange) SubmitOrder(ctx context.Context, s *order.Submit) (*order.SubmitResponse, error) {
 	if err := s.Validate(e.GetTradingRequirements()); err != nil {
 		return nil, err
@@ -939,13 +937,6 @@ func setLimitOrderTimeInForce(req *LimitOrderRequest, tif order.TimeInForce, end
 	return nil
 }
 
-// ModifyOrder is not supported, as Bitstamp replaces a modified order with a new order under a new order ID, which the
-// order manager cannot follow, and takes the replacement's own amount, which executions in flight can push past the
-// order's new total
-func (e *Exchange) ModifyOrder(context.Context, *order.Modify) (*order.ModifyResponse, error) {
-	return nil, common.ErrFunctionNotSupported
-}
-
 // executedAmount returns the base currency amount executed by an order's transactions, summed as decimals so that it
 // carries no float residue. A transaction without a base amount is an error rather than nothing executed, as a
 // modification would otherwise place its amount again
@@ -966,6 +957,7 @@ func executedAmount(transactions []OrderTransaction, base currency.Code) (decima
 }
 
 // CancelOrder cancels an order by its order ID, or by its client order ID when the order ID is not set
+// Bitstamp has no endpoint for cancelling a batch of orders by ID
 func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 	if err := o.Validate(); err != nil {
 		return err
@@ -981,11 +973,6 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 	}
 	_, err := e.CancelExistingOrder(ctx, req)
 	return err
-}
-
-// CancelBatchOrders is not supported as the API has no batch cancel endpoint
-func (e *Exchange) CancelBatchOrders(_ context.Context, _ []order.Cancel) (*order.CancelBatchResponse, error) {
-	return nil, common.ErrFunctionNotSupported
 }
 
 // CancelAllOrders cancels all orders for a currency pair, or for every market of the asset type when no pair is set
@@ -1776,15 +1763,9 @@ func (e *Exchange) GetHistoricCandlesExtended(ctx context.Context, pair currency
 	if err != nil {
 		return nil, err
 	}
-	timeSeries := make([]kline.Candle, 0, req.Size())
-	for x := range req.RangeHolder.Ranges {
-		candles, err := e.candlesInRange(ctx, req.RequestFormatted, req.ExchangeInterval, req.RangeHolder.Ranges[x].Start.Time, req.RangeHolder.Ranges[x].End.Time)
-		if err != nil {
-			return nil, err
-		}
-		timeSeries = append(timeSeries, candles...)
-	}
-	return req.ProcessResponse(timeSeries)
+	return req.FetchRanges(func(from, to time.Time) ([]kline.Candle, error) {
+		return e.candlesInRange(ctx, req.RequestFormatted, req.ExchangeInterval, from, to)
+	})
 }
 
 // candlesInRange returns the candles starting within a time range

@@ -3,7 +3,6 @@ package gate
 import (
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"testing"
@@ -89,14 +88,12 @@ func TestGetDualInvestmentOrderList(t *testing.T) {
 		ex.SkipAuthCheck = true
 		require.NoError(t, ex.DisableRateLimiter(), "DisableRateLimiter must not error")
 		var query url.Values
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/v4/earn/dual/orders", r.URL.Path, "request path should be the dual investment orders endpoint")
 			query = r.URL.Query()
 			_, err := fmt.Fprint(w, `[]`)
 			assert.NoError(t, err, "writing dual investment orders should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 		from, to := time.Now().Add(time.Hour*24), time.Now().Add(time.Hour*24*30)
 		ctx := t.Context()
 		// Cases share ex and its server's captured query, so they run in order
@@ -688,13 +685,11 @@ func TestGetFixedTermProducts(t *testing.T) {
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		// Fixed-term endpoints report failures inside a 200 response envelope
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/v4/earn/fixed-term/product", r.URL.Path, "request path should be the fixed-term product list")
 			_, err := fmt.Fprint(w, `{"code":-1,"message":"Service is busy. Please try again later.","data":null,"timestamp":1791854276}`)
 			assert.NoError(t, err, "writing the fixed-term error envelope should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		_, err := ex.GetFixedTermProducts(t.Context(), currency.EMPTYCODE, 0, 1, 10)
 		assert.ErrorContains(t, err, "Service is busy", "GetFixedTermProducts should surface the envelope error")

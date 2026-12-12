@@ -204,19 +204,16 @@ func TestFuturesEditOrderSendsClientOrderID(t *testing.T) {
 	t.Parallel()
 
 	query := make(chan url.Values, 1)
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query <- r.URL.Query()
-		_, err := fmt.Fprint(w, `{"result":"success"}`)
-		assert.NoError(t, err, "writing the edit response should not error")
-	}))
-
 	ex := new(Exchange)
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	ex.SkipAuthCheck = true
 	ex.API.AuthenticatedSupport = true
 	ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "dGVzdC1zZWNyZXQ="})
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
+		query <- r.URL.Query()
+		_, err := fmt.Fprint(w, `{"result":"success"}`)
+		assert.NoError(t, err, "writing the edit response should not error")
+	}, exchange.RestFutures)
 
 	_, err := ex.FuturesEditOrder(t.Context(), "", "client-edit-42", 5.2, 1, 0)
 	require.NoError(t, err, "FuturesEditOrder must not error")
@@ -781,16 +778,11 @@ func TestGetOHLCMapsCandleTuples(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, "/0/public/OHLC", r.URL.Path, "request path should target the OHLC endpoint")
 				_, err := fmt.Fprintf(w, `{"error":[],"result":{"XXBTZUSD":%s}}`, tc.candles)
 				assert.NoError(t, err, "writing the candle response should not error")
-			}))
-
-			ex := new(Exchange)
-			require.NoError(t, testexch.Setup(ex), "Setup must not error")
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+			}, exchange.RestSpot)
 
 			ohlc, err := ex.GetOHLC(t.Context(), currency.NewPairWithDelimiter("XXBT", "ZUSD", ""), "1440")
 			if tc.errIs != nil {
@@ -2484,20 +2476,17 @@ func TestFuturesTickerVolumeUnits(t *testing.T) {
 func TestUpdateTickersFuturesVolumes(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ex := new(Exchange)
+	require.NoError(t, testexch.Setup(ex), "Setup must not error")
+	ex.Name = t.Name()
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		// trimmed from GET /derivatives/api/v3/tickers
 		_, err := fmt.Fprint(w, `{"result":"success","tickers":[
 			{"symbol":"PI_XBTUSD","last":78830.5,"vol24h":474950,"volumeQuote":474950,"markPrice":78772.81,"open24h":79131},
 			{"symbol":"PF_XBTUSD","last":78796,"vol24h":5549.4529,"volumeQuote":435684124.1957,"markPrice":78799.09,"open24h":79180}
 		]}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestFutures)
 	require.NoError(t, ex.UpdateTickers(t.Context(), asset.Futures), "UpdateTickers must not error")
 
 	inverse, err := ticker.GetTicker(ex.Name, currency.NewPairWithDelimiter("PI", "XBTUSD", "_"), asset.Futures)

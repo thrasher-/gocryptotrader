@@ -17,7 +17,6 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
-	"github.com/thrasher-corp/gocryptotrader/exchange/stream"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/fill"
@@ -27,6 +26,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 )
 
 const (
@@ -506,8 +506,7 @@ func TestKeepSubscribeKeyAlive(t *testing.T) {
 		ex := newTestServerExchange(t, server.handler(t))
 		conn := &recordingConnection{connected: true}
 		// A full data handler refuses the failures the renewer relays, which it logs instead
-		ex.Websocket.DataHandler = stream.NewRelay(1)
-		require.NoError(t, ex.Websocket.DataHandler.Send(t.Context(), "filler"), "Send must fill the data handler")
+		ex.Websocket.DataHandler = mockws.FullRelay(t)
 		shutdown := make(chan struct{})
 		ex.subscribeKeys.set(conn, testSubscribeKey)
 		ex.Websocket.Wg.Add(1)
@@ -982,8 +981,7 @@ func TestWebsocketProcessOrderUpdate(t *testing.T) {
 			require.ErrorIs(t, ex.wsProcessOrderUpdate(t.Context(), &websocketMessage{}), common.ErrNoResponse, "wsProcessOrderUpdate must report a frame without its update")
 		})
 		t.Run("update it couldn't relay", func(t *testing.T) {
-			ex.Websocket.DataHandler = stream.NewRelay(1)
-			require.NoError(t, ex.Websocket.DataHandler.Send(t.Context(), "filler"), "Send must fill the data handler")
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.Error(t, ex.wsProcessOrderUpdate(t.Context(), orderUpdateMessage(t, frames[0])), "wsProcessOrderUpdate should report an update it couldn't relay")
 		})
 	})

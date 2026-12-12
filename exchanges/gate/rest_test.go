@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -186,9 +185,7 @@ func TestUnixSeconds(t *testing.T) {
 func TestSendUnversionedHTTPRequest(t *testing.T) {
 	t.Parallel()
 
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 		var body string
 		switch r.URL.Path {
 		case "/apiw/v2/ok":
@@ -206,9 +203,7 @@ func TestSendUnversionedHTTPRequest(t *testing.T) {
 		}
 		_, err := w.Write([]byte(body))
 		assert.NoError(t, err, "Write should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.EdgeCase1.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.EdgeCase1)
 
 	var result struct {
 		Value string `json:"value"`
@@ -361,9 +356,7 @@ func TestSendHTTPRequest(t *testing.T) {
 func TestSendPublicPostRequest(t *testing.T) {
 	t.Parallel()
 
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method, "request method should be POST")
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"), "request should carry a JSON body")
 		assert.Empty(t, r.Header.Get("KEY"), "request should not be signed")
@@ -385,9 +378,7 @@ func TestSendPublicPostRequest(t *testing.T) {
 		}
 		_, err = w.Write([]byte(resp))
 		assert.NoError(t, err, "Write should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	body := &struct {
 		Contracts []string `json:"contracts"`
 	}{Contracts: []string{"BTC_USDT"}}
@@ -481,7 +472,7 @@ func TestSendAuthenticatedHTTPRequest(t *testing.T) {
 	assert.ErrorIs(t, err, exchange.ErrCredentialsAreEmpty, "SendAuthenticatedHTTPRequest should error without credentials")
 
 	noContent := newRoutedExchange(t, nil)
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	testexch.ServeHTTP(t, noContent, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Status", "204")
 		if r.URL.Path == "/api/v4/stray-body" {
 			_, err := fmt.Fprint(w, `{"value":"pool"}`)
@@ -489,9 +480,7 @@ func TestSendAuthenticatedHTTPRequest(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	}))
-	require.NoError(t, noContent.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, noContent.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	assert.NoError(t, noContent.SendAuthenticatedHTTPRequest(t.Context(), exchange.RestSpot, spotAccountsEPL, http.MethodDelete, "empty", nil, nil, nil), "SendAuthenticatedHTTPRequest should accept an empty reply when it expects no result")
 	err = noContent.SendAuthenticatedHTTPRequest(t.Context(), exchange.RestSpot, spotAccountsEPL, http.MethodDelete, "empty", nil, nil, &result)
 	assert.ErrorIs(t, err, request.ErrAuthRequestFailed, "SendAuthenticatedHTTPRequest should fail an empty reply when it expects a result")
@@ -614,11 +603,7 @@ func newServedExchange(t *testing.T, handler http.HandlerFunc) *Exchange {
 	ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
 	ex.SkipAuthCheck = true
 	require.NoError(t, ex.DisableRateLimiter(), "DisableRateLimiter must not error")
-	server := httptest.NewTestServer(t, handler)
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	for _, u := range []exchange.URL{exchange.RestSpot, exchange.RestFutures} {
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(u.String(), server.URL), "SetRunningURL must not error")
-	}
+	testexch.ServeHTTP(t, ex, handler, exchange.RestSpot, exchange.RestFutures)
 	return ex
 }
 
@@ -751,12 +736,10 @@ func TestWalletAccountType(t *testing.T) {
 // recorded body as Go formatted text but in a request body as JSON
 func futuresLocalServerExchange(t *testing.T, handler http.HandlerFunc) *Exchange {
 	t.Helper()
-	server := httptest.NewTestServer(t, handler)
 	ex := new(Exchange)
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	testexch.ServeHTTP(t, ex, handler, exchange.RestSpot)
 	ex.API.AuthenticatedSupport = true
 	ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
 	return ex

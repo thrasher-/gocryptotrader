@@ -1749,7 +1749,7 @@ func TestUpdateTicker(t *testing.T) {
 				require.NoError(t, ex.UpdatePairs(currency.Pairs{tc.pair}, tc.asset, true), "mocked options pair must be enabled")
 			}
 
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodGet, r.Method, "ticker request method should be GET")
 				assert.Equal(t, tc.expectedPath, r.URL.Path, "ticker request path should match the asset endpoint")
 				if tc.asset == asset.Options {
@@ -1761,10 +1761,7 @@ func TestUpdateTicker(t *testing.T) {
 				assert.Equal(t, tc.pair.String(), r.URL.Query().Get("contract"), "ticker request contract should match the pair")
 				_, err := fmt.Fprintf(w, `[{"contract":%q,"last":"118.4","low_24h":"99.2","high_24h":"132.5","volume_24h_base":"5526","volume_24h_quote":"1665006","mark_price":"118.35","index_price":"118.36"}]`, tc.pair.String())
 				assert.NoError(t, err, "mocked ticker response should be written")
-			}))
-
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+			}, exchange.RestSpot)
 
 			got, err := ex.UpdateTicker(t.Context(), tc.pair, tc.asset)
 			require.NoError(t, err, "mocked ticker retrieval must succeed")
@@ -1856,16 +1853,14 @@ func TestSetLeverage(t *testing.T) {
 		var mu sync.Mutex
 		var gotPath string
 		var gotQuery url.Values
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodPost, r.Method, "leverage request method should be POST")
 			mu.Lock()
 			gotPath, gotQuery = r.URL.Path, r.URL.Query()
 			mu.Unlock()
 			_, err := fmt.Fprint(w, `{"contract":"BTC_USDT","leverage":"0"}`)
 			assert.NoError(t, err, "writing the position should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		pairs := mockTestPairs()
 		ctx := t.Context()
@@ -1953,7 +1948,7 @@ func TestFetchTradablePairs(t *testing.T) {
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		ex.Name = "GateTradableMarginPairs"
 
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodGet, r.Method, "request method should be GET")
 			switch r.URL.Path {
 			case "/api/v4/spot/currency_pairs":
@@ -1968,10 +1963,7 @@ func TestFetchTradablePairs(t *testing.T) {
 			default:
 				http.NotFound(w, r)
 			}
-		}))
-
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		marginPairs, err := ex.FetchTradablePairs(t.Context(), asset.Margin)
 		require.NoError(t, err, "FetchTradablePairs must not error for margin")
@@ -1988,9 +1980,7 @@ func TestFetchTradablePairs(t *testing.T) {
 
 	t.Run("perpetual contract types", func(t *testing.T) {
 		t.Parallel()
-		ex := new(Exchange)
-		require.NoError(t, testexch.Setup(ex), "Setup must not error")
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 			// Each settlement lists a contract of the other margin type, which the asset must leave out
 			var err error
 			switch r.URL.Path {
@@ -2002,9 +1992,7 @@ func TestFetchTradablePairs(t *testing.T) {
 				http.NotFound(w, r)
 			}
 			assert.NoError(t, err, "writing contracts should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		ctx := t.Context()
 		// Cases share the exchange and run in order
@@ -2097,15 +2085,13 @@ func TestUpdateTickers(t *testing.T) {
 		require.NoError(t, ex.UpdatePairs(currency.Pairs{put, call}, asset.Options, true), "UpdatePairs must not error")
 
 		var requests atomic.Int64
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			assert.Equal(t, "/api/v4/options/tickers", r.URL.Path, "request should reach the options tickers endpoint")
 			assert.Equal(t, "BTC_USDT", r.URL.Query().Get("underlying"), "request should name the underlying")
 			_, err := fmt.Fprintf(w, `[{"name":%q,"mark_price":"118.35","index_price":"100000.25"},{"name":%q,"mark_price":"7.5","index_price":"100000.25"}]`, put, call)
 			assert.NoError(t, err, "writing the tickers should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		require.NoError(t, ex.UpdateTickers(t.Context(), asset.Options), "UpdateTickers must not error")
 		assert.Equal(t, int64(1), requests.Load(), "UpdateTickers should request the tickers of an underlying once")
@@ -2205,7 +2191,7 @@ func TestUpdateTickers(t *testing.T) {
 				require.NoError(t, ex.UpdatePairs(currency.Pairs{tc.pair}, tc.asset, true), "mocked options pair must be enabled")
 			}
 
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodGet, r.Method, "ticker request method should be GET")
 				assert.Equal(t, tc.expectedPath, r.URL.Path, "ticker request path should match the asset endpoint")
 				if tc.asset == asset.Options {
@@ -2217,10 +2203,7 @@ func TestUpdateTickers(t *testing.T) {
 				assert.Empty(t, r.URL.Query().Get("contract"), "bulk ticker request should not filter by contract")
 				_, err := fmt.Fprintf(w, `[{"contract":%q,"last":"118.4","low_24h":"99.2","high_24h":"132.5","volume_24h":"745487577","volume_24h_quote":"1665006","mark_price":"118.35","index_price":"118.36"}]`, tc.pair.String())
 				assert.NoError(t, err, "mocked ticker response should be written")
-			}))
-
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+			}, exchange.RestSpot)
 
 			require.NoError(t, ex.UpdateTickers(t.Context(), tc.asset), "mocked bulk ticker update must succeed")
 			got, err := ticker.GetTicker(ex.Name, tc.pair, tc.asset)
@@ -3106,7 +3089,7 @@ func TestGetActiveOrders(t *testing.T) {
 		ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
 		ex.SkipAuthCheck = true
 		require.NoError(t, ex.DisableRateLimiter(), "DisableRateLimiter must not error")
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/v4/spot/open_orders", r.URL.Path, "request path should be the open orders endpoint")
 			assert.Empty(t, r.URL.Query().Get("account"), "request should list every account's open orders")
 			labels := []string{"spot", "unified", "margin", "cross_margin", "", "bogus"}
@@ -3116,9 +3099,7 @@ func TestGetActiveOrders(t *testing.T) {
 			}
 			_, err := fmt.Fprintf(w, `[{"currency_pair":"BTC_USDT","total":%d,"orders":[%s]}]`, len(orders), strings.Join(orders, ","))
 			assert.NoError(t, err, "writing open orders should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		ctx := t.Context()
 		// Cases share the exchange and run in order
@@ -4035,7 +4016,7 @@ func newHourlyCandleExchange(t *testing.T) *Exchange {
 	ex := new(Exchange)
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	require.NoError(t, storeTestPairs(ex), "storeTestPairs must not error")
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		// The window opening at 08:00 widens to the three hour period it falls in, which opens at 06:00
 		assert.Equal(t, "1h", query.Get("interval"), "request should ask for the interval the candles are built from")
@@ -4051,9 +4032,7 @@ func newHourlyCandleExchange(t *testing.T) *Exchange {
 		}
 		_, err := fmt.Fprint(w, "["+strings.Join(candles, ",")+"]")
 		assert.NoError(t, err, "writing the candles should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	return ex
 }
 
@@ -4067,7 +4046,7 @@ func TestUpdateOrderExecutionLimits(t *testing.T) {
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		ex.Name = "GateProductBorrowMinimums"
 
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodGet, r.Method, "request method should be GET")
 			switch r.URL.Path {
 			case "/api/v4/spot/currency_pairs":
@@ -4082,10 +4061,7 @@ func TestUpdateOrderExecutionLimits(t *testing.T) {
 			default:
 				http.NotFound(w, r)
 			}
-		}))
-
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		pair := currency.NewBTCUSDT()
 		require.NoError(t, ex.UpdateOrderExecutionLimits(t.Context(), asset.Margin), "UpdateOrderExecutionLimits must not error for margin")
@@ -4713,7 +4689,7 @@ func TestGetOpenInterest(t *testing.T) {
 		const ethContract = `{"name":"ETH_USDT","type":"direct","quanto_multiplier":"0.01","index_price":"2000","position_size":500}`
 
 		var requests atomic.Int64
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			assert.NotContains(t, r.URL.Path, "contract_stats", "open interest should not reach the contract stats endpoint")
 			body := "[" + btcContract + "," + ethContract + "]"
@@ -4722,15 +4698,12 @@ func TestGetOpenInterest(t *testing.T) {
 			}
 			_, err := fmt.Fprint(w, body)
 			assert.NoError(t, err, "writing the contracts response should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		btcPair := currency.NewPairWithDelimiter("BTC", "USDT", currency.UnderscoreDelimiter)
 		ethPair := currency.NewPairWithDelimiter("ETH", "USDT", currency.UnderscoreDelimiter)
 		pairs := currency.Pairs{btcPair, ethPair}
-		require.NoError(t, ex.CurrencyPairs.StorePairs(asset.USDTMarginedFutures, pairs, false), "StorePairs must not error for available pairs")
-		require.NoError(t, ex.CurrencyPairs.StorePairs(asset.USDTMarginedFutures, pairs, true), "StorePairs must not error for enabled pairs")
+		testexch.SetPairs(t, ex, asset.USDTMarginedFutures, pairs)
 
 		btc := key.PairAsset{Base: currency.BTC.Item, Quote: currency.USDT.Item, Asset: asset.USDTMarginedFutures}
 		eth := key.PairAsset{Base: currency.ETH.Item, Quote: currency.USDT.Item, Asset: asset.USDTMarginedFutures}
@@ -5009,8 +4982,7 @@ func TestGetCurrencyTradeURL(t *testing.T) { //nolint:tparallel // top-level par
 
 	ex := newIsolatedExchange(t)
 	ethusd := currency.NewPairWithDelimiter("ETH", "USD", currency.UnderscoreDelimiter)
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.CoinMarginedFutures, currency.Pairs{ethusd}, false), "StorePairs must add the contract")
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.CoinMarginedFutures, currency.Pairs{ethusd}, true), "StorePairs must enable the contract")
+	testexch.SetPairs(t, ex, asset.CoinMarginedFutures, currency.Pairs{ethusd})
 	_, err = ex.GetCurrencyTradeURL(t.Context(), asset.CoinMarginedFutures, ethusd)
 	assert.ErrorIs(t, err, errInvalidSettlementBase, "GetCurrencyTradeURL should reject a coin-margined contract without a settlement")
 }
@@ -5688,8 +5660,7 @@ func getMarketDataPair(t *testing.T, ex *Exchange, a asset.Item, hasData deliver
 	pair := getActiveDeliveryPair(t, hasData)
 	deliveryEx := newTestExchange(t)
 	deliveryEx.Name = t.Name()
-	require.NoError(t, deliveryEx.CurrencyPairs.StorePairs(a, currency.Pairs{pair}, false), "StorePairs must not error for available pairs")
-	require.NoError(t, deliveryEx.CurrencyPairs.StorePairs(a, currency.Pairs{pair}, true), "StorePairs must not error for enabled pairs")
+	testexch.SetPairs(t, deliveryEx, a, currency.Pairs{pair})
 	return deliveryEx, pair
 }
 

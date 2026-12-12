@@ -3071,3 +3071,80 @@ func TestMessageID(t *testing.T) {
 	require.NoError(t, err, "MessageID must return a valid UUID")
 	assert.Equal(t, byte(7), u[6]>>4, "MessageID should return a V7 uuid") // RFC 9562 version nibble
 }
+
+func TestCancelBatchOrders(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).CancelBatchOrders(t.Context(), nil)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "CancelBatchOrders should report unsupported batch order cancellation")
+	assert.Nil(t, got, "CancelBatchOrders should return no result")
+}
+
+func TestModifyOrder(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).ModifyOrder(t.Context(), nil)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "ModifyOrder should report unsupported order modification")
+	assert.Nil(t, got, "ModifyOrder should return no result")
+}
+
+func TestGetAccountFundingHistory(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetAccountFundingHistory(t.Context())
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetAccountFundingHistory should report unsupported account funding history")
+	assert.Nil(t, got, "GetAccountFundingHistory should return no result")
+}
+
+func TestGetFuturesContractDetails(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetFuturesContractDetails(t.Context(), asset.Spot)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetFuturesContractDetails should report unsupported futures contract details")
+	assert.Nil(t, got, "GetFuturesContractDetails should return no result")
+}
+
+func TestGetLatestFundingRates(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetLatestFundingRates(t.Context(), nil)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetLatestFundingRates should report unsupported funding rates")
+	assert.Nil(t, got, "GetLatestFundingRates should return no result")
+}
+
+func TestGetHistoricTrades(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetHistoricTrades(t.Context(), btcusdPair, asset.Spot, time.Time{}, time.Time{})
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetHistoricTrades should report unsupported trade history")
+	assert.Nil(t, got, "GetHistoricTrades should return no result")
+}
+
+func TestGetHistoricCandles(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetHistoricCandles(t.Context(), btcusdPair, asset.Spot, kline.OneMin, time.Time{}, time.Time{})
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetHistoricCandles should report unsupported historical candles")
+	assert.Nil(t, got, "GetHistoricCandles should return no result")
+}
+
+func TestGetHistoricCandlesExtended(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetHistoricCandlesExtended(t.Context(), btcusdPair, asset.Spot, kline.OneMin, time.Time{}, time.Time{})
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetHistoricCandlesExtended should report unsupported extended historical candles")
+	assert.Nil(t, got, "GetHistoricCandlesExtended should return no result")
+}
+
+func TestGetWithdrawalsHistory(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).GetWithdrawalsHistory(t.Context(), currency.BTC, asset.Spot)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "GetWithdrawalsHistory should report unsupported withdrawal history")
+	assert.Nil(t, got, "GetWithdrawalsHistory should return no result")
+}
+
+func TestWithdrawFiatFunds(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).WithdrawFiatFunds(t.Context(), nil)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "WithdrawFiatFunds should report unsupported fiat withdrawals")
+	assert.Nil(t, got, "WithdrawFiatFunds should return no result")
+}
+
+func TestWithdrawFiatFundsToInternationalBank(t *testing.T) {
+	t.Parallel()
+	got, err := new(Base).WithdrawFiatFundsToInternationalBank(t.Context(), nil)
+	assert.ErrorIs(t, err, common.ErrFunctionNotSupported, "WithdrawFiatFundsToInternationalBank should report unsupported international fiat withdrawals")
+	assert.Nil(t, got, "WithdrawFiatFundsToInternationalBank should return no result")
+}

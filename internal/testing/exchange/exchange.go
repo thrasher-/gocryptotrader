@@ -30,6 +30,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchange/stream"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
+	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/mock"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
@@ -254,6 +255,41 @@ func RequestsWhileRecording(t *testing.T, e exchange.IBotExchange, tests map[str
 	refuse.mu.Lock()
 	defer refuse.mu.Unlock()
 	return slices.Clone(refuse.sent)
+}
+
+// NewHTTPExchange sets up a fresh exchange and serves the selected endpoints with handler.
+// Use ServeHTTP directly when a test needs to configure the exchange first.
+func NewHTTPExchange[T any, PT interface {
+	*T
+	exchange.IBotExchange
+}](tb testing.TB, handler http.HandlerFunc, endpoints ...exchange.URL) *T {
+	tb.Helper()
+	e := PT(new(T))
+	require.NoError(tb, Setup(e), "Setup must not error")
+	ServeHTTP(tb, e, handler, endpoints...)
+	return e
+}
+
+// ServeHTTP routes the selected endpoints of a configured test exchange to an in-memory server.
+// The caller owns the exchange and chooses its credentials and rate limits.
+func ServeHTTP(tb testing.TB, e exchange.IBotExchange, handler http.HandlerFunc, endpoints ...exchange.URL) {
+	tb.Helper()
+	require.NotEmpty(tb, endpoints, "ServeHTTP must have at least one endpoint")
+	require.NotNil(tb, handler, "ServeHTTP must have a handler")
+	server := httptest.NewTestServer(tb, handler)
+	b := e.GetBase()
+	require.NoError(tb, b.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
+	for _, endpoint := range endpoints {
+		require.NoErrorf(tb, b.API.Endpoints.SetRunningURL(endpoint.String(), server.URL), "SetRunningURL must not error for %s", endpoint)
+	}
+}
+
+// SetPairs replaces both the available and enabled pairs for an asset on the test exchange.
+func SetPairs(tb testing.TB, e exchange.IBotExchange, a asset.Item, pairs currency.Pairs) {
+	tb.Helper()
+	pm := &e.GetBase().CurrencyPairs
+	require.NoErrorf(tb, pm.StorePairs(a, pairs, false), "storing available %s pairs must not error", a)
+	require.NoErrorf(tb, pm.StorePairs(a, pairs, true), "storing enabled %s pairs must not error", a)
 }
 
 // MockWebsocketInstance creates a new Exchange instance with a mock websocket instance and HTTP server

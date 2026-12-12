@@ -5182,13 +5182,11 @@ func TestQuoteVolumeReachesTheTicker(t *testing.T) {
 	const stats = `"stats":{"volume_usd":4.7,"volume_notional":23.25,"volume":0.5}`
 
 	// REST first, so the store holds only what UpdateTicker wrote when it is read back
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		// Trimmed from GET /api/v2/public/ticker
 		_, err := fmt.Fprint(w, `{"result":{"instrument_name":"`+instrument+`",`+stats+`}}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestFutures)
 
 	p, err := currency.NewPairFromString(instrument)
 	require.NoError(t, err, "NewPairFromString must not error")
@@ -5554,12 +5552,10 @@ func TestTickerPathsAgree(t *testing.T) {
 		}
 	}
 	// REST first, so the store holds only what UpdateTicker wrote when it is read back
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := fmt.Fprint(w, `{"result":`+data+`}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestFutures)
 	tick, err := ex.UpdateTicker(t.Context(), perp, asset.Futures)
 	require.NoError(t, err, "UpdateTicker must not error")
 	assert.Equal(t, exp, tick, "UpdateTicker should record what both channels record")

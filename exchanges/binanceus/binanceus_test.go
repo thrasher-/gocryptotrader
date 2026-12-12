@@ -4,7 +4,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	reflects "reflect"
 	"strconv"
@@ -217,15 +216,13 @@ func TestSubmitOrder(t *testing.T) {
 		ex.SkipAuthCheck = true
 		ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
 		var requests atomic.Int64
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			assert.Equal(t, http.MethodPost, r.Method, "method should be POST")
 			assert.Equal(t, "/api/v3/order", r.URL.Path, "path should match the new order endpoint")
 			_, err := w.Write([]byte(raw))
 			assert.NoError(t, err, "response should be written")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpotSupplementary)
 
 		resp, err := ex.SubmitOrder(t.Context(), &order.Submit{
 			Exchange:  ex.Name,
@@ -783,12 +780,10 @@ func newMockedExchange(t *testing.T, response string) *Exchange {
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	ex.SkipAuthCheck = true
 	ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write([]byte(response))
 		assert.NoError(t, err, "response should be written")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpotSupplementary)
 	return ex
 }
 
@@ -825,15 +820,13 @@ func TestExecuteSubAccountTransferPreservesFractionalAmount(t *testing.T) {
 			require.NoError(t, testexch.Setup(ex), "exchange setup must succeed")
 			ex.SkipAuthCheck = true
 			ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodPost, r.Method, "method should be POST")
 				assert.Equal(t, "/sapi/v3/sub-account/transfer", r.URL.Path, "path should match the transfer endpoint")
 				assert.Equal(t, tc.want, r.URL.Query().Get("amount"), "amount should retain its precision")
 				_, err := w.Write([]byte(`{"success":true,"txnId":"123"}`))
 				assert.NoError(t, err, "response should be written")
-			}))
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "HTTP client must be set")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "local endpoint must be set")
+			}, exchange.RestSpotSupplementary)
 			response, err := ex.ExecuteSubAccountTransfer(t.Context(), &SubAccountTransferRequestParams{
 				FromEmail: "sender@example.com", ToEmail: "receiver@example.com", Asset: "BTC", Amount: tc.amount,
 			})
@@ -1299,15 +1292,13 @@ func TestWithdrawCryptoPreservesFractionalAmount(t *testing.T) {
 			require.NoError(t, testexch.Setup(ex))
 			ex.SkipAuthCheck = true
 			ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodPost, r.Method)
 				assert.Equal(t, "/sapi/v1/capital/withdraw/apply", r.URL.Path)
 				assert.Equal(t, tc.want, r.URL.Query().Get("amount"))
 				_, err := w.Write([]byte(`{"id":"withdrawal-id"}`))
 				assert.NoError(t, err)
-			}))
-			require.NoError(t, ex.SetHTTPClient(server.Client()))
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL))
+			}, exchange.RestSpotSupplementary)
 			id, err := ex.WithdrawCrypto(t.Context(), &withdraw.Request{
 				Currency: currency.BTC,
 				Crypto:   withdraw.CryptoRequest{Chain: "BTC", Address: "test-address"},
@@ -1368,16 +1359,14 @@ func TestFiatHistoryForwardsOrderID(t *testing.T) {
 				ex.SkipAuthCheck = true
 				ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
 				var requests atomic.Int64
-				server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
 					assert.Equal(t, tc.path, r.URL.Path, "request should target the documented endpoint")
 					assert.Equal(t, orderID != "", r.URL.Query().Has("orderId"), "orderId should only be sent when set")
 					assert.Equal(t, orderID, r.URL.Query().Get("orderId"), "orderId should match the supplied value")
 					_, err := w.Write([]byte(`{"assetLogRecordList":[]}`))
 					assert.NoError(t, err, "writing the response should not error")
-				}))
-				require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-				require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "SetRunningURL must not error")
+				}, exchange.RestSpotSupplementary)
 				_, err := tc.history(ex, t.Context(), &FiatWithdrawalRequestParams{FiatCurrency: "USD", OrderID: orderID})
 				require.NoError(t, err, "fiat history request must not error")
 				assert.Equal(t, int64(1), requests.Load(), "exactly one request should reach the server")
@@ -1424,15 +1413,13 @@ func TestFiatHistoryEndTimeAndNilParams(t *testing.T) {
 				ex.SkipAuthCheck = true
 				ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
 				var requests atomic.Int64
-				server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
 					assert.Equal(t, row.startTime, r.URL.Query()["startTime"], "startTime should match the expected values")
 					assert.Equal(t, row.endTime, r.URL.Query()["endTime"], "endTime should match the expected values")
 					_, err := w.Write([]byte(`{"assetLogRecordList":[]}`))
 					assert.NoError(t, err, "writing the response should not error")
-				}))
-				require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-				require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "SetRunningURL must not error")
+				}, exchange.RestSpotSupplementary)
 				_, err := tc.history(ex, t.Context(), &row.params)
 				require.NoError(t, err, "fiat history request must not error")
 				assert.Equal(t, int64(1), requests.Load(), "exactly one request should reach the server")

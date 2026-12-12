@@ -1127,3 +1127,124 @@ func TestSetupWebsocket(t *testing.T) {
 		}, 10*time.Second, 10*time.Millisecond, "SetupWebsocket should forget an exchange once it is collected")
 	})
 }
+
+// httptest.Server documents this URL for its in-memory network. Its client can reach the handler at any host.
+const inMemoryServerURL = "http://example.com"
+
+func TestNewHTTPExchange(t *testing.T) {
+	t.Parallel()
+	handler := func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, `{"serverTime":1711933200123}`)
+		assert.NoError(t, err, "writing the exchange info should not error")
+	}
+	single := NewHTTPExchange[binance.Exchange](t, handler, exchange.RestSpotSupplementary)
+	require.Equal(t, inMemoryServerURL, single.API.Endpoints.GetURLMap()[exchange.RestSpotSupplementary.String()], "NewHTTPExchange must redirect a single endpoint")
+	info, err := single.GetExchangeInfo(t.Context())
+	require.NoError(t, err, "GetExchangeInfo must reach a single configured endpoint")
+	assert.Equal(t, int64(1711933200123), info.ServerTime.Time().UnixMilli(), "the single endpoint should return the served time")
+
+	ex := NewHTTPExchange[binance.Exchange](t, handler, exchange.RestSpotSupplementary, exchange.RestUSDTMargined)
+	spot, err := ex.API.Endpoints.GetURL(exchange.RestSpotSupplementary)
+	require.NoError(t, err, "GetURL must find the spot endpoint")
+	futures, err := ex.API.Endpoints.GetURL(exchange.RestUSDTMargined)
+	require.NoError(t, err, "GetURL must find the futures endpoint")
+	require.Equal(t, inMemoryServerURL, spot, "NewHTTPExchange must redirect the spot endpoint")
+	require.Equal(t, inMemoryServerURL, futures, "NewHTTPExchange must redirect the futures endpoint")
+	info, err = ex.GetExchangeInfo(t.Context())
+	require.NoError(t, err, "GetExchangeInfo must reach the configured handler")
+	assert.Equal(t, int64(1711933200123), info.ServerTime.Time().UnixMilli(), "GetExchangeInfo should return the served time")
+	serverTime, err := ex.UServerTime(t.Context())
+	require.NoError(t, err, "UServerTime must reach the same handler")
+	assert.Equal(t, int64(1711933200123), serverTime.UnixMilli(), "UServerTime should return the served time")
+
+	failures := testutils.RecordFailures(t, func(tb testing.TB) {
+		tb.Helper()
+		NewHTTPExchange[sharedtestvalues.CustomEx](tb, handler, exchange.RestSpot)
+	})
+	require.Len(t, failures, 1, "NewHTTPExchange must stop on setup failure")
+	assert.Contains(t, failures[0], config.ErrExchangeNotFound.Error(), "NewHTTPExchange should report the missing configuration")
+
+	failures = testutils.RecordFailures(t, func(tb testing.TB) {
+		tb.Helper()
+		NewHTTPExchange[binance.Exchange](tb, handler)
+	})
+	require.Len(t, failures, 1, "NewHTTPExchange must stop on routing failure")
+	assert.Contains(t, failures[0], "at least one endpoint", "NewHTTPExchange should report missing endpoints")
+}
+
+func TestServeHTTP(t *testing.T) {
+	t.Parallel()
+	ex := new(binance.Exchange)
+	require.NoError(t, Setup(ex), "Setup must not error")
+	original := ex.API.Endpoints.GetURLMap()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/test", r.URL.Path, "the handler should receive the request path")
+		_, err := io.WriteString(w, `{"value":42}`)
+		assert.NoError(t, err, "writing the response should not error")
+	}
+	ServeHTTP(t, ex, handler, exchange.RestSpot, exchange.RestUSDTMargined)
+	for _, endpoint := range []exchange.URL{exchange.RestSpot, exchange.RestUSDTMargined} {
+		addr, err := ex.API.Endpoints.GetURL(endpoint)
+		require.NoError(t, err, "GetURL must find the routed endpoint")
+		require.Equal(t, inMemoryServerURL, addr, "ServeHTTP must redirect the selected endpoint to the test server")
+		original[endpoint.String()] = inMemoryServerURL
+		var result map[string]int
+		err = ex.Requester.SendPayload(t.Context(), request.Unset, func() (*request.Item, error) {
+			return &request.Item{Method: http.MethodGet, Path: addr + "/test", Result: &result}, nil
+		}, request.UnauthenticatedRequest)
+		require.NoErrorf(t, err, "SendPayload must reach the test server for %s", endpoint)
+		assert.Equal(t, map[string]int{"value": 42}, result, "the response should come from the supplied handler")
+	}
+	assert.Equal(t, original, ex.API.Endpoints.GetURLMap(), "ServeHTTP should leave all other endpoints unchanged")
+
+	for _, tc := range []struct {
+		name      string
+		ex        *binance.Exchange
+		handler   http.HandlerFunc
+		endpoints []exchange.URL
+		want      string
+	}{
+		{name: "no endpoints", handler: handler, want: "at least one endpoint"},
+		{name: "no handler", endpoints: []exchange.URL{exchange.RestSpot}, want: "must have a handler"},
+		{name: "unconfigured exchange", ex: new(binance.Exchange), handler: handler, endpoints: []exchange.URL{exchange.RestSpot}, want: "SetHTTPClient"},
+		{name: "invalid endpoint", ex: ex, handler: handler, endpoints: []exchange.URL{^exchange.URL(0)}, want: "SetRunningURL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			failures := testutils.RecordFailures(t, func(tb testing.TB) {
+				tb.Helper()
+				ServeHTTP(tb, tc.ex, tc.handler, tc.endpoints...)
+			})
+			require.Len(t, failures, 1, "ServeHTTP must stop on the first failure")
+			assert.Contains(t, failures[0], tc.want, "ServeHTTP should identify the failed setup step")
+		})
+	}
+}
+
+func TestSetPairs(t *testing.T) {
+	t.Parallel()
+	ex := new(binance.Exchange)
+	pairs := currency.Pairs{currency.NewBTCUSDT(), currency.NewBTCUSD()}
+	SetPairs(t, ex, asset.Spot, pairs)
+	SetPairs(t, ex, asset.Futures, pairs[:1])
+	for _, enabled := range []bool{false, true} {
+		got, err := ex.CurrencyPairs.GetPairs(asset.Spot, enabled)
+		require.NoError(t, err, "GetPairs must find the stored spot pairs")
+		assert.Equal(t, pairs, got, "SetPairs should set both lists without changing another asset")
+	}
+	SetPairs(t, ex, asset.Spot, nil)
+	for _, enabled := range []bool{false, true} {
+		got, err := ex.CurrencyPairs.GetPairs(asset.Spot, enabled)
+		require.NoError(t, err, "GetPairs must find the cleared asset")
+		assert.Empty(t, got, "SetPairs should clear both lists for an empty input")
+		got, err = ex.CurrencyPairs.GetPairs(asset.Futures, enabled)
+		require.NoError(t, err, "GetPairs must find the futures pairs after clearing spot")
+		assert.Equal(t, pairs[:1], got, "clearing spot should preserve both futures lists")
+	}
+	failures := testutils.RecordFailures(t, func(tb testing.TB) {
+		tb.Helper()
+		SetPairs(tb, ex, asset.Empty, pairs)
+	})
+	require.Len(t, failures, 1, "SetPairs must stop on an invalid asset")
+	assert.Contains(t, failures[0], asset.ErrNotSupported.Error(), "SetPairs should report the asset error")
+}

@@ -28,6 +28,8 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	testutils "github.com/thrasher-corp/gocryptotrader/internal/testing/utils"
+	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 	"github.com/thrasher-corp/gocryptotrader/types"
 	"github.com/thrasher-corp/gocryptotrader/types/decimal"
 )
@@ -446,7 +448,7 @@ func TestProcessOrderEvent(t *testing.T) {
 	replacement, ok := (<-ex.Websocket.DataHandler.C).Data.([]order.Detail)
 	require.True(t, ok, "a replacement must be relayed as order details")
 	assert.Len(t, replacement, 2, "the payload should hold the replacement and the order it replaced")
-	ex.Websocket.DataHandler = fullDataHandler(t)
+	ex.Websocket.DataHandler = mockws.FullRelay(t)
 	assert.Error(t, ex.processOrderEvent(t.Context(), orderEventReplaced, &OrderEventData{ID: 2, OriginalOrderID: 1}, wsPerpetualPair, asset.PerpetualContract), "processOrderEvent should error when the data handler refuses a replacement")
 
 	t.Run("live", func(t *testing.T) {
@@ -477,27 +479,41 @@ func orderEventFrame(eventID, preEventID string, orderID uint64) []byte {
 }
 
 // relayedOrderIDs returns the IDs of the orders relayed to the data handler since it was last read
-func relayedOrderIDs(t *testing.T, ex *Exchange) []string {
-	t.Helper()
-	var ids []string
-	for {
-		select {
-		case p := <-ex.Websocket.DataHandler.C:
-			d, ok := p.Data.(*order.Detail)
-			require.Truef(t, ok, "the data handler must only receive order details, not %T %v", p.Data, p.Data)
-			ids = append(ids, d.OrderID)
-		default:
-			return ids
-		}
+func relayedOrderIDs(tb testing.TB, ex *Exchange) []string {
+	tb.Helper()
+	payloads := mockws.Drain(ex.Websocket.DataHandler)
+	if len(payloads) == 0 {
+		return nil
 	}
+	ids := make([]string, len(payloads))
+	for i, data := range payloads {
+		d, ok := data.(*order.Detail)
+		require.Truef(tb, ok, "the data handler must only receive order details, got %T %v", data, data)
+		ids[i] = d.OrderID
+	}
+	return ids
 }
 
-// fullDataHandler returns a data handler whose buffer is full, so it refuses everything sent to it
-func fullDataHandler(t *testing.T) *stream.Relay {
-	t.Helper()
-	r := stream.NewRelay(1)
-	require.NoError(t, r.Send(t.Context(), "filler"), "Send must not error")
-	return r
+func TestRelayedOrderIDs(t *testing.T) {
+	t.Parallel()
+	ex := newWebsocketTestInstance(t)
+	assert.Nil(t, relayedOrderIDs(t, ex), "an empty relay should return nil")
+	for _, id := range []string{"second", "first"} {
+		require.NoError(t, ex.Websocket.DataHandler.Send(t.Context(), &order.Detail{OrderID: id}), "Send must queue the order")
+	}
+	assert.Equal(t, []string{"second", "first"}, relayedOrderIDs(t, ex), "the IDs should follow relay order")
+	assert.Nil(t, relayedOrderIDs(t, ex), "the orders should only be consumed once")
+	t.Run("unexpected payload", func(t *testing.T) {
+		t.Parallel()
+		ex := newWebsocketTestInstance(t)
+		require.NoError(t, ex.Websocket.DataHandler.Send(t.Context(), 42), "Send must queue a non-order message")
+		failures := testutils.RecordFailures(t, func(tb testing.TB) {
+			tb.Helper()
+			relayedOrderIDs(tb, ex)
+		})
+		require.Len(t, failures, 1, "relayedOrderIDs must reject the wrong payload type")
+		assert.Contains(t, failures[0], "got int", "relayedOrderIDs should report the unexpected type")
+	})
 }
 
 // newOrderEventsTestExchange returns an exchange whose account order data requests return events event-N for order N,
@@ -816,7 +832,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 			t.Parallel()
 			ex, sinceIDs := newOrderEventsTestExchange(t, nil)
 			require.NoError(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-1", "event-0", 1)), "the first event must be processed")
-			ex.Websocket.DataHandler = fullDataHandler(t)
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.Error(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-2", "event-1", 2)), "a refused event should error")
 			ex.Websocket.DataHandler = stream.NewRelay(100)
 			require.NoError(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-3", "event-2", 3)), "the next event must be processed")
@@ -827,7 +843,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				ex, sinceIDs := newOrderEventsTestExchange(t, nil)
-				ex.Websocket.DataHandler = fullDataHandler(t)
+				ex.Websocket.DataHandler = mockws.FullRelay(t)
 				assert.Error(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-1", preEventID, 1)), "a refused event should error")
 				ex.Websocket.DataHandler = stream.NewRelay(100)
 				require.NoError(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-2", "event-1", 2)), "the next event must be processed")
@@ -897,7 +913,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 		t.Run("refused event", func(t *testing.T) {
 			t.Parallel()
 			ex, sinceIDs := newOrderEventsTestExchange(t, nil)
-			ex.Websocket.DataHandler = fullDataHandler(t)
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.Error(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-1", "event-0", 1)), "a refused event should error")
 			ex.Websocket.DataHandler = stream.NewRelay(100)
 			require.NoError(t, ex.wsHandleData(t.Context(), nil, orderEventFrame("event-1", "event-0", 1)), "a repeated refused event must be processed")
@@ -1017,7 +1033,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 		t.Run("refused event", func(t *testing.T) {
 			t.Parallel()
 			ex, _ := newOrderEventsTestExchange(t, func(string) bool { return true })
-			ex.Websocket.DataHandler = fullDataHandler(t)
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.Error(t, ex.wsHandleData(t.Context(), nil, frame(1)), "a refused event should error")
 			ex.Websocket.DataHandler = stream.NewRelay(100)
 			ctx := t.Context()
@@ -1179,7 +1195,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 			failing.Store(true)
 			assert.ErrorIs(t, ex.wsHandleData(t.Context(), nil, frame(3)), errOrderEventRecovery, "a failed recovery should be reported")
 			failing.Store(false)
-			ex.Websocket.DataHandler = fullDataHandler(t)
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.ErrorIs(t, ex.wsHandleData(t.Context(), nil, frame(4)), errOrderEventRecovery, "a refused event should be reported")
 			ex.Websocket.DataHandler = stream.NewRelay(100)
 			failing.Store(true)
@@ -1258,7 +1274,7 @@ func TestHandleWebsocketAccountOrder(t *testing.T) {
 			ex, sinceIDs := newOrderEventsTestExchange(t, nil)
 			require.NoError(t, ex.wsHandleData(t.Context(), nil, frame(1)), "the first event must be processed")
 			assert.Equal(t, []string{"1"}, relayedOrderIDs(t, ex), "the first event should be relayed")
-			ex.Websocket.DataHandler = fullDataHandler(t)
+			ex.Websocket.DataHandler = mockws.FullRelay(t)
 			assert.Error(t, ex.wsHandleData(t.Context(), nil, frame(2)), "a refused event should error")
 			ex.Websocket.DataHandler = stream.NewRelay(100)
 			require.NoError(t, ex.wsHandleData(t.Context(), nil, heartbeatReply), "a heartbeat reply must relay a refused event")
@@ -1966,7 +1982,7 @@ func TestIsOrderEventRetryable(t *testing.T) {
 	assert.False(t, isOrderEventRetryable(nil), "a relayed event should not be retried")
 	missingOrderID := fmt.Errorf("%w: order_changed", errOrderIDMissing)
 	assert.False(t, isOrderEventRetryable(missingOrderID), "an event without an order ID should not be retried")
-	assert.True(t, isOrderEventRetryable(fullDataHandler(t).Send(t.Context(), nil)), "an event the data handler refused should be retried")
+	assert.True(t, isOrderEventRetryable(mockws.FullRelay(t).Send(t.Context(), nil)), "an event the data handler refused should be retried")
 }
 
 func TestOrderTypeFromSubtypeID(t *testing.T) {

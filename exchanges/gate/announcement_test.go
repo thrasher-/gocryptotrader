@@ -2,7 +2,6 @@ package gate
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ func TestGetAnnouncementArticles(t *testing.T) {
 	t.Run("unsigned JSON request and envelope error", func(t *testing.T) {
 		t.Parallel()
 		var requests atomic.Int64
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			assert.Equal(t, http.MethodPost, r.Method, "request method should be POST")
 			assert.Equal(t, "/api/v4/ann/list_article", r.URL.Path, "request path should carry the API version")
@@ -35,11 +34,7 @@ func TestGetAnnouncementArticles(t *testing.T) {
 			}
 			_, err := w.Write([]byte(response))
 			assert.NoError(t, err, "writing the response should not error")
-		}))
-		ex := new(Exchange)
-		require.NoError(t, testexch.Setup(ex), "Setup must not error")
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		result, err := ex.GetAnnouncementArticles(t.Context(), &AnnouncementArticlesRequest{Page: 1})
 		require.NoError(t, err, "GetAnnouncementArticles must not error")

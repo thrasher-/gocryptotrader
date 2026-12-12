@@ -2,7 +2,6 @@ package gate
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -205,13 +204,11 @@ func TestGetUserBankCardList(t *testing.T) {
 		ex.Name = t.Name()
 		ex.API.AuthenticatedSupport = true
 		ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/v4/otc/bank/list", r.URL.Path, "request path should be the bank card list")
 			_, err := w.Write([]byte(`{"code":0,"message":"success","data":null,"timestamp":1752051076}`))
 			assert.NoError(t, err, "writing the response should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		_, err := ex.GetUserBankCardList(t.Context())
 		assert.ErrorIs(t, err, common.ErrNoResults, "GetUserBankCardList should report a response without data")

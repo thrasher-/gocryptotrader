@@ -128,26 +128,14 @@ func dataHandlerPayloads(t *testing.T, ex *Exchange) []any {
 	// is closed
 	waitForOrderTotalFetches(t, ex)
 	ex.Websocket.DataHandler.Close()
-	var payloads []any
-	for p := range ex.Websocket.DataHandler.C {
-		payloads = append(payloads, p.Data)
-	}
-	return payloads
+	return mockws.Drain(ex.Websocket.DataHandler)
 }
 
 // relayedPayloads returns the payloads relayed to the data handler since it was last read, and leaves it open
 func relayedPayloads(t *testing.T, ex *Exchange) []any {
 	t.Helper()
 	waitForOrderTotalFetches(t, ex)
-	var payloads []any
-	for {
-		select {
-		case p := <-ex.Websocket.DataHandler.C:
-			payloads = append(payloads, p.Data)
-		default:
-			return payloads
-		}
-	}
+	return mockws.Drain(ex.Websocket.DataHandler)
 }
 
 // newWebsocketServer returns the URL of a websocket server which sends msgs to each connection and then waits for the
@@ -173,20 +161,6 @@ func newWebsocketServer(t *testing.T, msgs ...string) string {
 	// The exchange dials its own connections, so the server listens on the loopback interface
 	s.Start()
 	return "ws" + strings.TrimPrefix(s.URL, "http")
-}
-
-// receiveError returns the next error sent to the data handler
-func receiveError(t *testing.T, ex *Exchange) error {
-	t.Helper()
-	select {
-	case p := <-ex.Websocket.DataHandler.C:
-		err, ok := p.Data.(error)
-		require.Truef(t, ok, "the data handler must receive an error, not %T", p.Data)
-		return err
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "the data handler must receive an error")
-		return nil
-	}
 }
 
 // waitForOrderTotalFetches waits for the fetches of closed orders' totals, failing rather than hanging when one does not
@@ -270,7 +244,7 @@ func TestWebsocketConnections(t *testing.T) {
 		ex.Websocket.SetSubscriptionsNotRequired()
 		t.Cleanup(func() { shutdownWebsocketTestInstance(t, ex) })
 		require.NoError(t, ex.Websocket.Connect(t.Context()), "Connect must not error")
-		assert.ErrorIs(t, receiveError(t, ex), common.ErrParsingWSField, "the connection's messages should be handled, with errors sent to the data handler")
+		assert.ErrorIs(t, mockws.Await[error](t, ex.Websocket.DataHandler, 5*time.Second), common.ErrParsingWSField, "the connection's messages should be handled, with errors sent to the data handler")
 	})
 
 	t.Run("a connection for every two subscriptions", func(t *testing.T) {

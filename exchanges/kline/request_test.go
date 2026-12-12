@@ -1,6 +1,9 @@
 package kline
 
 import (
+	"context"
+	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -385,6 +388,134 @@ func TestRequest_ProcessResponse_OneMonth(t *testing.T) {
 	assert.Equal(t, start, holder.Candles[0].Time)
 	assert.Equal(t, start.AddDate(0, 1, 0), holder.Candles[1].Time)
 	assert.Equal(t, start.AddDate(0, 2, 0), holder.Candles[2].Time)
+}
+
+func TestFetchRanges(t *testing.T) {
+	t.Parallel()
+	pair := currency.NewBTCUSDT()
+	candles := getOneHour()
+	start := candles[0].Time
+	newRequest := func(t *testing.T, limit uint64) *ExtendedRequest {
+		t.Helper()
+		req, err := CreateKlineRequest("test", pair, pair, asset.Spot, OneHour, OneHour, start, start.Add(5*time.Hour), limit)
+		require.NoError(t, err, "CreateKlineRequest must succeed")
+		req.IsExtended = true
+		ranges, err := req.GetRanges(limit)
+		require.NoError(t, err, "GetRanges must succeed")
+		return &ExtendedRequest{Request: req, RangeHolder: ranges}
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  *ExtendedRequest
+		want error
+	}{
+		{name: "nil receiver", want: errNilRequest},
+		{name: "missing request", req: &ExtendedRequest{RangeHolder: &IntervalRangeHolder{}}, want: errNilRequest},
+		{name: "missing ranges", req: &ExtendedRequest{Request: &Request{}}, want: errNilRequest},
+		{name: "nil fetch function", req: newRequest(t, 2), want: common.ErrNilPointer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := tc.req.FetchRanges(nil)
+			assert.ErrorIs(t, err, tc.want, "FetchRanges should reject incomplete input")
+			assert.Nil(t, got, "FetchRanges should return no item for invalid input")
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		limit   uint64
+		windows [][2]int
+	}{
+		{name: "one full request", limit: 5, windows: [][2]int{{0, 5}}},
+		{name: "limit larger than the request", limit: math.MaxUint64, windows: [][2]int{{0, 5}}},
+		{name: "short last request", limit: 2, windows: [][2]int{{0, 2}, {2, 4}, {4, 5}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := newRequest(t, tc.limit)
+			var windows [][2]int
+			got, err := req.FetchRanges(func(from, to time.Time) ([]Candle, error) {
+				first, last := int(from.Sub(start)/time.Hour), int(to.Sub(start)/time.Hour)
+				windows = append(windows, [2]int{first, last})
+				return candles[first:last], nil
+			})
+			require.NoError(t, err, "FetchRanges must process the returned candles")
+			assert.Equal(t, tc.windows, windows, "FetchRanges should request each window once in order")
+			exp := &Item{Exchange: "test", Pair: pair, Asset: asset.Spot, Interval: OneHour, Candles: candles[:5]}
+			assert.Equal(t, exp, got, "FetchRanges should combine the complete series")
+			assert.Equal(t, exp.Candles, req.ProcessedCandles, "FetchRanges should keep processed candles for gap detection")
+		})
+	}
+	t.Run("overlapping pages", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest(t, 3)
+		repeated := candles[2]
+		repeated.Volume = 100
+		got, err := req.FetchRanges(func(from, _ time.Time) ([]Candle, error) {
+			if from.Equal(start) {
+				return slices.Clone(candles[:3]), nil
+			}
+			return []Candle{candles[4], candles[3], repeated}, nil
+		})
+		require.NoError(t, err, "FetchRanges must accept overlapping pages")
+		exp := &Item{Exchange: "test", Pair: pair, Asset: asset.Spot, Interval: OneHour, Candles: candles[:5]}
+		assert.Equal(t, exp, got, "FetchRanges should keep the first candle at the boundary and sort the full series")
+	})
+	t.Run("empty middle page", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest(t, 2)
+		got, err := req.FetchRanges(func(from, to time.Time) ([]Candle, error) {
+			if from.Equal(candles[2].Time) {
+				return nil, nil
+			}
+			return candles[from.Sub(start)/time.Hour : to.Sub(start)/time.Hour], nil
+		})
+		require.NoError(t, err, "FetchRanges must continue after an empty page")
+		exp := &Item{Exchange: "test", Pair: pair, Asset: asset.Spot, Interval: OneHour, Candles: []Candle{
+			candles[0], candles[1], {Time: candles[2].Time}, {Time: candles[3].Time}, candles[4],
+		}}
+		assert.Equal(t, exp, got, "FetchRanges should pad the gap and preserve the last page")
+		assert.False(t, req.RangeHolder.HasDataAtDate(candles[2].Time), "the empty page should remain marked as missing")
+		assert.True(t, req.RangeHolder.HasDataAtDate(candles[4].Time), "the final page should be marked as populated")
+	})
+	t.Run("failed second request", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest(t, 2)
+		calls := 0
+		got, err := req.FetchRanges(func(time.Time, time.Time) ([]Candle, error) {
+			calls++
+			if calls == 1 {
+				return candles[:2], nil
+			}
+			return nil, context.Canceled
+		})
+		assert.ErrorIs(t, err, context.Canceled, "FetchRanges should preserve the fetch error")
+		assert.Equal(t, 2, calls, "FetchRanges should stop on the first error")
+		assert.Nil(t, got, "FetchRanges should discard partial results")
+		assert.Nil(t, req.ProcessedCandles, "FetchRanges should skip processing on failure")
+	})
+	t.Run("empty responses", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest(t, 2)
+		got, err := req.FetchRanges(func(time.Time, time.Time) ([]Candle, error) { return nil, nil })
+		assert.ErrorIs(t, err, ErrNoTimeSeriesDataToConvert, "FetchRanges should propagate processing errors")
+		assert.Nil(t, got, "FetchRanges should return no item without candle data")
+	})
+	t.Run("no ranges", func(t *testing.T) {
+		t.Parallel()
+		// An empty range list must be rejected before allocating for the implied candle count, which cannot fit in a slice.
+		req := &ExtendedRequest{
+			Request:     &Request{Start: start, End: start.Add(time.Duration(math.MaxInt64)), ExchangeInterval: Interval(time.Nanosecond)},
+			RangeHolder: &IntervalRangeHolder{},
+		}
+		got, err := req.FetchRanges(func(time.Time, time.Time) ([]Candle, error) {
+			assert.Fail(t, "FetchRanges should skip the callback without ranges")
+			return nil, nil
+		})
+		assert.ErrorIs(t, err, ErrNoTimeSeriesDataToConvert, "FetchRanges should report missing candle data")
+		assert.Nil(t, got, "FetchRanges should return no item without ranges")
+	})
 }
 
 func TestExtendedRequest_ProcessResponse(t *testing.T) {

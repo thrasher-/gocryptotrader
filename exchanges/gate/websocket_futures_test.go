@@ -34,6 +34,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 	"github.com/thrasher-corp/gocryptotrader/types"
 	"github.com/thrasher-corp/gocryptotrader/types/decimal"
 )
@@ -544,10 +545,7 @@ func TestFuturesDataHandler(t *testing.T) {
 
 				require.NoError(t, ex.WebsocketHandleFuturesData(ctx, nil, payloads[i], asset.USDTMarginedFutures),
 					"WebsocketHandleFuturesData must process the captured position update")
-				require.Len(t, ex.Websocket.DataHandler.C, 1, "WebsocketHandleFuturesData must relay the captured position update")
-				message := <-ex.Websocket.DataHandler.C
-				positions, ok := message.Data.([]futures.Position)
-				require.True(t, ok, "captured payload must emit canonical futures positions")
+				positions := mockws.Receive[[]futures.Position](t, ex.Websocket.DataHandler)
 				require.Len(t, positions, 1, "captured payload must emit one position")
 				position := positions[0]
 				assert.Equal(t, order.Open, position.Status, "position status should be open")
@@ -640,10 +638,7 @@ func TestProcessPositionCloseData(t *testing.T) {
 			payload := []byte(`{"time":1541505434,"channel":"futures.position_closes","event":"update","result":[{"contract":"BTC_USD","pnl":-0.000624354791,"side":"long","text":"` + tt.text + `","time":1547198562,"time_ms":1547198562123,"user":"211xxxx"}]}`)
 			require.NoError(t, ex.processPositionCloseData(t.Context(), payload, asset.CoinMarginedFutures),
 				"processPositionCloseData must process the close update")
-			require.Len(t, ex.Websocket.DataHandler.C, 1, "processPositionCloseData must relay the close update")
-			message := <-ex.Websocket.DataHandler.C
-			positions, ok := message.Data.([]futures.Position)
-			require.True(t, ok, "position close must emit canonical futures positions")
+			positions := mockws.Receive[[]futures.Position](t, ex.Websocket.DataHandler)
 			require.Len(t, positions, 1, "position close must emit one position")
 			assert.Equal(t, order.Closed, positions[0].Status, "position close status should identify a completed lifecycle")
 			assert.Equal(t, tt.riskStatus, positions[0].RiskStatus, "position risk status should preserve its close cause")
@@ -1346,10 +1341,7 @@ func TestProcessFuturesUserTrades(t *testing.T) {
 				ex.Websocket.Fills.Setup(true, ex.Websocket.DataHandler)
 				require.NoError(t, ex.processFuturesUserTrades([]byte(tt.payload), asset.USDTMarginedFutures),
 					"processFuturesUserTrades must process captured live data")
-				require.Len(t, ex.Websocket.DataHandler.C, 1, "processFuturesUserTrades must relay the captured fill")
-				message := <-ex.Websocket.DataHandler.C
-				fills, ok := message.Data.([]fill.Data)
-				require.True(t, ok, "captured user trade must emit fills")
+				fills := mockws.Receive[[]fill.Data](t, ex.Websocket.DataHandler)
 				require.Len(t, fills, 1, "captured user trade must contain one fill")
 				assert.Equal(t, tt.direction, fills[0].Side, "captured trade direction should follow signed size")
 				assert.Equal(t, tt.amount, fills[0].Amount, "captured trade amount should be absolute")
@@ -1384,10 +1376,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 		payload := []byte(`{"time":1788387249,"time_ms":1788387249995,"channel":"futures.positions","event":"update","result":[{"time":1788387249,"time_ms":1788387249995,"size":"-37","user":"12870774","leverage_max":25,"mode":"single","update_id":4815,"cross_leverage_limit":20,"liq_price":0.4942,"maintenance_rate":0.8,"risk_limit":10000000,"last_close_pnl":0.00672032,"entry_price":0.252077758621,"leverage":1,"realised_pnl":2.0063498704,"contract":"RAVE_USDT","history_point":0,"margin":93.40867384569,"realised_point":0,"history_pnl":-55.48692517441,"pos_margin_mode":"isolated","lever":"1"}]}`)
 		require.NoError(t, ex.processFuturesPositionsNotification(t.Context(), payload, asset.USDTMarginedFutures),
 			"processFuturesPositionsNotification must process captured live data")
-		require.Len(t, ex.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the captured position")
-		message := <-ex.Websocket.DataHandler.C
-		positions, ok := message.Data.([]futures.Position)
-		require.True(t, ok, "captured position must emit canonical positions")
+		positions := mockws.Receive[[]futures.Position](t, ex.Websocket.DataHandler)
 		require.Len(t, positions, 1, "captured position payload must contain one position")
 		assert.Equal(t, order.Short, positions[0].LatestDirection, "negative captured position size should map to short")
 		assert.Equal(t, "37", positions[0].LatestSize.String(), "captured position size should be absolute")
@@ -1412,10 +1401,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
 	require.NoError(t, e.processFuturesPositionsNotification(t.Context(), payload, asset.USDTMarginedFutures))
-	require.Len(t, e.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the captured position")
-	message := <-e.Websocket.DataHandler.C
-	positions, ok := message.Data.([]futures.Position)
-	require.True(t, ok, "captured payload must emit canonical futures positions")
+	positions := mockws.Receive[[]futures.Position](t, e.Websocket.DataHandler)
 	require.Len(t, positions, 1, "captured payload must emit one position")
 	position := positions[0]
 	assert.Equal(t, "GPS_USDT", position.Pair.String(), "position pair should be normalised")
@@ -1438,10 +1424,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 	).Replace(string(payload)))
 	require.NoError(t, e.processFuturesPositionsNotification(t.Context(), classicCrossPayload, asset.USDTMarginedFutures),
 		"processFuturesPositionsNotification must process classic cross margin")
-	require.Len(t, e.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the classic cross margin position")
-	message = <-e.Websocket.DataHandler.C
-	positions, ok = message.Data.([]futures.Position)
-	require.True(t, ok, "classic cross-margin payload must emit canonical futures positions")
+	positions = mockws.Receive[[]futures.Position](t, e.Websocket.DataHandler)
 	require.Len(t, positions, 1, "classic cross-margin payload must emit one position")
 	assert.Equal(t, "40", positions[0].Leverage.String(),
 		"classic cross-margin leverage should use the cross leverage limit")
@@ -1449,10 +1432,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 	closedPayload := []byte(strings.Replace(string(payload), `"size":"-55"`, `"size":"0"`, 1))
 	require.NoError(t, e.processFuturesPositionsNotification(t.Context(), closedPayload, asset.USDTMarginedFutures),
 		"processFuturesPositionsNotification must process a zero-size update")
-	require.Len(t, e.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the zero-size update")
-	message = <-e.Websocket.DataHandler.C
-	positions, ok = message.Data.([]futures.Position)
-	require.True(t, ok, "zero-size update must emit canonical futures positions")
+	positions = mockws.Receive[[]futures.Position](t, e.Websocket.DataHandler)
 	require.Len(t, positions, 1, "zero-size update must emit one position")
 	assert.Equal(t, order.Closed, positions[0].Status, "zero-size position status should be closed")
 	assert.Equal(t, order.UnknownSide, positions[0].LatestDirection, "zero-size single-mode direction should be unknown")
@@ -1472,10 +1452,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 			dualPayload := []byte(strings.Replace(string(closedPayload), `"mode":"single"`, `"mode":"`+tt.mode+`"`, 1))
 			require.NoError(t, ex.processFuturesPositionsNotification(t.Context(), dualPayload, asset.USDTMarginedFutures),
 				"processFuturesPositionsNotification must process a zero-size dual-mode update")
-			require.Len(t, ex.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the zero-size dual-mode update")
-			message := <-ex.Websocket.DataHandler.C
-			positions, ok := message.Data.([]futures.Position)
-			require.True(t, ok, "zero-size dual-mode update must emit canonical futures positions")
+			positions := mockws.Receive[[]futures.Position](t, ex.Websocket.DataHandler)
 			require.Len(t, positions, 1, "zero-size dual-mode update must emit one position")
 			assert.Equal(t, tt.direction, positions[0].LatestDirection, "zero-size dual-mode direction should be preserved")
 		})
@@ -1494,10 +1471,7 @@ func TestProcessFuturesPositionsNotification(t *testing.T) {
 		deliveryPayload := []byte(strings.Replace(string(payload), "GPS_USDT", formattedPair.String(), 1))
 		require.NoError(t, ex.processFuturesPositionsNotification(t.Context(), deliveryPayload, asset.DeliveryFutures),
 			"processFuturesPositionsNotification must process a delivery position")
-		require.Len(t, ex.Websocket.DataHandler.C, 1, "processFuturesPositionsNotification must relay the delivery position")
-		message := <-ex.Websocket.DataHandler.C
-		positions, ok := message.Data.([]futures.Position)
-		require.True(t, ok, "delivery update must emit canonical futures positions")
+		positions := mockws.Receive[[]futures.Position](t, ex.Websocket.DataHandler)
 		require.Len(t, positions, 1, "delivery update must emit one position")
 		assert.Equal(t, currency.USDT, positions[0].CollateralCurrency,
 			"delivery collateral currency should exclude the dated contract suffix")

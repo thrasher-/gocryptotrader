@@ -97,8 +97,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
 	p := currency.Pairs{currency.NewPairWithDelimiter("BTC", "KRW", "_"), currency.NewPairWithDelimiter("ETH", "KRW", "_")}
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, p, false))
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, p, true))
+	testexch.SetPairs(t, e, asset.Spot, p)
 	subs, err := e.generateSubscriptions(t.Context())
 	require.NoError(t, err)
 	exp := subscription.List{

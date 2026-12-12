@@ -216,6 +216,31 @@ type ExtendedRequest struct {
 	RangeHolder *IntervalRangeHolder
 }
 
+// FetchRanges fetches each range in order and processes the combined candles once.
+// A failed request stops the sequence and discards any partial result.
+func (r *ExtendedRequest) FetchRanges(fetch func(start, end time.Time) ([]Candle, error)) (*Item, error) {
+	if r == nil || r.Request == nil || r.RangeHolder == nil {
+		return nil, errNilRequest
+	}
+	if fetch == nil {
+		return nil, fmt.Errorf("candle fetch function: %w", common.ErrNilPointer)
+	}
+	if len(r.RangeHolder.Ranges) == 0 {
+		return nil, ErrNoTimeSeriesDataToConvert
+	}
+	// A page limit can be much larger than the number of candles requested.
+	series := make([]Candle, 0, r.Request.Size())
+	for i := range r.RangeHolder.Ranges {
+		window := &r.RangeHolder.Ranges[i]
+		candles, err := fetch(window.Start.Time, window.End.Time)
+		if err != nil {
+			return nil, err
+		}
+		series = append(series, candles...)
+	}
+	return r.ProcessResponse(series)
+}
+
 // ProcessResponse converts time series candles into a kline.Item type. This
 // will auto convert from a lower to higher time series if applicable.
 func (r *ExtendedRequest) ProcessResponse(timeSeries []Candle) (*Item, error) {

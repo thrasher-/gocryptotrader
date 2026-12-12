@@ -2,7 +2,6 @@ package gate
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -133,13 +132,11 @@ func TestCreateCrossMarginBorrowLoan(t *testing.T) {
 		ex.Name = t.Name()
 		ex.API.AuthenticatedSupport = true
 		ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/v4/margin/cross/loans", r.URL.Path, "request path should be the cross margin loans")
 			_, err := w.Write([]byte(`null`))
 			assert.NoError(t, err, "writing the response should not error")
-		}))
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		_, err := ex.CreateCrossMarginBorrowLoan(t.Context(), &CrossMarginBorrowLoanRequest{Currency: currency.BTC, Amount: 3})
 		assert.ErrorIs(t, err, common.ErrNoResponse, "CreateCrossMarginBorrowLoan should reject a null reply")

@@ -3,7 +3,6 @@ package gate
 import (
 	"cmp"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"sync/atomic"
@@ -368,19 +367,14 @@ func TestGetSubAccountTransferHistory(t *testing.T) {
 			t.Parallel()
 
 			var requests atomic.Int64
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				assert.Equal(t, http.MethodGet, r.Method, "transfer history request method should be GET")
 				assert.Equal(t, "/api/v4/wallet/sub_account_transfers", r.URL.Path, "transfer history request path should match the endpoint")
 				assert.Equal(t, tc.expectedQuery, r.URL.Query(), "query parameters should match the requested transfer history")
 				_, err := w.Write([]byte(`[{"timest":"1709251200","uid":"10001","sub_account":"1337","sub_account_type":"spot","currency":"BTC","amount":"1.5","direction":"to","source":"web"}]`))
 				assert.NoError(t, err, "Mocked transfer history response should be written")
-			}))
-
-			ex := new(Exchange)
-			require.NoError(t, testexch.Setup(ex), "Setup must not error")
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+			}, exchange.RestSpot)
 			ex.API.AuthenticatedSupport = true
 			ex.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
 

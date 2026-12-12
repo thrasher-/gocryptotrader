@@ -1052,8 +1052,7 @@ func TestGenerateSubscriptions(t *testing.T) {
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
 	p := currency.Pairs{currency.NewPairWithDelimiter("BTC", "USD", "_"), currency.NewPairWithDelimiter("ETH", "BTC", "_")}
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, p, false))
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, p, true))
+	testexch.SetPairs(t, e, asset.Spot, p)
 	e.Websocket.SetCanUseAuthenticatedEndpoints(true)
 	require.True(t, e.Websocket.CanUseAuthenticatedEndpoints(), "CanUseAuthenticatedEndpoints must return true")
 	subs, err := e.generateSubscriptions(t.Context())

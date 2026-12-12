@@ -408,19 +408,16 @@ func TestCreateWalletAddressErrorHandling(t *testing.T) {
 
 func newCreateWalletAddressTestExchange(t *testing.T, status int, response string) *Exchange {
 	t.Helper()
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := new(Exchange)
+	require.NoError(t, testexch.Setup(ex), "Setup must not error")
+	ex.SkipAuthCheck = true
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method, "CreateWalletAddress should use POST")
 		assert.Equal(t, "/spot/api/v3.2/user/wallet/address", r.URL.Path, "CreateWalletAddress should use the wallet address endpoint")
 		w.WriteHeader(status)
 		_, err := fmt.Fprint(w, response)
 		assert.NoError(t, err, "writing the wallet address response should not error")
-	}))
-
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.SkipAuthCheck = true
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	return ex
 }
 

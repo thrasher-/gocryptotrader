@@ -27,6 +27,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	testsubs "github.com/thrasher-corp/gocryptotrader/internal/testing/subscriptions"
+	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 )
 
 var errSendFailed = errors.New("send failed")
@@ -593,17 +594,29 @@ func recordedErrors(t *testing.T, ex *Exchange) []error {
 // relayedPayloads drains what has been relayed so far, leaving out order book depth pointers, which the order book
 // tests inspect through the stored books instead
 func relayedPayloads(ex *Exchange) []any {
-	var got []any
-	for {
-		select {
-		case p := <-ex.Websocket.DataHandler.C:
-			if _, ok := p.Data.(*orderbook.Depth); !ok {
-				got = append(got, p.Data)
-			}
-		default:
-			return got
-		}
+	data := mockws.Drain(ex.Websocket.DataHandler)
+	data = slices.DeleteFunc(data, func(v any) bool {
+		_, depth := v.(*orderbook.Depth)
+		return depth
+	})
+	if len(data) == 0 {
+		return nil
 	}
+	return data
+}
+
+func TestRelayedPayloads(t *testing.T) {
+	t.Parallel()
+	ex := newChannelTestExchange(t)
+	r := ex.Websocket.DataHandler
+	assert.Nil(t, relayedPayloads(ex), "an empty relay should return nil")
+	require.NoError(t, r.Send(t.Context(), new(orderbook.Depth)), "Send must queue the depth")
+	assert.Nil(t, relayedPayloads(ex), "a depth-only update should leave no payloads")
+	for _, v := range []any{"first", new(orderbook.Depth), 2} {
+		require.NoError(t, r.Send(t.Context(), v), "Send must queue each message")
+	}
+	assert.Equal(t, []any{"first", 2}, relayedPayloads(ex), "non-depth messages should keep their order")
+	assert.Nil(t, relayedPayloads(ex), "the messages should only be consumed once")
 }
 
 func TestWebsocketSubscribe(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -3296,8 +3295,7 @@ func TestWSHandleAuthenticatedData(t *testing.T) {
 	formattedOptionsPair, err := ex.FormatExchangeCurrency(optionsTradablePair, asset.Options)
 	require.NoError(t, err)
 	storeFixturePairs := func(a asset.Item, pairs currency.Pairs) {
-		require.NoError(t, ex.CurrencyPairs.StorePairs(a, pairs, false), "StorePairs must not error for available fixture pairs")
-		require.NoError(t, ex.CurrencyPairs.StorePairs(a, pairs, true), "StorePairs must not error for enabled fixture pairs")
+		testexch.SetPairs(t, ex, a, pairs)
 	}
 	storeFixturePairs(asset.USDTMarginedFutures, currency.Pairs{
 		currency.NewPair(currency.XRP, currency.USDT),
@@ -3468,8 +3466,7 @@ func TestWsTicker(t *testing.T) {
 		Delimiter: currency.DashDelimiter,
 	}
 	storeFixturePairs := func(a asset.Item, pairs currency.Pairs) {
-		require.NoError(t, e.CurrencyPairs.StorePairs(a, pairs, false), "StorePairs must not error for available fixture pairs")
-		require.NoError(t, e.CurrencyPairs.StorePairs(a, pairs, true), "StorePairs must not error for enabled fixture pairs")
+		testexch.SetPairs(t, e, a, pairs)
 	}
 	storeFixturePairs(asset.Spot, currency.Pairs{currency.NewBTCUSDT()})
 	storeFixturePairs(asset.Options, currency.Pairs{optionTickerPair})
@@ -4354,19 +4351,16 @@ func TestUpdateTickersInverseVolumesReachTheStore(t *testing.T) {
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	ex.Name = t.Name()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		// trimmed from GET /v5/market/tickers?category=inverse
 		_, err := fmt.Fprint(w, `{"retCode":0,"retMsg":"OK","result":{"category":"inverse","list":[
 			{"symbol":"BTCUSD","lastPrice":"78596.70","volume24h":"147122986.0000","turnover24h":"1873.7925"}
 		]}}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 
 	pair := currency.NewBTCUSD()
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.CoinMarginedFutures, currency.Pairs{pair}, false), "StorePairs must not error")
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.CoinMarginedFutures, currency.Pairs{pair}, true), "StorePairs must not error")
+	testexch.SetPairs(t, ex, asset.CoinMarginedFutures, currency.Pairs{pair})
 
 	require.NoError(t, ex.UpdateTickers(t.Context(), asset.CoinMarginedFutures), "UpdateTickers must not error")
 

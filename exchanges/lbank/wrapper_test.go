@@ -37,6 +37,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	"github.com/thrasher-corp/gocryptotrader/portfolio/withdraw"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
@@ -1344,8 +1345,7 @@ func TestCancelAllOrders(t *testing.T) { //nolint:tparallel // The live case run
 		}))
 		// A second enabled pair with an order of its own, so a cancellation reaching past the named pair shows
 		pairs := currency.Pairs{spotTestPair, currency.NewPairWithDelimiter("eth", "usdt", currency.UnderscoreDelimiter)}
-		require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, pairs, false), "StorePairs must not error for the available pairs")
-		require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, pairs, true), "StorePairs must not error for the enabled pairs")
+		testexch.SetPairs(t, ex, asset.Spot, pairs)
 		return ex, func() []string {
 			mu.Lock()
 			defer mu.Unlock()
@@ -2188,6 +2188,23 @@ func TestGetHistoricCandlesExtended(t *testing.T) {
 		t.Parallel()
 		_, err := e.GetHistoricCandlesExtended(t.Context(), futuresTestPair, asset.USDTMarginedFutures, kline.OneDay, start, start.Add(48*time.Hour))
 		require.ErrorIs(t, err, asset.ErrNotSupported, "GetHistoricCandlesExtended must reject contracts, whose candles LBank doesn't serve")
+	})
+
+	t.Run("empty pair", func(t *testing.T) {
+		t.Parallel()
+		got, err := e.GetHistoricCandlesExtended(t.Context(), currency.EMPTYPAIR, asset.Spot, kline.OneHour, start, start.Add(time.Hour))
+		assert.ErrorIs(t, err, currency.ErrCurrencyPairEmpty, "GetHistoricCandlesExtended should reject an empty pair")
+		assert.Nil(t, got, "an invalid request should return no candles")
+	})
+
+	t.Run("failed request", func(t *testing.T) {
+		t.Parallel()
+		ex := newTestServerExchange(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+		}))
+		got, err := ex.GetHistoricCandlesExtended(t.Context(), spotTestPair, asset.Spot, kline.OneHour, start, start.Add(time.Hour))
+		assert.ErrorIs(t, err, request.ErrBadStatus, "GetHistoricCandlesExtended should return the request error")
+		assert.Nil(t, got, "a failed request should return no candles")
 	})
 
 	t.Run("UTC day candles", func(t *testing.T) {

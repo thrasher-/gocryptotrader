@@ -465,8 +465,7 @@ func TestOrderListingsValidateAndFilter(t *testing.T) {
 				_, _ = w.Write([]byte(body))
 			}, liveReadOnly)
 			if mockTests {
-				require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, false), "storing available pairs must not error")
-				require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{btc}, true), "storing enabled pairs must not error")
+				testexch.SetPairs(t, ex, asset.Spot, currency.Pairs{btc})
 			}
 
 			_, err := tc.call(ex, &order.MultiOrderRequest{AssetType: asset.Spot, Pairs: currency.Pairs{btc}})

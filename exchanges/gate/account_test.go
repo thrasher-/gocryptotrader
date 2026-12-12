@@ -3,7 +3,6 @@ package gate
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -153,7 +152,7 @@ func TestAddUsersToSelfTradePreventionUserGroup(t *testing.T) {
 	}
 
 	// The recorded mock server cannot match a body that is an array of numbers, so a test server checks the request
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodPost, r.Method, "request method should be POST")
 		assert.Equal(t, "/api/v4/account/stp_groups/1/users", r.URL.Path, "request path should name the self-trade prevention group")
 		body, err := io.ReadAll(r.Body)
@@ -161,11 +160,7 @@ func TestAddUsersToSelfTradePreventionUserGroup(t *testing.T) {
 		assert.JSONEq(t, `[12312312,2132234232]`, string(body), "request body should list the user IDs")
 		_, err = w.Write([]byte(`[{"user_id":12312312,"stp_id":1,"create_time":1548000000},{"user_id":2132234232,"stp_id":1,"create_time":1548000001}]`))
 		assert.NoError(t, err, "writing the response should not error")
-	}))
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	ex.API.AuthenticatedSupport = true
 	ex.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
 

@@ -541,16 +541,9 @@ func (e *Exchange) NewOrder(ctx context.Context, o *NewOrderRequest) (*OrderResp
 ### Implementing wrapper functions
 
 Wrapper functions are the interface in which the GoCryptoTrader engine communicates with an exchange for receiving data and sending requests. See the [exchanges/interfaces.go Go interface file](../exchanges/interfaces.go) for a full list of API methods.
-The exchanges may not support all the functionality in the wrapper, so fill out the ones that are supported as shown in the examples below:
-
-Unsupported Example:
-
-```go
-// WithdrawFiatFunds returns a withdrawal ID when a withdrawal is submitted
-func (e *Exchange) WithdrawFiatFunds(ctx context.Context, withdrawRequest *withdraw.Request) (*withdraw.ExchangeResponse, error) {
-    return nil, common.ErrFunctionNotSupported
-}
-```
+Implement the methods the exchange supports. For unsupported operations, inherit the default from `exchange.Base` where available.
+For example, an exchange without fiat withdrawals can inherit `WithdrawFiatFunds`, which returns `common.ErrFunctionNotSupported`.
+If there is no default, implement the method and return `common.ErrFunctionNotSupported`.
 
 Supported Examples:
 

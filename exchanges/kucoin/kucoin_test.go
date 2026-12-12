@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -155,20 +154,17 @@ func TestGetFuturesTickers(t *testing.T) {
 
 func TestGetFuturesTickersMappingMocked(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := new(Exchange)
+	require.NoError(t, testexch.Setup(ex), "Setup must not error")
+	ex.Name = t.Name()
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "XBTUSDTM", r.URL.Query().Get("symbol"), "symbol should be the enabled pair")
 		// size is the quantity of the latest fill, tradeId 1943814402699, rather than a 24 hour volume
 		_, err := fmt.Fprint(w, `{"code":"200000","data":{"sequence":1747665631207,"symbol":"XBTUSDTM","side":"sell","size":1,"tradeId":"1943814402699","price":"76285.9","bestBidPrice":"76276.5","bestBidSize":14,"bestAskPrice":"76276.6","bestAskSize":465,"ts":1789624667589000000}}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestFutures)
 	pair := currency.NewPairWithDelimiter("XBT", "USDTM", "_")
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Futures, currency.Pairs{pair}, false), "StorePairs must not error for available pairs")
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Futures, currency.Pairs{pair}, true), "StorePairs must not error for enabled pairs")
+	testexch.SetPairs(t, ex, asset.Futures, currency.Pairs{pair})
 
 	tickers, err := ex.GetFuturesTickers(t.Context())
 	require.NoError(t, err, "GetFuturesTickers must not error")
@@ -2010,20 +2006,17 @@ func TestGetMaxWithdrawMargin(t *testing.T) {
 	t.Run("Mocked", func(t *testing.T) {
 		t.Parallel()
 
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, "/v1/margin/maxWithdrawMargin", r.URL.Path, "the request path should be the max withdraw margin endpoint")
-			assert.Equal(t, "XBTUSDTM", r.URL.Query().Get("symbol"), "symbol should be the requested contract")
-			_, err := fmt.Fprint(w, `{"code":"200000","data":"1.5"}`)
-			assert.NoError(t, err, "writing the margin response should not error")
-		}))
-
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		ex.Name = t.Name()
 		ex.API.AuthenticatedSupport = true
 		ex.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret", ClientID: "passphrase"})
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/margin/maxWithdrawMargin", r.URL.Path, "the request path should be the max withdraw margin endpoint")
+			assert.Equal(t, "XBTUSDTM", r.URL.Query().Get("symbol"), "symbol should be the requested contract")
+			_, err := fmt.Fprint(w, `{"code":"200000","data":"1.5"}`)
+			assert.NoError(t, err, "writing the margin response should not error")
+		}, exchange.RestFutures)
 
 		got, err := ex.GetMaxWithdrawMargin(t.Context(), "XBTUSDTM")
 		require.NoError(t, err, "GetMaxWithdrawMargin must not error")
@@ -2951,21 +2944,12 @@ func firstEnabledPairs(ex *Exchange) (map[asset.Item]currency.Pair, error) {
 
 func TestGetFirstTradablePairOfAssets(t *testing.T) {
 	t.Parallel()
-	serve := func(t *testing.T, ex *Exchange, handler http.HandlerFunc) {
-		t.Helper()
-		server := httptest.NewTestServer(t, handler)
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		for _, ep := range []exchange.URL{exchange.RestSpot, exchange.RestFutures} {
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(ep.String(), server.URL), "SetRunningURL must not error")
-		}
-	}
-
 	t.Run("update fails", func(t *testing.T) {
 		t.Parallel()
 		ex := testInstance(t)
-		serve(t, ex, func(w http.ResponseWriter, _ *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, `{"code":"400100","msg":"unavailable"}`, http.StatusBadRequest)
-		})
+		}, exchange.RestSpot, exchange.RestFutures)
 		_, err := getFirstTradablePairOfAssets(t.Context(), ex)
 		assert.ErrorContains(t, err, "error updating tradable pairs", "a failed update should be returned rather than ending the process")
 		assert.ErrorContains(t, err, "400100", "the error should come from the stub server rather than the network")
@@ -2974,7 +2958,7 @@ func TestGetFirstTradablePairOfAssets(t *testing.T) {
 	t.Run("update succeeds", func(t *testing.T) {
 		t.Parallel()
 		ex := testInstance(t)
-		serve(t, ex, func(w http.ResponseWriter, r *http.Request) {
+		testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 			var body string
 			switch r.URL.Path {
 			case "/v2/symbols":
@@ -2987,7 +2971,7 @@ func TestGetFirstTradablePairOfAssets(t *testing.T) {
 			}
 			_, err := fmt.Fprint(w, body)
 			assert.NoError(t, err, "writing the response should not error")
-		})
+		}, exchange.RestSpot, exchange.RestFutures)
 		pairs, err := getFirstTradablePairOfAssets(t.Context(), ex)
 		require.NoError(t, err, "getFirstTradablePairOfAssets must not error")
 		exp := map[asset.Item]currency.Pair{
@@ -4440,26 +4424,22 @@ func TestContractVolumes(t *testing.T) {
 func TestUpdateTickersFuturesVolumes(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ex := new(Exchange)
+	require.NoError(t, testexch.Setup(ex), "Setup must not error")
+	ex.Name = t.Name()
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
 		// Trimmed from GET /api/v1/contracts/active
 		_, err := fmt.Fprint(w, `{"code":"200000","data":[
 			{"symbol":"XBTUSDM","baseCurrency":"XBT","isInverse":true,"lastTradePrice":79118,"volumeOf24h":2564398,"turnoverOf24h":32.7393},
 			{"symbol":"SOLUSDTM","baseCurrency":"SOL","isInverse":false,"lastTradePrice":78.5,"volumeOf24h":4837.85,"turnoverOf24h":379665862.5284}
 		]}`)
 		assert.NoError(t, err, "writing the contract response should not error")
-	}))
-
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestFutures.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestFutures)
 
 	inverse := currency.NewPairWithDelimiter("XBT", "USDM", "_")
 	linear := currency.NewPairWithDelimiter("SOL", "USDTM", "_")
 	pairs := currency.Pairs{inverse, linear}
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Futures, pairs, false), "StorePairs must not error for available pairs")
-	require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Futures, pairs, true), "StorePairs must not error for enabled pairs")
+	testexch.SetPairs(t, ex, asset.Futures, pairs)
 
 	require.NoError(t, ex.UpdateTickers(t.Context(), asset.Futures), "UpdateTickers must not error")
 
@@ -4477,22 +4457,18 @@ func TestUpdateTickersFuturesVolumes(t *testing.T) {
 func TestUpdateTickersSpotMocked(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// Trimmed from GET /api/v1/market/allTickers, where lastSize is the size of the latest fill
-		_, err := fmt.Fprint(w, `{"code":"200000","data":{"time":1789707017483,"ticker":[{"symbol":"BTC-USDT","symbolName":"BTC-USDT","buy":"77347.2","bestBidSize":"0.11234016","sell":"77347.3","bestAskSize":"0.61137198","changeRate":"0.0114","changePrice":"873.7","high":"77584","low":"76034","vol":"4773.4480010794209596","volValue":"365845394.62508216365134468","last":"77347.3","lastSize":"0.0000521","averagePrice":"76207.94947664","takerFeeRate":"0.001","makerFeeRate":"0.001","takerCoefficient":"1","makerCoefficient":"1"}]}}`)
-		assert.NoError(t, err, "writing the tickers response should not error")
-	}))
-
 	ex := new(Exchange)
 	require.NoError(t, testexch.Setup(ex), "Setup must not error")
 	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, _ *http.Request) {
+		// Trimmed from GET /api/v1/market/allTickers, where lastSize is the size of the latest fill
+		_, err := fmt.Fprint(w, `{"code":"200000","data":{"time":1789707017483,"ticker":[{"symbol":"BTC-USDT","symbolName":"BTC-USDT","buy":"77347.2","bestBidSize":"0.11234016","sell":"77347.3","bestAskSize":"0.61137198","changeRate":"0.0114","changePrice":"873.7","high":"77584","low":"76034","vol":"4773.4480010794209596","volValue":"365845394.62508216365134468","last":"77347.3","lastSize":"0.0000521","averagePrice":"76207.94947664","takerFeeRate":"0.001","makerFeeRate":"0.001","takerCoefficient":"1","makerCoefficient":"1"}]}}`)
+		assert.NoError(t, err, "writing the tickers response should not error")
+	}, exchange.RestSpot)
 
 	pair := currency.NewPairWithDelimiter("BTC", "USDT", "-")
 	for _, a := range []asset.Item{asset.Spot, asset.Margin} {
-		require.NoErrorf(t, ex.CurrencyPairs.StorePairs(a, currency.Pairs{pair}, false), "StorePairs must not error for %s available pairs", a)
-		require.NoErrorf(t, ex.CurrencyPairs.StorePairs(a, currency.Pairs{pair}, true), "StorePairs must not error for %s enabled pairs", a)
+		testexch.SetPairs(t, ex, a, currency.Pairs{pair})
 		require.NoErrorf(t, ex.UpdateTickers(t.Context(), a), "UpdateTickers must not error for %s", a)
 
 		got, err := ticker.GetTicker(ex.Name, pair, a)

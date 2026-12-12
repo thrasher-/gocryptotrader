@@ -48,8 +48,7 @@ func TestLiveSpotTickerFlow(t *testing.T) {
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origAvailable, false), "restoring the available pairs must not error")
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origEnabled, true), "restoring the enabled pairs must not error")
 	})
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, false), "StorePairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, true), "StorePairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{pair})
 
 	testexch.SetupWebsocket(t, e)
 	conn, err := e.Websocket.GetConnection(asset.Spot)
@@ -124,8 +123,7 @@ func TestLiveSpotKlineTimestamp(t *testing.T) {
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origAvailable, false), "restoring the available pairs must not error")
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origEnabled, true), "restoring the enabled pairs must not error")
 	})
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, false), "StorePairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, true), "StorePairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{pair})
 
 	testexch.SetupWebsocket(t, e)
 	conn, err := e.Websocket.GetConnection(asset.Spot)
@@ -171,8 +169,7 @@ func TestLiveSpotUnsubscribe(t *testing.T) {
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origAvailable, false), "restoring the available pairs must not error")
 		require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, origEnabled, true), "restoring the enabled pairs must not error")
 	})
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, false), "StorePairs must not error")
-	require.NoError(t, e.CurrencyPairs.StorePairs(asset.Spot, currency.Pairs{pair}, true), "StorePairs must not error")
+	testexch.SetPairs(t, e, asset.Spot, currency.Pairs{pair})
 
 	testexch.SetupWebsocket(t, e)
 	conn, err := e.Websocket.GetConnection(asset.Spot)

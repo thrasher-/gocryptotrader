@@ -38,6 +38,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	"github.com/thrasher-corp/gocryptotrader/log"
 	"github.com/thrasher-corp/gocryptotrader/portfolio/banking"
+	"github.com/thrasher-corp/gocryptotrader/portfolio/withdraw"
 )
 
 const (
@@ -1936,6 +1937,61 @@ func (b *Base) CheckOrderExecutionLimits(a asset.Item, cp currency.Pair, amount,
 		price,
 		orderType,
 	)
+}
+
+// CancelBatchOrders reports unsupported batch order cancellation unless the exchange overrides it
+func (*Base) CancelBatchOrders(context.Context, []order.Cancel) (*order.CancelBatchResponse, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// ModifyOrder reports unsupported order modification unless the exchange overrides it
+func (*Base) ModifyOrder(context.Context, *order.Modify) (*order.ModifyResponse, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetAccountFundingHistory reports unsupported account funding history unless the exchange overrides it
+func (*Base) GetAccountFundingHistory(context.Context) ([]FundingHistory, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetFuturesContractDetails reports unsupported futures contract details unless the exchange overrides it
+func (*Base) GetFuturesContractDetails(context.Context, asset.Item) ([]futures.Contract, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetLatestFundingRates reports unsupported funding rates unless the exchange overrides it
+func (*Base) GetLatestFundingRates(context.Context, *fundingrate.LatestRateRequest) ([]fundingrate.LatestRateResponse, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetHistoricTrades reports unsupported trade history unless the exchange overrides it
+func (*Base) GetHistoricTrades(context.Context, currency.Pair, asset.Item, time.Time, time.Time) ([]trade.Data, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetHistoricCandles reports unsupported historical candles unless the exchange overrides it
+func (*Base) GetHistoricCandles(context.Context, currency.Pair, asset.Item, kline.Interval, time.Time, time.Time) (*kline.Item, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetHistoricCandlesExtended reports unsupported extended historical candles unless the exchange overrides it
+func (*Base) GetHistoricCandlesExtended(context.Context, currency.Pair, asset.Item, kline.Interval, time.Time, time.Time) (*kline.Item, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// GetWithdrawalsHistory reports unsupported withdrawal history unless the exchange overrides it
+func (*Base) GetWithdrawalsHistory(context.Context, currency.Code, asset.Item) ([]WithdrawalHistory, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// WithdrawFiatFunds reports unsupported fiat withdrawals unless the exchange overrides it
+func (*Base) WithdrawFiatFunds(context.Context, *withdraw.Request) (*withdraw.ExchangeResponse, error) {
+	return nil, common.ErrFunctionNotSupported
+}
+
+// WithdrawFiatFundsToInternationalBank reports unsupported international fiat withdrawals unless the exchange overrides it
+func (*Base) WithdrawFiatFundsToInternationalBank(context.Context, *withdraw.Request) (*withdraw.ExchangeResponse, error) {
+	return nil, common.ErrFunctionNotSupported
 }
 
 // WebsocketSubmitOrder submits an order to the exchange via a websocket connection

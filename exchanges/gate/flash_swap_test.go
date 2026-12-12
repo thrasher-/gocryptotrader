@@ -3,7 +3,6 @@ package gate
 import (
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -24,10 +23,7 @@ func TestGetSupportedFlashSwapCurrencyPairs(t *testing.T) {
 
 	t.Run("request and every decoded field", func(t *testing.T) {
 		t.Parallel()
-		ex := new(Exchange)
-		require.NoError(t, testexch.Setup(ex), "Setup must not error")
-
-		server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodGet, r.Method, "request method should be GET")
 			assert.Equal(t, "/api/v4/flash_swap/currency_pairs", r.URL.Path, "request path should be flash swap currency pairs")
 			assert.Equal(t, "BTC", r.URL.Query().Get("currency"), "currency query should match")
@@ -35,10 +31,7 @@ func TestGetSupportedFlashSwapCurrencyPairs(t *testing.T) {
 			assert.Equal(t, "2", r.URL.Query().Get("page"), "page query should match")
 			_, err := fmt.Fprint(w, `[{"currency_pair":"BTC_USDT","sell_currency":"BTC","buy_currency":"USDT","sell_min_amount":"0.001","sell_max_amount":"1","buy_min_amount":"1","buy_max_amount":"100000"}]`)
 			assert.NoError(t, err, "writing flash swap currency pairs should not error")
-		}))
-
-		require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+		}, exchange.RestSpot)
 
 		pairs, err := ex.GetSupportedFlashSwapCurrencyPairs(t.Context(), currency.BTC, 10, 2)
 		require.NoError(t, err, "GetSupportedFlashSwapCurrencyPairs must not error")

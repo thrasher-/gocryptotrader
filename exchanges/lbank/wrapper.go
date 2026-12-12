@@ -836,12 +836,8 @@ func (e *Exchange) orderDetail(o *OrderResponse, pair currency.Pair) (*order.Det
 	return d, nil
 }
 
-// ModifyOrder modifies an existing order
-func (e *Exchange) ModifyOrder(context.Context, *order.Modify) (*order.ModifyResponse, error) {
-	return nil, common.ErrFunctionNotSupported
-}
-
 // CancelOrder cancels an order by its corresponding ID number
+// LBank has no endpoint for cancelling a batch of orders by ID
 func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 	if err := o.Validate(o.PairAssetRequired()); err != nil {
 		return err
@@ -858,12 +854,6 @@ func (e *Exchange) CancelOrder(ctx context.Context, o *order.Cancel) error {
 		ClientOrderID: o.ClientOrderID,
 	})
 	return err
-}
-
-// CancelBatchOrders cancels orders by their corresponding ID numbers. LBank's current API has no endpoint cancelling
-// several orders by their IDs
-func (e *Exchange) CancelBatchOrders(context.Context, []order.Cancel) (*order.CancelBatchResponse, error) {
-	return nil, common.ErrFunctionNotSupported
 }
 
 // CancelAllOrders cancels all orders associated with a currency pair. LBank cancels a pair's orders in one request
@@ -1017,16 +1007,6 @@ func withdrawalFee(feeType uint64, fixed, rate, amount float64) float64 {
 		return fixed + amount*rate
 	}
 	return fixed
-}
-
-// WithdrawFiatFunds returns a withdrawal ID when a withdrawal is submitted
-func (e *Exchange) WithdrawFiatFunds(context.Context, *withdraw.Request) (*withdraw.ExchangeResponse, error) {
-	return nil, common.ErrFunctionNotSupported
-}
-
-// WithdrawFiatFundsToInternationalBank returns a withdrawal ID when a withdrawal is submitted
-func (e *Exchange) WithdrawFiatFundsToInternationalBank(context.Context, *withdraw.Request) (*withdraw.ExchangeResponse, error) {
-	return nil, common.ErrFunctionNotSupported
 }
 
 // GetActiveOrders retrieves any orders that are active/open
@@ -1191,21 +1171,18 @@ func (e *Exchange) GetHistoricCandlesExtended(ctx context.Context, pair currency
 	if err != nil {
 		return nil, err
 	}
-	timeSeries := make([]kline.Candle, 0, req.Size())
-	for x := range req.RangeHolder.Ranges {
-		r := &req.RangeHolder.Ranges[x]
+	return req.FetchRanges(func(from, to time.Time) ([]kline.Candle, error) {
 		candles, err := e.GetKlines(ctx, &KlineRequest{
 			Pair:     req.RequestFormatted,
 			Interval: req.ExchangeInterval,
-			Start:    r.Start.Time,
-			Size:     kline.TotalCandlesPerInterval(r.Start.Time, r.End.Time, req.ExchangeInterval),
+			Start:    from,
+			Size:     kline.TotalCandlesPerInterval(from, to, req.ExchangeInterval),
 		})
 		if err != nil {
 			return nil, err
 		}
-		timeSeries = append(timeSeries, klineCandles(candles)...)
-	}
-	return req.ProcessResponse(timeSeries)
+		return klineCandles(candles), nil
+	})
 }
 
 // klineCandles returns the kline candles of LBank candles

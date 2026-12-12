@@ -137,19 +137,16 @@ func TestGetTradeHistoryPagination(t *testing.T) {
 					err     error
 				}
 				requestC := make(chan requestResult, 1)
-				server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ex := new(Exchange)
+				require.NoError(t, testexch.Setup(ex), "Test exchange setup must not error")
+				ex.SkipAuthCheck = true
+				testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 					var payload map[string]json.RawMessage
 					err := json.NewDecoder(r.Body).Decode(&payload)
 					requestC <- requestResult{payload: payload, err: err}
 					_, err = w.Write([]byte(`{"status":["OK"],"total_number":0,"trades":[]}`))
 					assert.NoError(t, err, "GetTradeHistory fixture response writing should not error")
-				}))
-
-				ex := new(Exchange)
-				require.NoError(t, testexch.Setup(ex), "Test exchange setup must not error")
-				ex.SkipAuthCheck = true
-				require.NoError(t, ex.SetHTTPClient(server.Client()), "Setting the HTTP client must not error")
-				require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "Setting the REST endpoint must not error")
+				}, exchange.RestSpot)
 
 				result, err := ex.GetTradeHistory(t.Context(), 123, tc.start, tc.limit)
 				require.NoError(t, err, "GetTradeHistory must not error")
@@ -460,7 +457,10 @@ func TestGetOrderHistory(t *testing.T) {
 				requestMutex sync.Mutex
 				requests     []map[string]any
 			)
-			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ex := new(Exchange)
+			require.NoError(t, testexch.Setup(ex), "GetOrderHistory exchange setup must not error")
+			ex.SkipAuthCheck = true
+			testexch.ServeHTTP(t, ex, func(w http.ResponseWriter, r *http.Request) {
 				var payload map[string]any
 				err := json.NewDecoder(r.Body).Decode(&payload)
 				requestMutex.Lock()
@@ -473,19 +473,12 @@ func TestGetOrderHistory(t *testing.T) {
 				}
 				_, err = w.Write([]byte(response))
 				assert.NoError(t, err, "GetOrderHistory fixture response writing should not error")
-			}))
-
-			ex := new(Exchange)
-			require.NoError(t, testexch.Setup(ex), "GetOrderHistory exchange setup must not error")
-			ex.SkipAuthCheck = true
-			require.NoError(t, ex.SetHTTPClient(server.Client()), "GetOrderHistory HTTP client setup must not error")
-			require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "GetOrderHistory REST endpoint setup must not error")
+			}, exchange.RestSpot)
 			for instrument, id := range tc.instruments {
 				ex.instrumentMap.Seed(instrument, id)
 			}
 			if tc.enabledPairs != nil {
-				require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, tc.enabledPairs, false), "GetOrderHistory available-pair setup must not error")
-				require.NoError(t, ex.CurrencyPairs.StorePairs(asset.Spot, tc.enabledPairs, true), "GetOrderHistory enabled-pair setup must not error")
+				testexch.SetPairs(t, ex, asset.Spot, tc.enabledPairs)
 			}
 			if tc.disableSpot {
 				require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, false), "GetOrderHistory disabled-asset setup must not error")

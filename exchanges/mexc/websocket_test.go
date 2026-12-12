@@ -11,6 +11,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -100,16 +101,12 @@ type isPushBody any
 func drainTickers(tb testing.TB) []*ticker.Price {
 	tb.Helper()
 	var out []*ticker.Price
-	for {
-		select {
-		case p := <-e.Websocket.DataHandler.C:
-			if tick, ok := p.Data.(*ticker.Price); ok {
-				out = append(out, tick)
-			}
-		default:
-			return out
+	for _, data := range mockws.Drain(e.Websocket.DataHandler) {
+		if tick, ok := data.(*ticker.Price); ok {
+			out = append(out, tick)
 		}
 	}
+	return out
 }
 
 // TestWsSpotTickerFromBookTicker asserts the spot best bid/offer reaches the ticker and not only

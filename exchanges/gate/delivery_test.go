@@ -3,7 +3,6 @@ package gate
 import (
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -465,7 +464,7 @@ func TestCreatePriceTriggeredDeliveryOrder(t *testing.T) { //nolint:tparallel //
 	// The initial order's wire encoding belongs to the shared FuturesInitial type, so the request is checked here
 	// rather than against a recorded body
 	var requests atomic.Int64
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := testexch.NewHTTPExchange[Exchange](t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		assert.Equal(t, http.MethodPost, r.Method, "request method should be POST")
 		assert.Equal(t, "/api/v4/delivery/usdt/price_orders", r.URL.Path, "request path should be the delivery price orders endpoint")
@@ -483,11 +482,7 @@ func TestCreatePriceTriggeredDeliveryOrder(t *testing.T) { //nolint:tparallel //
 		assert.Equal(t, "12", fmt.Sprint(body.Initial["size"]), "initial order size should match")
 		_, err := w.Write([]byte(`{"id":1432329}`))
 		assert.NoError(t, err, "writing the price order response should not error")
-	}))
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}, exchange.RestSpot)
 	ex.API.AuthenticatedSupport = true
 	ex.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
 	result, err := ex.CreatePriceTriggeredDeliveryOrder(t.Context(), currency.USDT, newRequest())
