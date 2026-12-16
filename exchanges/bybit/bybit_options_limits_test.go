@@ -2,7 +2,6 @@ package bybit
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -113,11 +112,7 @@ func TestUpdateOrderExecutionLimitsLeavesNonOptionsStatusHandlingUnchanged(t *te
 func newInstrumentInfoTestExchange(t *testing.T, name, category string, responses map[string][]InstrumentInfo, queries *[]url.Values) *Exchange {
 	t.Helper()
 
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = name
-
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return testexch.MockHTTPHandler[Exchange](t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodGet, r.Method, "Request method should be GET")
 		assert.Equal(t, bybitAPIVersion+"market/instruments-info", r.URL.Path, "Request path should be the instruments info endpoint")
 
@@ -151,12 +146,7 @@ func newInstrumentInfoTestExchange(t *testing.T, name, category string, response
 		w.WriteHeader(http.StatusOK)
 		err := json.NewEncoder(w).Encode(payload)
 		assert.NoError(t, err, "Encoding the instruments info response should not error")
-	}))
-
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
-
-	return ex
+	}), testexch.WithName(name), testexch.WithEndpoints(exchange.RestSpot))
 }
 
 func newOptionInstrumentInfo(symbol, status string) InstrumentInfo {

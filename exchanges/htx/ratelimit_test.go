@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 )
 
 func TestRateLimits(t *testing.T) {
@@ -19,59 +19,19 @@ func TestRateLimits(t *testing.T) {
 	assert.Contains(t, definitions, htxSwapAuth, "swap authenticated limiter should be defined")
 	assert.Contains(t, definitions, htxSwapUnAuth, "swap public limiter should be defined")
 	assert.Contains(t, definitions, htxFuturesTransfer, "transfer limiter should be defined")
-	type testCase struct {
-		name              string
-		endpoint          request.EndpointLimit
-		requestsPerSecond float64
-	}
-	for _, tc := range []testCase{
-		{name: "coin leverage switch", endpoint: htxSwapSwitchLeverage, requestsPerSecond: 1.0 / 3},
-		{name: "universal transfer", endpoint: htxUniversalTransfer, requestsPerSecond: 2.5},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			limiter, ok := definitions[tc.endpoint]
-			require.True(t, ok, "dedicated endpoint limiter must exist")
-			require.NotNil(t, limiter, "dedicated endpoint limiter must be configured")
-			assert.InDelta(t, tc.requestsPerSecond, float64(limiter.Limit()), 1e-12, "limiter should match HTX's documented rate")
-			assert.Equal(t, request.Weight(1), limiter.Weight(), "one request should consume one token")
-			for _, other := range []request.EndpointLimit{request.Unset, htxSwapAuth, htxFuturesTransfer, htxSetAssetMode} {
-				assert.False(t, limiter.SharesBudgetWith(definitions[other]), "endpoint-specific allowance should not replace another operation's budget")
-			}
-		})
-	}
-	t.Run("shared across exchange instances", func(t *testing.T) {
+
+	testexch.AssertRateLimitDefinitions(t, definitions,
+		testexch.RateLimitSpec{Name: "coin leverage switch", Endpoint: htxSwapSwitchLeverage, RequestsPerSecond: 1.0 / 3, Weight: 1, Pool: "switch-leverage"},
+		testexch.RateLimitSpec{Name: "universal transfer", Endpoint: htxUniversalTransfer, RequestsPerSecond: 2.5, Weight: 1, Pool: "universal-transfer"},
+		testexch.RateLimitSpec{Name: "spot", Endpoint: request.Unset, RequestsPerSecond: float64(definitions[request.Unset].Limit()), Pool: "spot"},
+		testexch.RateLimitSpec{Name: "swap auth", Endpoint: htxSwapAuth, RequestsPerSecond: float64(definitions[htxSwapAuth].Limit()), Pool: "swap-auth"},
+		testexch.RateLimitSpec{Name: "futures transfer", Endpoint: htxFuturesTransfer, RequestsPerSecond: float64(definitions[htxFuturesTransfer].Limit()), Pool: "futures-transfer"},
+		testexch.RateLimitSpec{Name: "set asset mode", Endpoint: htxSetAssetMode, RequestsPerSecond: float64(definitions[htxSetAssetMode].Limit()), Pool: "set-asset-mode"},
+	)
+
+	t.Run("shared across instances and reinitialisation", func(t *testing.T) {
 		t.Parallel()
-		first := new(Exchange)
-		first.SetDefaults()
-		second := new(Exchange)
-		second.SetDefaults()
-		require.NotNil(t, first.Requester, "first exchange requester must be configured")
-		require.NotNil(t, second.Requester, "second exchange requester must be configured")
-		assert.NotSame(t, first.Requester, second.Requester, "separate exchange instances should own separate requesters")
-		firstDefinitions := first.Requester.GetRateLimiterDefinitions()
-		secondDefinitions := second.Requester.GetRateLimiterDefinitions()
-		require.Len(t, firstDefinitions, len(rateLimits), "first requester must receive all rate limits")
-		require.Len(t, secondDefinitions, len(rateLimits), "second requester must receive all rate limits")
-		for endpoint, limiter := range rateLimits {
-			require.Contains(t, firstDefinitions, endpoint, "first requester must define the endpoint")
-			require.Contains(t, secondDefinitions, endpoint, "second requester must define the endpoint")
-			assert.Truef(t, limiter.SharesBudgetWith(firstDefinitions[endpoint]), "first requester should share the package budget for endpoint %v", endpoint)
-			assert.Truef(t, firstDefinitions[endpoint].SharesBudgetWith(secondDefinitions[endpoint]), "separate exchanges should share the budget for endpoint %v", endpoint)
-		}
-	})
-	t.Run("shared after requester reinitialisation", func(t *testing.T) {
-		t.Parallel()
-		h := new(Exchange)
-		h.SetDefaults()
-		require.NotNil(t, h.Requester, "initial requester must be configured")
-		previous := h.Requester
-		h.SetDefaults()
-		require.NotNil(t, h.Requester, "reinitialised requester must be configured")
-		assert.NotSame(t, previous, h.Requester, "reinitialisation should replace the requester")
-		for endpoint, limiter := range previous.GetRateLimiterDefinitions() {
-			assert.Truef(t, limiter.SharesBudgetWith(h.Requester.GetRateLimiterDefinitions()[endpoint]), "reinitialisation should preserve the budget for endpoint %v", endpoint)
-		}
+		testexch.AssertSharedRateLimitBudgets[Exchange](t, rateLimits)
 	})
 }
 
@@ -116,13 +76,5 @@ func TestGetRateLimitID(t *testing.T) {
 
 func TestNewRateLimits(t *testing.T) {
 	t.Parallel()
-	first, second := newRateLimits(), newRateLimits()
-	require.Len(t, first, len(rateLimits), "fresh budgets must cover every production endpoint")
-	for endpoint, limiter := range first {
-		require.Contains(t, second, endpoint, "independent budgets must define the same endpoints")
-		assert.False(t, limiter.SharesBudgetWith(second[endpoint]), "test budgets should be independent")
-		assert.False(t, limiter.SharesBudgetWith(rateLimits[endpoint]), "test budgets should not consume production allowances")
-		assert.Equal(t, rateLimits[endpoint].Limit(), limiter.Limit(), "fresh budgets should retain production rates")
-		assert.Equal(t, rateLimits[endpoint].Weight(), limiter.Weight(), "fresh budgets should retain production weights")
-	}
+	testexch.AssertIndependentRateLimitBudgets(t, newRateLimits(), newRateLimits(), rateLimits)
 }

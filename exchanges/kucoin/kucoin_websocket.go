@@ -785,11 +785,7 @@ func (e *Exchange) processTicker(ctx context.Context, respData []byte, instrumen
 			BidSize:      response.BestBidSize,
 		})
 	}
-	processed, err := ticker.ProcessBatch(tickerPrices)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, tickerPrices)
 }
 
 // processCandlesticks processes a candlestick data for an instrument with a particular interval
@@ -963,11 +959,7 @@ func (e *Exchange) processMarketSnapshot(ctx context.Context, respData []byte, t
 			LastUpdated:  response.Data.Datetime.Time(),
 		})
 	}
-	processed, err := ticker.ProcessBatch(tickerPrices)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, tickerPrices)
 }
 
 // Subscribe sends a websocket message to receive data from the channel

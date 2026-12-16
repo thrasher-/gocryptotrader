@@ -1,34 +1,14 @@
 package htx
 
 import (
-	"bytes"
-	"fmt"
-
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
-// V5Boolean accepts the empty-string false value returned by some V5 order endpoints.
-type V5Boolean types.Boolean
-
-// UnmarshalJSON decodes documented V5 boolean representations.
-func (b *V5Boolean) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(data, []byte(`""`)) {
-		*b = false
-		return nil
-	}
-	var value types.Boolean
-	if err := json.Unmarshal(data, &value); err != nil {
-		return err
-	}
-	*b = V5Boolean(value)
-	return nil
-}
-
-// Bool returns the underlying boolean value.
-func (b V5Boolean) Bool() bool { return bool(b) }
+// V5Boolean aliases types.Boolean, which accepts the empty-string false value returned by some V5 order endpoints.
+type V5Boolean = types.Boolean
 
 // V5OrderState accepts both named and legacy numeric order states.
 type V5OrderState string
@@ -291,40 +271,14 @@ type V5CurrencyBalance struct {
 
 // V5OrderAcknowledgementPayload preserves numeric and string order identifiers before decoding.
 type V5OrderAcknowledgementPayload struct {
-	Code          uint64            `json:"code"`
-	Message       string            `json:"message"`
-	OrderID       v5OrderIdentifier `json:"order_id"`
-	ClientOrderID v5OrderIdentifier `json:"client_order_id"`
+	Code          uint64         `json:"code"`
+	Message       string         `json:"message"`
+	OrderID       types.StringID `json:"order_id"`
+	ClientOrderID types.StringID `json:"client_order_id"`
 }
 
 // LinearSwapMarketsResponse contains USDT-margined contract metadata.
 type LinearSwapMarketsResponse struct {
 	Response
 	Markets []LinearSwapMarket `json:"data"`
-}
-
-// v5OrderIdentifier preserves both numeric order IDs and client-supplied strings.
-type v5OrderIdentifier string
-
-// UnmarshalJSON preserves identifier precision without a floating-point conversion.
-func (i *v5OrderIdentifier) UnmarshalJSON(payload []byte) error {
-	payload = bytes.TrimSpace(payload)
-	if bytes.Equal(payload, []byte("null")) {
-		*i = ""
-		return nil
-	}
-	if len(payload) > 0 && payload[0] == '"' {
-		var value string
-		if err := json.Unmarshal(payload, &value); err != nil {
-			return fmt.Errorf("error decoding V5 order identifier: %w", err)
-		}
-		*i = v5OrderIdentifier(value)
-		return nil
-	}
-	var value uint64
-	if err := json.Unmarshal(payload, &value); err != nil {
-		return fmt.Errorf("error decoding V5 order identifier: %w", err)
-	}
-	*i = v5OrderIdentifier(payload)
-	return nil
 }

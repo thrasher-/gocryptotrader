@@ -1,12 +1,14 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -25,6 +27,7 @@ import (
 	"unsafe"
 
 	"github.com/thrasher-corp/gocryptotrader/common/file"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/log"
 )
 
@@ -41,15 +44,20 @@ const (
 	NumberCharacters = "0123456789"
 )
 
+// symbolDelimiterRemover strips the underscore, hyphen and slash delimiters APIs write between a symbol's parts
+var symbolDelimiterRemover = strings.NewReplacer("_", "", "-", "", "/", "")
+
 // emailRX represents email address matching pattern
 var emailRX = regexp.MustCompile("^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$")
 
 // Vars for common.go operations
 var (
-	_HTTPClient    *http.Client
-	_HTTPUserAgent string
-	m              sync.RWMutex
-	zeroValueUnix  = time.Unix(0, 0)
+	_HTTPClient       *http.Client
+	_HTTPUserAgent    string
+	m                 sync.RWMutex
+	zeroValueUnix     = time.Unix(0, 0)
+	lastUnixMilliTime = time.UnixMilli(math.MaxInt64).Add(time.Millisecond - time.Nanosecond)
+	lastUnixNanoTime  = time.Unix(0, math.MaxInt64)
 )
 
 // Public common Errors
@@ -78,6 +86,8 @@ var (
 	ErrParsingWSField            = errors.New("error parsing websocket field")
 	ErrMalformedData             = errors.New("malformed data")
 	ErrFatal                     = errors.New("fatal error")
+	ErrTimeBeforeUnixEpoch       = errors.New("time before the Unix epoch")
+	ErrTimeTooLate               = errors.New("time later than a request param can hold")
 )
 
 var (
@@ -199,6 +209,12 @@ func StringSliceContainsInsensitive(haystack []string, needle string) bool {
 	return slices.ContainsFunc(haystack, func(s string) bool {
 		return strings.Contains(strings.ToUpper(s), needleUpper)
 	})
+}
+
+// EqualFoldIgnoringDelimiters reports whether two symbols match ignoring case, surrounding spaces and any underscore,
+// hyphen or slash, such as BTC_USDT and btc-usdt
+func EqualFoldIgnoringDelimiters(a, b string) bool {
+	return strings.EqualFold(symbolDelimiterRemover.Replace(strings.TrimSpace(a)), symbolDelimiterRemover.Replace(strings.TrimSpace(b)))
 }
 
 // IsEnabled takes in a boolean param and returns a string if it is enabled
@@ -614,6 +630,38 @@ func StartEndTimeCheckSkipZero(start, end time.Time) error {
 	return StartEndTimeCheck(start, end)
 }
 
+// UnixMilliParam returns a time as the Unix milliseconds an unsigned request param takes: zero for the zero time,
+// which an omitempty param leaves unsent, and an error for a time before 1970 or after the last millisecond an int64
+// holds, which would wrap
+func UnixMilliParam(t time.Time) (uint64, error) {
+	if t.IsZero() {
+		return 0, nil
+	}
+	if t.Before(zeroValueUnix) {
+		return 0, fmt.Errorf("%w: %s", ErrTimeBeforeUnixEpoch, t)
+	}
+	if t.After(lastUnixMilliTime) {
+		return 0, fmt.Errorf("%w: %s", ErrTimeTooLate, t)
+	}
+	return uint64(t.UnixMilli()), nil
+}
+
+// UnixNanoParam returns a time as the Unix nanoseconds an unsigned request param takes: zero for the zero time, which
+// an omitempty param leaves unsent, and an error for a time before 1970 or after 2262-04-11T23:47:16.854775807Z, the
+// last nanosecond an int64 holds, which would wrap
+func UnixNanoParam(t time.Time) (uint64, error) {
+	if t.IsZero() {
+		return 0, nil
+	}
+	if t.Before(zeroValueUnix) {
+		return 0, fmt.Errorf("%w: %s", ErrTimeBeforeUnixEpoch, t)
+	}
+	if t.After(lastUnixNanoTime) {
+		return 0, fmt.Errorf("%w: %s", ErrTimeTooLate, t)
+	}
+	return uint64(t.UnixNano()), nil
+}
+
 // GenerateRandomString generates a random string provided a length and list of Character types { SmallLetters, CapitalLetters, NumberCharacters}.
 // if no characters are provided, the function uses a NumberCharacters(string of numeric characters).
 func GenerateRandomString(length uint, characters ...string) (string, error) {
@@ -765,4 +813,30 @@ func (s Seen[T]) CheckAndRecord(item T) bool {
 	}
 	s[item] = true
 	return false
+}
+
+// ObjectOrArray decodes a JSON object as a one-element slice and a JSON array as a slice, for APIs that reply with an
+// object when one item is requested and an array otherwise
+type ObjectOrArray[T any] []T
+
+// UnmarshalJSON decodes a JSON object into a one-element slice and a JSON array into a slice. Either is decoded into new
+// elements, so a slice decoded into again keeps none of what it held, and is left as it was when decoding fails
+func (o *ObjectOrArray[T]) UnmarshalJSON(data []byte) error {
+	if err := NilGuard(o); err != nil {
+		return err
+	}
+	if trimmed := bytes.TrimLeft(data, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '{' {
+		var single T
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return err
+		}
+		*o = ObjectOrArray[T]{single}
+		return nil
+	}
+	var elements []T
+	if err := json.Unmarshal(data, &elements); err != nil {
+		return err
+	}
+	*o = elements
+	return nil
 }

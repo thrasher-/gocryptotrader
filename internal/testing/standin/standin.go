@@ -11,8 +11,13 @@ import (
 	"strings"
 )
 
-// ErrNoReply is returned for a request that no canned reply covers
-var ErrNoReply = errors.New("no stand-in reply")
+// Package errors.
+var (
+	// ErrNoReply is returned for a request that no canned reply covers
+	ErrNoReply = errors.New("no stand-in reply")
+	// ErrRefusedDecode is returned by RefusingDecoder.UnmarshalJSON
+	ErrRefusedDecode = errors.New("decode refused")
+)
 
 // Reply is a canned HTTP reply
 type Reply struct {
@@ -75,4 +80,24 @@ type CloseErrorReader struct {
 // Close returns Err
 func (c CloseErrorReader) Close() error {
 	return c.Err
+}
+
+// RefusingDecoder refuses every JSON decode with ErrRefusedDecode, standing in for a result type
+// that a reply cannot decode into so tests can follow decode errors through HTTP senders.
+type RefusingDecoder struct{}
+
+// UnmarshalJSON always returns ErrRefusedDecode.
+func (*RefusingDecoder) UnmarshalJSON([]byte) error {
+	return ErrRefusedDecode
+}
+
+// FailTransport returns a Transport that fails every request with err (defaulting to ErrNoReply
+// when err is nil), without making any network calls.
+func FailTransport(err error) Transport {
+	if err == nil {
+		err = ErrNoReply
+	}
+	return func(*http.Request) (Reply, error) {
+		return Reply{}, err
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -21,9 +22,7 @@ func TestGetV5AssetMode(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetV5AssetMode(t.Context())
 		require.NoError(t, err, "live collateral mode must be readable")
@@ -41,9 +40,7 @@ func TestSetV5AssetMode(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.SetV5AssetMode(t.Context(), 99)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated asset mode")
@@ -64,9 +61,7 @@ func TestGetV5AccountBills(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetV5AccountBills(t.Context(), &V5AccountBillsRequest{Limit: 10})
 		require.NoError(t, err, "live account bills must be readable")
@@ -101,9 +96,7 @@ func TestGetV5FeeDeductionCurrency(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetV5FeeDeductionCurrency(t.Context())
 		require.NoError(t, err, "live fee deduction setting must be readable")
@@ -120,9 +113,7 @@ func TestSetV5FeeDeductionCurrency(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.SetV5FeeDeductionCurrency(t.Context(), &V5SetFeeDeductionCurrencyRequest{FeeOption: 99, DeductionCurrency: currency.NewCode("INVALID")})
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated fee deduction preference")
@@ -140,9 +131,7 @@ func TestV5UniversalTransfer(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.V5UniversalTransfer(t.Context(), &V5UniversalTransferRequest{Amount: 1, Currency: currency.NewCode("INVALID"), FromAccountType: "spot", ToAccountType: "linear-swap"})
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject a transfer of the fabricated currency")
@@ -154,6 +143,7 @@ func TestV5UniversalTransfer(t *testing.T) {
 		// A long refill interval makes routing observable without timing assertions or sleeps.
 		limits := maps.Clone(h.Requester.GetRateLimiterDefinitions())
 		request.WithLimiter(limits)(h.Requester)
+		require.NoError(t, h.EnableRateLimiter(), "rate limiter must be enabled for dedicated budget check")
 		limits[htxUniversalTransfer] = request.NewRateLimitWithWeight(time.Hour, 1, 1)
 		require.NoError(t, limits[htxUniversalTransfer].RateLimit(t.Context()), "dedicated allowance must be exhausted")
 		_, err := h.V5UniversalTransfer(request.WithDelayNotAllowed(t.Context()), &V5UniversalTransferRequest{Amount: 1, Currency: currency.USDT, FromAccountType: "spot", ToAccountType: "linear-swap"})
@@ -223,9 +213,7 @@ func TestGetV5UniversalTransferRecords(t *testing.T) {
 	}
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetV5UniversalTransferRecords(t.Context(), &V5UniversalTransferRecordsRequest{Currency: currency.USDT, Limit: 10})
 		require.NoError(t, err, "live transfer records must be readable")
@@ -259,9 +247,7 @@ func TestGetV5AccountBalance(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetV5AccountBalance(t.Context())
 		require.NoError(t, err, "live account balance must be readable")

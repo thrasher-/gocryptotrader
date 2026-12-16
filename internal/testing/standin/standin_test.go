@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 )
 
 func TestTransportRoundTrip(t *testing.T) {
@@ -205,6 +206,37 @@ func TestCloseErrorReaderClose(t *testing.T) {
 			require.NoError(t, err, "ReadAll must not error")
 			assert.Equal(t, "body", string(got), "CloseErrorReader should read from its reader")
 			assert.ErrorIs(t, body.Close(), tc.err, "Close should return the reader's error")
+		})
+	}
+}
+
+func TestRefusingDecoder(t *testing.T) {
+	t.Parallel()
+	var dec RefusingDecoder
+	assert.ErrorIs(t, json.Unmarshal([]byte(`{"ok":true}`), &dec), ErrRefusedDecode, "RefusingDecoder should refuse every JSON payload")
+}
+
+func TestFailTransport(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("network refused")
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "explicit error", err: boom, want: boom},
+		{name: "nil defaults to ErrNoReply", want: ErrNoReply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/test", http.NoBody)
+			require.NoError(t, err, "NewRequestWithContext must not error")
+			resp, err := Client(FailTransport(tc.err)).Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			assert.ErrorIs(t, err, tc.want, "FailTransport should return the configured error")
 		})
 	}
 }

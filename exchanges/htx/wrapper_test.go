@@ -39,6 +39,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 	"github.com/thrasher-corp/gocryptotrader/portfolio/withdraw"
 	"github.com/thrasher-corp/gocryptotrader/types"
@@ -54,38 +55,26 @@ type httpTestResponse struct {
 
 func newHTTPTestExchange(t *testing.T, endpoint exchange.URL, method, path, response string, check func(*http.Request), additional ...httpTestResponse) *Exchange {
 	t.Helper()
-	counts := make([]atomic.Int32, len(additional))
-	t.Cleanup(func() {
-		for i, expected := range additional {
-			assert.Equalf(t, expected.calls, counts[i].Load(), "%s %s request count should match", expected.method, expected.path)
-		}
+	routes := make([]testexch.HTTPRoute, 0, len(additional)+1)
+	for _, expected := range additional {
+		routes = append(routes, testexch.HTTPRoute{
+			Method:        expected.method,
+			Path:          expected.path,
+			Body:          expected.body,
+			ExpectedCalls: new(int(expected.calls)),
+		})
+	}
+	routes = append(routes, testexch.HTTPRoute{
+		Method: method,
+		Path:   path,
+		Body:   response,
+		Check:  check,
 	})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		for i, expected := range additional {
-			if r.URL.Path == expected.path {
-				counts[i].Add(1)
-				assert.Equal(t, expected.method, r.Method, "additional HTTP method should match")
-				_, _ = w.Write([]byte(expected.body))
-				return
-			}
-		}
-		assert.Equal(t, method, r.Method, "HTTP method should match")
-		assert.Equal(t, path, r.URL.Path, "endpoint path should match")
-		if check != nil {
-			check(r)
-		}
-		_, _ = w.Write([]byte(response))
-	}))
-	t.Cleanup(server.Close)
-	h := new(Exchange)
-	require.NoError(t, testexch.Setup(h), "HTX setup must not error")
-	// Production instances share one budget; mock requests must not consume another test's allowance.
-	request.WithLimiter(newRateLimits())(h.Requester)
-	h.API.AuthenticatedSupport = true
-	h.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
-	require.NoError(t, h.API.Endpoints.SetRunningURL(endpoint.String(), server.URL), "running endpoint must be set")
-	return h
+	return testexch.MockHTTPHandler[Exchange](t, testexch.MockHTTPRoutes(t, routes...),
+		testexch.WithEndpoints(endpoint),
+		testexch.WithCredentials(&accounts.Credentials{Key: "key", Secret: "secret"}),
+		testexch.WithAuthCheck(),
+	)
 }
 
 // setV5PositionModeEndpoint configures the position-mode response required by V5 order tests.
@@ -449,9 +438,7 @@ func TestGetOrderHistory(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		for _, tc := range []struct {
 			asset asset.Item
@@ -1288,8 +1275,9 @@ func TestGetHistoricCandles(t *testing.T) {
 				}
 				end := time.Now().UTC().Truncate(time.Minute).Add(-24 * time.Hour)
 				start := end.Add(-time.Duration(count) * time.Minute)
-				h := newHTTPTestExchange(t, endpoint, http.MethodGet, path, "", nil)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h := testexch.MockHTTPHandler[Exchange](t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodGet, r.Method, "HTTP method should match")
+					assert.Equal(t, path, r.URL.Path, "endpoint path should match")
 					from, err := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
 					assert.NoError(t, err, "from should parse")
 					to, err := strconv.ParseInt(r.URL.Query().Get("to"), 10, 64)
@@ -1305,9 +1293,11 @@ func TestGetHistoricCandles(t *testing.T) {
 						data = append(data, map[string]any{"id": at, "open": 10, "close": 10, "high": 10, "low": 10, "vol": 2})
 					}
 					assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"status": "ok", "data": data}), "candles should encode")
-				}))
-				t.Cleanup(server.Close)
-				require.NoError(t, h.API.Endpoints.SetRunningURL(endpoint.String(), server.URL), "candle endpoint must be configured")
+				}),
+					testexch.WithEndpoints(endpoint),
+					testexch.WithCredentials(&accounts.Credentials{Key: "key", Secret: "secret"}),
+					testexch.WithAuthCheck(),
+				)
 				require.NoError(t, h.SetPairs(currency.Pairs{pair}, a, false), "candle pair must be available")
 				require.NoError(t, h.SetPairs(currency.Pairs{pair}, a, true), "candle pair must be enabled")
 				candles, err := h.GetHistoricCandles(t.Context(), pair, a, kline.OneMin, start, end)
@@ -1452,9 +1442,7 @@ func TestGetActiveOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live spot", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -1820,9 +1808,7 @@ func TestGetAccountFundingHistory(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		_, err := h.GetAccountFundingHistory(t.Context())
 		require.NoError(t, err, "live funding history must be readable")
@@ -1866,9 +1852,7 @@ func TestGetAccountID(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		accountIDs, err := h.GetAccountID(t.Context())
 		require.NoError(t, err, "live account IDs must be readable")
@@ -2610,9 +2594,7 @@ func TestWithdrawCryptocurrencyFunds(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.WithdrawCryptocurrencyFunds(t.Context(), &withdraw.Request{
 			Exchange: h.Name, Type: withdraw.Crypto, Currency: currency.BTC, Amount: 1,
@@ -2667,9 +2649,7 @@ func TestGetDepositAddress(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		address, err := h.GetDepositAddress(t.Context(), currency.USDT, "", "")
 		require.NoError(t, err, "live deposit address must be readable")
@@ -2805,9 +2785,7 @@ func TestGetOrderInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live spot", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		t.Run("unknown order", func(t *testing.T) {
 			t.Parallel()
@@ -3444,9 +3422,7 @@ func TestWebsocketSubmitOrder(t *testing.T) {
 			var h *Exchange
 			pair := btcusdtPair
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 				pair = currency.NewPairWithDelimiter("INVALID", "USDT", "-")
@@ -3602,9 +3578,7 @@ func TestWebsocketSubmitOrders(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {

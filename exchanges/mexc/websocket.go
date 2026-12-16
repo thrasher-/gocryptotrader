@@ -83,8 +83,9 @@ func (e *Exchange) wsDial(ctx context.Context, conn websocket.Connection, privat
 			// channels instead, as binance does.
 			e.Websocket.SetCanUseAuthenticatedEndpoints(false)
 			log.Errorf(log.WebsocketMgr, "%s: private channels unavailable, no listen key: %v", e.Name, err)
-		} else {
-			conn.SetURL(conn.GetURL() + "?listenKey=" + listenKey)
+		} else if err := websocket.SetURLQueryParam(conn, "listenKey", listenKey); err != nil {
+			e.releaseListenKey(ctx, listenKey)
+			return err
 		}
 	}
 	if err := conn.Dial(ctx, &gws.Dialer{
@@ -132,35 +133,27 @@ const listenKeyCloseTimeout = 5 * time.Second
 func (e *Exchange) keepListenKeyAlive(ctx context.Context, conn websocket.Connection, listenKey string) {
 	e.Websocket.Wg.Add(1)
 	defer e.Websocket.Wg.Done()
-	defer e.releaseListenKey(ctx, listenKey)
-	renew := time.NewTicker(listenKeyKeepAliveInterval)
-	defer renew.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-e.Websocket.ShutdownC:
-			return
-		case <-renew.C:
-			// The manager can close one connection without closing ShutdownC: it rolls back the
-			// connections already made when a later one fails. Stop renewing a key whose socket is gone,
-			// so a rolled-back connection does not go on burning one of the account's listen keys.
-			if c, ok := conn.(interface{ IsConnected() bool }); ok && !c.IsConnected() {
-				return
-			}
-			if err := e.ExtendListenKey(ctx, listenKey); err != nil {
-				_ = e.Websocket.DataHandler.Send(ctx, err)
-			}
-		}
-	}
+	_ = websocket.KeepListenKeyAlive(ctx, &websocket.ListenKeyConfig{
+		Key:      listenKey,
+		Interval: listenKeyKeepAliveInterval,
+		Shutdown: e.Websocket.ShutdownC,
+		IsAlive:  websocket.ConnectionAlive(conn),
+		Extend:   e.ExtendListenKey,
+		OnExtendError: func(err error, _ time.Duration) {
+			_ = e.Websocket.DataHandler.Send(ctx, err)
+		},
+		Close:        e.CloseListenKey,
+		CloseTimeout: listenKeyCloseTimeout,
+		OnCloseError: func(err error) {
+			log.Warnf(log.WebsocketMgr, "%s: closing listen key: %v", e.Name, err)
+		},
+	})
 }
 
 // releaseListenKey closes a connection's listen key. The connection's context is usually done by then,
 // so the request runs on a detached one.
 func (e *Exchange) releaseListenKey(ctx context.Context, listenKey string) {
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listenKeyCloseTimeout)
-	defer cancel()
-	if err := e.CloseListenKey(closeCtx, listenKey); err != nil {
+	if err := websocket.ReleaseListenKey(ctx, listenKeyCloseTimeout, listenKey, e.CloseListenKey); err != nil {
 		log.Warnf(log.WebsocketMgr, "%s: closing listen key: %v", e.Name, err)
 	}
 }
@@ -375,10 +368,7 @@ func (e *Exchange) wsUpdateSpotTicker(ctx context.Context, cp currency.Pair, upd
 	}
 	apply(tick)
 	tick.LastUpdated = updated
-	if err := ticker.ProcessTicker(tick); err != nil {
-		return err
-	}
-	return e.Websocket.DataHandler.Send(ctx, tick)
+	return ticker.ProcessAndRelay(ctx, e.Websocket.DataHandler, tick)
 }
 
 // wsUpdateSpotMiniTicker applies one miniTicker record to the cached spot ticker. The per-symbol

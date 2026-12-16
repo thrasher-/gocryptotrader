@@ -21,6 +21,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 )
 
 func TestQuerySwapIndexPriceInfo(t *testing.T) {
@@ -287,9 +288,7 @@ func TestGetSwapAccountInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapAccountInfo(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapAccountInfo request must succeed")
@@ -304,9 +303,7 @@ func TestGetSwapPositionsInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapPositionsInfo(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapPositionsInfo request must succeed")
@@ -321,9 +318,7 @@ func TestGetSwapAssetsAndPositions(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapAssetsAndPositions(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapAssetsAndPositions request must succeed")
@@ -338,9 +333,7 @@ func TestGetSwapAllSubAccAssets(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapAllSubAccAssets(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapAllSubAccAssets request must succeed")
@@ -359,9 +352,7 @@ func TestGetSubAccPositionInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		_, err := h.GetSubAccPositionInfo(t.Context(), btcusdPair, 9223372036854775807)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated GetSubAccPositionInfo input")
@@ -375,9 +366,7 @@ func TestSwapSingleSubAccAssets(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		_, err := h.SwapSingleSubAccAssets(t.Context(), btcusdPair, 9223372036854775807)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated SwapSingleSubAccAssets input")
@@ -391,9 +380,7 @@ func TestGetAccountFinancialRecords(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetAccountFinancialRecords(t.Context(), btcusdPair, "3,4", 2, 0, 20)
 		require.NoError(t, err, "live GetAccountFinancialRecords request must succeed")
@@ -416,9 +403,7 @@ func TestGetSwapSettlementRecords(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapSettlementRecords(t.Context(), btcusdPair, time.Now().UTC().Add(-24*time.Hour), time.Now().UTC(), 1, 20)
 		require.NoError(t, err, "live GetSwapSettlementRecords request must succeed")
@@ -436,9 +421,7 @@ func TestGetAvailableLeverage(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetAvailableLeverage(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetAvailableLeverage request must succeed")
@@ -453,9 +436,7 @@ func TestGetSwapOrderLimitInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOrderLimitInfo(t.Context(), btcusdPair, "limit")
 		require.NoError(t, err, "live GetSwapOrderLimitInfo request must succeed")
@@ -470,9 +451,7 @@ func TestGetSwapTradingFeeInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapTradingFeeInfo(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapTradingFeeInfo request must succeed")
@@ -487,9 +466,7 @@ func TestGetSwapTransferLimitInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapTransferLimitInfo(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapTransferLimitInfo request must succeed")
@@ -504,9 +481,7 @@ func TestGetSwapPositionLimitInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapPositionLimitInfo(t.Context(), btcusdPair)
 		require.NoError(t, err, "live GetSwapPositionLimitInfo request must succeed")
@@ -521,9 +496,7 @@ func TestAccountTransferData(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.AccountTransferData(t.Context(), btcusdPair, "9223372036854775807", "master_to_sub", 1)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated AccountTransferData input")
@@ -542,9 +515,7 @@ func TestAccountTransferRecords(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.AccountTransferRecords(t.Context(), btcusdPair, "master_to_sub", 2, 1, 20)
 		require.NoError(t, err, "live AccountTransferRecords request must succeed")
@@ -563,9 +534,7 @@ func TestPlaceSwapOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.PlaceSwapOrders(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"), "", "buy", "open", "limit", 1, 1, 1)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated PlaceSwapOrders input")
@@ -583,9 +552,7 @@ func TestPlaceSwapBatchOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		response, err := h.PlaceSwapBatchOrders(t.Context(), &SwapBatchOrderRequest{Orders: []SwapBatchOrder{{ContractCode: "INVALID-USD", Price: 1, Volume: 1, Direction: "buy", Offset: "open", LeverageRate: 1, OrderPriceType: "limit"}}})
 		if err != nil {
@@ -664,9 +631,7 @@ func TestCancelSwapOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		response, err := h.CancelSwapOrder(t.Context(), "9223372036854775807", "", btcusdPair)
 		if err != nil {
@@ -719,9 +684,7 @@ func TestCancelAllSwapOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.CancelAllSwapOrders(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"))
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated CancelAllSwapOrders input")
@@ -735,9 +698,7 @@ func TestPlaceLightningCloseOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.PlaceLightningCloseOrder(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"), "buy", "lightning", 1, 0)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated PlaceLightningCloseOrder input")
@@ -788,9 +749,7 @@ func TestGetSwapOrderInfo(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOrderInfo(t.Context(), btcusdPair, "9223372036854775807", "")
 		if err != nil {
@@ -809,9 +768,7 @@ func TestGetSwapOrderDetails(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOrderDetails(t.Context(), btcusdPair, "9223372036854775807", strconv.FormatInt(time.Now().UTC().Add(-time.Hour).UnixMilli(), 10), "quotation", 1, 20)
 		if err != nil {
@@ -832,9 +789,7 @@ func TestGetSwapOpenOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOpenOrders(t.Context(), btcusdPair, 1, 20)
 		require.NoError(t, err, "live GetSwapOpenOrders request must succeed")
@@ -849,9 +804,7 @@ func TestGetSwapOrderHistory(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOrderHistory(t.Context(), btcusdPair, "all", "all", nil, 2, 0, 20)
 		require.NoError(t, err, "live GetSwapOrderHistory request must succeed")
@@ -867,9 +820,7 @@ func TestGetSwapOrderHistoryByTimeRange(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapOrderHistoryByTimeRange(t.Context(), btcusdPair, "all", "all", nil, time.Now().UTC().Add(-24*time.Hour), time.Now().UTC(), 0, 20)
 		require.NoError(t, err, "live GetSwapOrderHistoryByTimeRange request must succeed")
@@ -917,9 +868,7 @@ func TestGetSwapTradeHistory(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapTradeHistory(t.Context(), btcusdPair, "all", 2, 0, 20)
 		require.NoError(t, err, "live GetSwapTradeHistory request must succeed")
@@ -944,9 +893,7 @@ func TestPlaceSwapTriggerOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.PlaceSwapTriggerOrder(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"), "greaterOrEqual", "buy", "open", "limit", 1, 1, 1, 1)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated PlaceSwapTriggerOrder input")
@@ -964,9 +911,7 @@ func TestCancelSwapTriggerOrder(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		response, err := h.CancelSwapTriggerOrder(t.Context(), btcusdPair, "9223372036854775807")
 		if err != nil {
@@ -996,9 +941,7 @@ func TestCancelAllSwapTriggerOrders(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.CancelAllSwapTriggerOrders(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"))
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated CancelAllSwapTriggerOrders input")
@@ -1012,9 +955,7 @@ func TestGetSwapTriggerOrderHistory(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		response, err := h.GetSwapTriggerOrderHistory(t.Context(), btcusdPair, "open", "all", 2, 1, 20)
 		require.NoError(t, err, "live GetSwapTriggerOrderHistory request must succeed")
@@ -1105,9 +1046,7 @@ func TestSwitchCoinMarginedLeverage(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		err := h.SwitchCoinMarginedLeverage(t.Context(), currency.NewPairWithDelimiter("INVALID", "USD", "-"), 5)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "venue must reject the fabricated SwitchCoinMarginedLeverage input")
@@ -1119,6 +1058,7 @@ func TestSwitchCoinMarginedLeverage(t *testing.T) {
 		// A long refill interval makes routing observable without timing assertions or sleeps.
 		limits := maps.Clone(h.Requester.GetRateLimiterDefinitions())
 		request.WithLimiter(limits)(h.Requester)
+		require.NoError(t, h.EnableRateLimiter(), "rate limiter must be enabled for dedicated budget check")
 		limits[htxSwapSwitchLeverage] = request.NewRateLimitWithWeight(time.Hour, 1, 1)
 		require.NoError(t, limits[htxSwapSwitchLeverage].RateLimit(t.Context()), "dedicated allowance must be exhausted")
 		err := h.SwitchCoinMarginedLeverage(request.WithDelayNotAllowed(t.Context()), btcusdPair, 5)

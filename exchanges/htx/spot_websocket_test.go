@@ -1,7 +1,6 @@
 package htx
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -50,12 +49,8 @@ func TestWebsocketHandleCandleMsg(t *testing.T) {
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	conn := addTestSubscription(t, e, exchange.WebsocketSpot, &subscription.Subscription{QualifiedChannel: "market.btcusdt.kline.1min", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.CandlesChannel})
-	testexch.FixtureToDataHandler(t, "testdata/wsCandles.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
-	e.Websocket.DataHandler.Close()
-	require.Len(t, e.Websocket.DataHandler.C, 1, "Must see correct number of records")
-	cAny := <-e.Websocket.DataHandler.C
-	c, ok := cAny.Data.(kline.Item)
-	require.True(t, ok, "Must get the correct type from DataHandler")
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsCandles.jsonl", conn, e.wsHandleData)
+	c := testexch.RequireSingleData[kline.Item](t, e)
 	require.Len(t, c.Candles, 1, "Candles must contain a single candle")
 	exp := kline.Item{
 		Exchange: e.Name,
@@ -106,12 +101,8 @@ func TestWebsocketHandleOrderbookMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	e.Name = t.Name()
 	conn := addTestSubscription(t, e, exchange.WebsocketSpot, &subscription.Subscription{QualifiedChannel: "market.btcusdt.depth.step0", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.OrderbookChannel})
-	testexch.FixtureToDataHandler(t, "testdata/wsOrderbook.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
-	e.Websocket.DataHandler.Close()
-	require.Len(t, e.Websocket.DataHandler.C, 1, "Must see correct number of records")
-	dAny := <-e.Websocket.DataHandler.C
-	d, ok := dAny.Data.(*orderbook.Depth)
-	require.True(t, ok, "Must get the correct type from DataHandler")
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsOrderbook.jsonl", conn, e.wsHandleData)
+	d := testexch.RequireSingleData[*orderbook.Depth](t, e)
 	require.NotNil(t, d)
 	l, err := d.GetAskLength()
 	require.NoError(t, err, "GetAskLength must not error")
@@ -134,7 +125,7 @@ func TestWebsocketHandleAllTradesMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	conn := addTestSubscription(t, e, exchange.WebsocketSpot, &subscription.Subscription{QualifiedChannel: "market.btcusdt.trade.detail", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.AllTradesChannel})
 	e.SetSaveTradeDataStatus(true)
-	testexch.FixtureToDataHandler(t, "testdata/wsAllTrades.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsAllTrades.jsonl", conn, e.wsHandleData)
 	e.Websocket.DataHandler.Close()
 	exp := []trade.Data{
 		{
@@ -242,12 +233,8 @@ func TestWebsocketHandleTickerMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	e.Name = t.Name()
 	conn := addTestSubscription(t, e, exchange.WebsocketSpot, &subscription.Subscription{QualifiedChannel: "market.btcusdt.detail", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.TickerChannel})
-	testexch.FixtureToDataHandler(t, "testdata/wsTicker.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
-	e.Websocket.DataHandler.Close()
-	require.Len(t, e.Websocket.DataHandler.C, 1, "Must see correct number of records")
-	tickAny := <-e.Websocket.DataHandler.C
-	tick, ok := tickAny.Data.(*ticker.Price)
-	require.True(t, ok, "Must get the correct type from DataHandler")
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsTicker.jsonl", conn, e.wsHandleData)
+	tick := testexch.RequireSingleData[*ticker.Price](t, e)
 	require.NotNil(t, tick)
 	exp := &ticker.Price{
 		High:         52924.14,

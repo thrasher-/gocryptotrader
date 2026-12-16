@@ -779,17 +779,14 @@ func TestGetSubaccountTransferHistory(t *testing.T) {
 
 func newMockedExchange(t *testing.T, response string) *Exchange {
 	t.Helper()
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.SkipAuthCheck = true
-	ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, err := w.Write([]byte(response))
-		assert.NoError(t, err, "response should be written")
-	}))
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpotSupplementary.String(), server.URL), "SetRunningURL must not error")
-	return ex
+	return testexch.MockHTTPHandler[Exchange](t,
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, err := w.Write([]byte(response))
+			assert.NoError(t, err, "response should be written")
+		}),
+		testexch.WithCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"}),
+		testexch.WithEndpoints(exchange.RestSpotSupplementary),
+	)
 }
 
 func TestExecuteSubAccountTransfer(t *testing.T) {

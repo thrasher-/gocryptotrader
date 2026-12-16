@@ -1,31 +1,17 @@
 package kraken
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
-	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
-	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 )
-
-type mockAuthSubConnection struct {
-	websocket.Connection
-	responses [][]byte
-	expected  int
-}
-
-func (m *mockAuthSubConnection) SendMessageReturnResponses(_ context.Context, _ request.EndpointLimit, _, _ any, expected int) ([][]byte, error) {
-	m.expected = expected
-	return m.responses, nil
-}
 
 func TestManageSubs(t *testing.T) {
 	t.Parallel()
@@ -49,9 +35,9 @@ func TestManageSubs(t *testing.T) {
 			ex := new(Exchange)
 			require.NoError(t, testexch.Setup(ex), "Setup Instance must not error")
 
-			conn := &mockAuthSubConnection{expected: -1}
+			conn := &testexch.FakeWebsocketConnection{}
 			if tc.responseCount > 0 {
-				conn.responses = [][]byte{tc.response}
+				conn.Responses = [][]byte{tc.response}
 			}
 			ex.Websocket.AuthConn = conn
 
@@ -66,7 +52,9 @@ func TestManageSubs(t *testing.T) {
 			} else {
 				require.NoError(t, err, "auth subscription without pairs must not error")
 			}
-			assert.Equal(t, 1, conn.expected, "auth subscription without pairs waits for one response")
+			reqs := conn.SentRequests()
+			require.Len(t, reqs, 1, "auth subscription must send one request")
+			assert.Equal(t, 1, reqs[0].Expected, "auth subscription without pairs should wait for one response")
 		})
 	}
 }
@@ -99,28 +87,22 @@ func TestWsProcessTickers(t *testing.T) {
 	pair := currency.NewPairWithDelimiter("XBT", "USD", "/")
 	require.NoError(t, ex.wsProcessTickers(t.Context(), data, pair), "wsProcessTickers must not error")
 
-	select {
-	case msg := <-ex.Websocket.DataHandler.C:
-		got, ok := msg.Data.(*ticker.Price)
-		require.True(t, ok, "wsProcessTickers must send a ticker price")
-		assert.False(t, got.LastUpdated.IsZero(), "cached ticker should have a receipt timestamp")
-		assert.Equal(t, &ticker.Price{
-			ExchangeName: ex.Name,
-			LastUpdated:  got.LastUpdated,
-			Pair:         pair,
-			AssetType:    asset.Spot,
-			Ask:          78165.7,
-			AskSize:      0.34373236,
-			Bid:          78165.6,
-			BidSize:      0.6398631,
-			Last:         78165.6,
-			Close:        78165.6,
-			BaseVolume:   2394.31405834,
-			Low:          77754.9,
-			High:         79739.1,
-			Open:         78288.6,
-		}, got, "the ticker should record what UpdateTickers records for the same pair")
-	default:
-		require.Fail(t, "no ticker price sent", "wsProcessTickers must send a ticker price")
-	}
+	got := testexch.RequireSingleData[*ticker.Price](t, ex)
+	assert.False(t, got.LastUpdated.IsZero(), "cached ticker should have a receipt timestamp")
+	assert.Equal(t, &ticker.Price{
+		ExchangeName: ex.Name,
+		LastUpdated:  got.LastUpdated,
+		Pair:         pair,
+		AssetType:    asset.Spot,
+		Ask:          78165.7,
+		AskSize:      0.34373236,
+		Bid:          78165.6,
+		BidSize:      0.6398631,
+		Last:         78165.6,
+		Close:        78165.6,
+		BaseVolume:   2394.31405834,
+		Low:          77754.9,
+		High:         79739.1,
+		Open:         78288.6,
+	}, got, "the ticker should record what UpdateTickers records for the same pair")
 }

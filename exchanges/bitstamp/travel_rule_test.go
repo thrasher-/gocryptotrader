@@ -12,6 +12,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 )
 
 func TestGetContact(t *testing.T) {
@@ -50,9 +51,7 @@ func TestCreateContact(t *testing.T) {
 
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked contact is not created live, as the API has no endpoint to delete it")
-		}
+		testexch.RequireReplay(t, e, "The mocked contact is not created live, as the API has no endpoint to delete it")
 		contact, err := e.CreateContact(t.Context(), &ContactRequest{RetailInfo: testContact.RetailInfo, Description: testContact.Description})
 		require.NoError(t, err, "CreateContact must not error")
 		assert.Equal(t, &testContact, contact, "CreateContact should return the contact")
@@ -91,9 +90,7 @@ func TestSubmitCounterpartyInfo(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked address is not registered live, as the API would keep its counterparty")
-		}
+		testexch.RequireReplay(t, e, "The mocked address is not registered live, as the API would keep its counterparty")
 		resp, err := e.SubmitCounterpartyInfo(t.Context(), &CounterpartyAddressRequest{
 			Address:                         core.BitcoinDonationAddress,
 			Network:                         "bitcoin",
@@ -161,9 +158,7 @@ func TestCreateSatoshiTest(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked test is not created live, as the API would keep it")
-		}
+		testexch.RequireReplay(t, e, "The mocked test is not created live, as the API would keep it")
 		resp, err := e.CreateSatoshiTest(t.Context(), &SatoshiTestRequest{Address: core.BitcoinDonationAddress, Network: "bitcoin", Currency: currency.BTC})
 		require.NoError(t, err, "CreateSatoshiTest must not error")
 		assert.Equal(t, &testSatoshiTest, resp, "CreateSatoshiTest should return the test")
@@ -237,9 +232,7 @@ func TestCreateExtendedPublicKeyRegistration(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked key is not registered live, as the API would keep the registration")
-		}
+		testexch.RequireReplay(t, e, "The mocked key is not registered live, as the API would keep the registration")
 		resp, err := e.CreateExtendedPublicKeyRegistration(t.Context(), &ExtendedPublicKeyRegistrationRequest{
 			Network:           "bitcoin",
 			ExtendedPublicKey: "xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKrhko4egpiMZbpiaQL2jkwSB1icqYh2cfDfVxdx4df189oLKnC5fSwqPfgyP3hooxujYzAu3fDVmz",
@@ -274,9 +267,7 @@ func TestRevokeExtendedPublicKeyRegistration(t *testing.T) {
 	assert.ErrorIs(t, err, errRegistrationIDRequired, "RevokeExtendedPublicKeyRegistration should error without an ID")
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked registration is not revoked live, as it needs a registration to revoke")
-		}
+		testexch.RequireReplay(t, e, "The mocked registration is not revoked live, as it needs a registration to revoke")
 		resp, err := e.RevokeExtendedPublicKeyRegistration(t.Context(), testExtendedPublicKeyRegistrationID)
 		require.NoError(t, err, "RevokeExtendedPublicKeyRegistration must not error")
 		assert.Equal(t, &ExtendedPublicKeyRevocationResponse{ID: testExtendedPublicKeyRegistrationID, Status: "REVOKED"}, resp, "RevokeExtendedPublicKeyRegistration should return the revocation")

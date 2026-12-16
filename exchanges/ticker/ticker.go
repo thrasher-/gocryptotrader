@@ -1,6 +1,7 @@
 package ticker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/dispatch"
+	"github.com/thrasher-corp/gocryptotrader/exchange/stream"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
 
@@ -138,6 +140,18 @@ func ProcessTicker(p *Price) error {
 	return service.update(p)
 }
 
+// ProcessAndRelay stores a single ticker via ProcessTicker and relays it to relay.
+// When ProcessTicker fails, nothing is relayed.
+func ProcessAndRelay(ctx context.Context, relay *stream.Relay, p *Price) error {
+	if err := common.NilGuard(relay); err != nil {
+		return err
+	}
+	if err := ProcessTicker(p); err != nil {
+		return err
+	}
+	return relay.Send(ctx, p)
+}
+
 func validateTicker(p *Price) error {
 	if p == nil {
 		return errNilTickerPrice
@@ -217,6 +231,20 @@ func ProcessBatch(p []Price) ([]Price, error) {
 		processed = append(processed, p[index])
 	}
 	return processed, errs
+}
+
+// ProcessBatchAndRelay stores every valid ticker in prices via ProcessBatch and relays the
+// succeeded entries to relay. Invalid entries do not prevent valid entries from being stored or
+// relayed, and an empty succeeded slice is not relayed.
+func ProcessBatchAndRelay(ctx context.Context, relay *stream.Relay, prices []Price) error {
+	if err := common.NilGuard(relay); err != nil {
+		return err
+	}
+	processed, err := ProcessBatch(prices)
+	if len(processed) == 0 {
+		return err
+	}
+	return common.AppendError(err, relay.Send(ctx, processed))
 }
 
 // update updates ticker price

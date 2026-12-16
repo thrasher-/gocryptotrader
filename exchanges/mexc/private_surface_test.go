@@ -2,7 +2,6 @@ package mexc
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -28,17 +27,10 @@ import (
 // reached review.
 func newPrivateTestExchange(t *testing.T, handler http.HandlerFunc) *Exchange {
 	t.Helper()
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.SetCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"})
-	// The limiters are shared by every instance and the server is local, so a test exchange does not
-	// draw on the budget the other tests wait on.
-	require.NoError(t, ex.Requester.DisableRateLimiter(), "DisableRateLimiter must not error")
-	srv := httptest.NewTestServer(t, handler)
-	require.NoError(t, ex.SetHTTPClient(srv.Client()), "SetHTTPClient must not error")
-	b := ex.GetBase()
-	b.SkipAuthCheck = true
-	require.NoError(t, b.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), srv.URL), "SetRunningURL must not error")
+	ex := testexch.MockHTTPHandler[Exchange](t, handler,
+		testexch.WithEndpoints(exchange.RestSpot),
+		testexch.WithCredentials(&accounts.Credentials{Key: "test-key", Secret: "test-secret"}),
+	)
 	require.NoError(t, ex.setEnabledPairs(spotTradablePair), "setEnabledPairs must not error")
 	return ex
 }
@@ -77,17 +69,7 @@ func testExchangeFor(t *testing.T, handler http.HandlerFunc, access liveAccess) 
 // jsonHandler routes on the request path suffix and writes the matching recorded body.
 func jsonHandler(t *testing.T, bySuffix map[string]string) http.HandlerFunc {
 	t.Helper()
-	return func(w http.ResponseWriter, r *http.Request) {
-		for suffix, body := range bySuffix {
-			if strings.HasSuffix(r.URL.Path, suffix) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(body))
-				return
-			}
-		}
-		t.Errorf("unexpected request path %q", r.URL.Path)
-		http.Error(w, "unexpected path", http.StatusNotFound)
-	}
+	return testexch.JSONRoutes(t, bySuffix).ServeHTTP
 }
 
 // TestGetAccountFundingHistoryDepositTimestamp stamps the deposit at insertTime, not confirmTimes.

@@ -1,7 +1,6 @@
 package okx
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,9 +22,7 @@ func TestWSPushSchemasDecode(t *testing.T) {
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Setup must not error")
 
-	testexch.FixtureToDataHandler(t, "testdata/wsPushSchemas.jsonl", func(ctx context.Context, b []byte) error {
-		return e.wsHandleData(ctx, nil, b)
-	})
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsPushSchemas.jsonl", nil, e.wsHandleData)
 
 	var priceLimits []*WsLimitPrice
 	var withdrawals []*struct {
@@ -48,8 +45,8 @@ func TestWSPushSchemasDecode(t *testing.T) {
 	}
 	var spreadTickerBatches [][]ticker.Price
 
-	for len(e.Websocket.DataHandler.C) > 0 {
-		switch v := (<-e.Websocket.DataHandler.C).Data.(type) {
+	for _, data := range testexch.DrainData(t, e) {
+		switch v := data.(type) {
 		case *WsLimitPrice:
 			priceLimits = append(priceLimits, v)
 		case *struct {

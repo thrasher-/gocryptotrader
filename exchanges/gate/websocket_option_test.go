@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
-	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/fill"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
@@ -22,6 +21,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -505,18 +505,6 @@ func TestProcessOptionsUserTradesPushData(t *testing.T) {
 	assert.Equal(t, exp, (<-ex.Websocket.DataHandler.C).Data, "processOptionsUserTradesPushData should relay each fill's side and unsigned amount")
 }
 
-// matchRecorderConnection records the reply it is asked to route
-type matchRecorderConnection struct {
-	websocket.Connection
-	signature any
-	data      []byte
-}
-
-func (c *matchRecorderConnection) RequireMatchWithData(signature any, data []byte) error {
-	c.signature, c.data = signature, data
-	return nil
-}
-
 func TestProcessOptionsOrderbookSnapshotPushData(t *testing.T) {
 	t.Parallel()
 	ex := new(Exchange)
@@ -678,11 +666,13 @@ func TestWebsocketHandleOptionsData(t *testing.T) {
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		assert.ErrorIs(t, ex.WebsocketHandleOptionsData(t.Context(), nil, []byte(`{"time_ms":"x","channel":"options.ul_price"}`)), strconv.ErrSyntax, "WebsocketHandleOptionsData should reject an invalid header")
 
-		conn := &matchRecorderConnection{}
+		conn := &testexch.FakeWebsocketConnection{}
 		reply := []byte(`{"time":1630576352,"id":7,"channel":"options.ul_price","event":"subscribe","result":{"status":"success"}}`)
 		require.NoError(t, ex.WebsocketHandleOptionsData(t.Context(), conn, reply), "WebsocketHandleOptionsData must route a subscription reply")
-		assert.Equal(t, int64(7), conn.signature, "WebsocketHandleOptionsData should route the reply by its ID")
-		assert.Equal(t, reply, conn.data, "WebsocketHandleOptionsData should route the whole reply")
+		matches := conn.MatchCalls()
+		require.Len(t, matches, 1, "WebsocketHandleOptionsData must record one matched reply")
+		assert.Equal(t, int64(7), matches[0].Signature, "WebsocketHandleOptionsData should route the reply by its ID")
+		assert.Equal(t, reply, matches[0].Data, "WebsocketHandleOptionsData should route the whole reply")
 	})
 
 	// Private pushes share e with the public ones below, so run first
@@ -718,9 +708,7 @@ func TestWebsocketOptionsConnect(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("the mock build serves no Gate websocket")
-		}
+		livetest.RequireLive(t, "the mock build serves no Gate websocket")
 		ex, _ := newLiveWebsocketConnection(t, asset.Options)
 		assert.True(t, ex.Websocket.IsConnected(), "WebsocketOptionsConnect should connect")
 	})

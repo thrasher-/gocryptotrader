@@ -26,6 +26,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -266,9 +267,7 @@ func TestSetLeverage(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		err := h.SetLeverage(t.Context(), asset.USDTMarginedFutures, currency.NewPairWithDelimiter("INVALID", "USDT", "-"), margin.Multi, 1, order.Buy)
 		require.ErrorIs(t, err, request.ErrAuthRequestFailed, "live venue must reject leverage changes for the fabricated contract")
@@ -399,9 +398,7 @@ func TestSetCollateralMode(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		require.NoError(t, h.SetCollateralMode(t.Context(), asset.USDTMarginedFutures, collateral.SingleMode), "live collateral mode setter must accept single-asset mode")
 	})
@@ -444,9 +441,7 @@ func TestGetCollateralMode(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		mode, err := h.GetCollateralMode(t.Context(), asset.USDTMarginedFutures)
 		require.NoError(t, err, "live collateral mode must be readable")
@@ -486,9 +481,7 @@ func TestGetLeverage(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{})
 		leverage, err := h.GetLeverage(t.Context(), asset.USDTMarginedFutures, btcusdtPair, margin.Multi, order.Buy)
 		require.NoError(t, err, "live leverage must be readable")
@@ -606,9 +599,7 @@ func TestChangePositionMargin(t *testing.T) {
 	t.Parallel()
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("Live testing requires the mock_test_off build tag")
-		}
+		livetest.RequireLive(t)
 		h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{changesAccount: true})
 		_, err := h.ChangePositionMargin(t.Context(), &margin.PositionChangeRequest{
 			Asset: asset.USDTMarginedFutures, Pair: currency.NewPairWithDelimiter("INVALID", "USDT", "-"),

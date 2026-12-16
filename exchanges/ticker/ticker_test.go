@@ -19,6 +19,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/dispatch"
+	"github.com/thrasher-corp/gocryptotrader/exchange/stream"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
 
@@ -624,4 +625,108 @@ func TestGetExchangeTickers(t *testing.T) {
 		t.Fatal("unexpected length")
 	}
 	assert.Equal(t, 1337.0, resp[0].OpenInterest)
+}
+
+func TestProcessAndRelay(t *testing.T) {
+	t.Parallel()
+
+	exchName := strings.ReplaceAll(t.Name(), "/", "-")
+	pair := currency.NewBTCUSD()
+
+	t.Run("nil relay", func(t *testing.T) {
+		t.Parallel()
+		err := ProcessAndRelay(t.Context(), nil, &Price{ExchangeName: exchName, Pair: pair, AssetType: asset.Spot, Last: 100})
+		assert.ErrorIs(t, err, common.ErrNilPointer, "nil relay should error")
+	})
+
+	t.Run("invalid ticker is not relayed", func(t *testing.T) {
+		t.Parallel()
+		relay := stream.NewRelay(1)
+		err := ProcessAndRelay(t.Context(), relay, &Price{Pair: pair, AssetType: asset.Spot})
+		assert.ErrorIs(t, err, common.ErrExchangeNameNotSet, "invalid ticker should return validation error")
+		select {
+		case p := <-relay.C:
+			assert.Failf(t, "unexpected relay payload", "invalid ticker should not be relayed, got %#v", p.Data)
+		default:
+		}
+	})
+
+	t.Run("valid ticker is stored and relayed", func(t *testing.T) {
+		t.Parallel()
+		relay := stream.NewRelay(1)
+		in := &Price{ExchangeName: exchName, Pair: pair, AssetType: asset.Spot, Last: 250}
+		require.NoError(t, ProcessAndRelay(t.Context(), relay, in), "ProcessAndRelay must store and relay a valid ticker")
+
+		stored, err := GetTicker(exchName, pair, asset.Spot)
+		require.NoError(t, err, "GetTicker must find the stored ticker")
+		assert.Equal(t, 250.0, stored.Last, "stored ticker should have the updated Last price")
+
+		select {
+		case payload := <-relay.C:
+			got, ok := payload.Data.(*Price)
+			require.True(t, ok, "relayed payload must be *Price")
+			assert.Same(t, in, got, "relayed payload should be the processed price pointer")
+		default:
+			require.FailNow(t, "ProcessAndRelay must relay the processed ticker")
+		}
+	})
+}
+
+func TestProcessBatchAndRelay(t *testing.T) {
+	t.Parallel()
+
+	exchName := strings.ReplaceAll(t.Name(), "/", "-")
+	pairOne := currency.NewBTCUSD()
+	pairTwo := currency.NewPair(currency.ETH, currency.USD)
+
+	t.Run("nil relay", func(t *testing.T) {
+		t.Parallel()
+		err := ProcessBatchAndRelay(t.Context(), nil, []Price{{ExchangeName: exchName, Pair: pairOne, AssetType: asset.Spot, Last: 10}})
+		assert.ErrorIs(t, err, common.ErrNilPointer, "nil relay should error")
+	})
+
+	t.Run("all invalid does not relay", func(t *testing.T) {
+		t.Parallel()
+		relay := stream.NewRelay(1)
+		err := ProcessBatchAndRelay(t.Context(), relay, []Price{{Pair: pairOne, AssetType: asset.Spot}})
+		assert.ErrorIs(t, err, common.ErrExchangeNameNotSet, "all-invalid batch should return validation error")
+		select {
+		case p := <-relay.C:
+			assert.Failf(t, "unexpected relay payload", "empty processed batch should not be relayed, got %#v", p.Data)
+		default:
+		}
+	})
+
+	t.Run("partial failure relays valid entries and combines errors", func(t *testing.T) {
+		t.Parallel()
+		relay := stream.NewRelay(1)
+		err := ProcessBatchAndRelay(t.Context(), relay, []Price{
+			{Pair: pairOne, AssetType: asset.Spot},
+			{ExchangeName: exchName, Pair: pairTwo, AssetType: asset.Spot, Last: 420},
+		})
+		assert.ErrorIs(t, err, common.ErrExchangeNameNotSet, "partial batch failure should report the invalid entry")
+
+		select {
+		case payload := <-relay.C:
+			batch, ok := payload.Data.([]Price)
+			require.True(t, ok, "relayed payload must be []Price")
+			require.Len(t, batch, 1, "relayed batch must contain only the valid entry")
+			assert.Equal(t, pairTwo, batch[0].Pair, "relayed batch should contain the valid pair")
+			assert.Equal(t, 420.0, batch[0].Last, "relayed batch should retain the valid Last price")
+		default:
+			require.FailNow(t, "ProcessBatchAndRelay must relay valid entries despite partial failure")
+		}
+	})
+
+	t.Run("full relay combines process and send errors", func(t *testing.T) {
+		t.Parallel()
+		relay := stream.NewRelay(1)
+		require.NoError(t, relay.Send(t.Context(), "occupy"), "Send must fill the buffer")
+		err := ProcessBatchAndRelay(t.Context(), relay, []Price{
+			{Pair: pairOne, AssetType: asset.Spot},
+			{ExchangeName: exchName, Pair: pairTwo, AssetType: asset.Spot, Last: 500},
+		})
+		assert.ErrorIs(t, err, common.ErrExchangeNameNotSet, "error should retain the validation error")
+		assert.ErrorContains(t, err, "channel buffer is full", "error should also retain the relay send error")
+	})
 }

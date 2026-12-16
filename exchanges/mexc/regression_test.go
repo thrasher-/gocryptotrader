@@ -45,19 +45,9 @@ const (
 
 func newSignedTestExchange(t *testing.T, handler http.Handler) *Exchange {
 	t.Helper()
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "test exchange Setup must not error")
-	ex.SetCredentials(&accounts.Credentials{Key: testCredentialKey, Secret: testCredentialSecret})
-	ex.GetBase().SkipAuthCheck = true
-	// The limiters are shared by every instance and the server is local, so a test exchange does not
-	// draw on the budget the other tests wait on.
-	require.NoError(t, ex.Requester.DisableRateLimiter(), "DisableRateLimiter must not error")
-	server := httptest.NewTestServer(t, handler)
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	for k := range ex.API.Endpoints.GetURLMap() {
-		require.NoErrorf(t, ex.API.Endpoints.SetRunningURL(k, server.URL), "SetRunningURL must not error for %s", k)
-	}
-	return ex
+	return testexch.MockHTTPHandler[Exchange](t, handler,
+		testexch.WithCredentials(&accounts.Credentials{Key: testCredentialKey, Secret: testCredentialSecret}),
+	)
 }
 
 // TestSignatureIsHexEncoded pins the encoding of the request signature. MEXC's spot API follows the
@@ -489,7 +479,7 @@ func TestAuthRequestSignsQueryAndBody(t *testing.T) {
 // the buyer the maker?", so true means the taker sold.
 func TestTradeSideIsTakerSide(t *testing.T) {
 	t.Parallel()
-	e := newSignedTestExchange(t, refuseRepeatedWindows(func(w http.ResponseWriter, r *http.Request) {
+	e := newSignedTestExchange(t, refuseRepeatedWindows(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/aggTrades") {
 			_, _ = w.Write([]byte(`[{"p":"77234.92","q":"0.1","T":1789251250000,"m":true,"M":true},{"p":"77234.93","q":"0.1","T":1789251248000,"m":false,"M":true}]`))
 			return
@@ -567,7 +557,7 @@ func TestGetHistoricTradesPagesTheWindow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ex := newSignedTestExchange(t, refuseRepeatedWindows(func(w http.ResponseWriter, r *http.Request) {
+			ex := newSignedTestExchange(t, refuseRepeatedWindows(t, func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
 				from, _ := strconv.ParseInt(q.Get("startTime"), 10, 64)
 				to, _ := strconv.ParseInt(q.Get("endTime"), 10, 64)
@@ -1068,22 +1058,6 @@ func TestKeepListenKeyAliveRenewsEachConnectionsOwnKey(t *testing.T) {
 	}
 }
 
-// listenKeyTestConn stands in for a manager connection: a connector dials it, and its renewer asks whether
-// it is still connected.
-type listenKeyTestConn struct {
-	websocket.Connection
-	url    string
-	closed atomic.Bool
-}
-
-func (c *listenKeyTestConn) SetURL(u string) { c.url = u }
-func (c *listenKeyTestConn) GetURL() string  { return c.url }
-func (c *listenKeyTestConn) Dial(context.Context, *gws.Dialer, http.Header, url.Values) error {
-	return nil
-}
-func (c *listenKeyTestConn) SetupPingHandler(request.EndpointLimit, websocket.PingHandler) {}
-func (c *listenKeyTestConn) IsConnected() bool                                             { return !c.closed.Load() }
-
 // TestKeepListenKeyAliveStopsWithItsConnection stops renewing a key once its own connection is closed. When
 // a later connection fails, the manager rolls back the ones already made without closing ShutdownC, so a
 // renewer watching only ShutdownC keeps the dead key alive until the next full shutdown.
@@ -1102,12 +1076,12 @@ func TestKeepListenKeyAliveStopsWithItsConnection(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	ex.Websocket.SetCanUseAuthenticatedEndpoints(true)
-	conn := &listenKeyTestConn{url: "wss://one"}
+	conn := &testexch.FakeWebsocketConnection{URL: "wss://one"}
 	require.NoError(t, ex.wsConnectPrivate(t.Context(), conn), "wsConnectPrivate must not error")
-	assert.Equal(t, "wss://one?listenKey=key-1", conn.url, "the connection should dial with its listen key")
+	assert.Equal(t, "wss://one?listenKey=key-1", conn.GetURL(), "the connection should dial with its listen key")
 	require.Eventually(t, func() bool { return renewed.Load() > 0 }, time.Second, 5*time.Millisecond, "the key must be renewed while its connection is open")
 
-	conn.closed.Store(true)
+	conn.SetConnected(false)
 	stopped := make(chan struct{})
 	go func() {
 		ex.Websocket.Wg.Wait()
@@ -1555,18 +1529,6 @@ func TestKeepListenKeyAliveClosesItsKey(t *testing.T) {
 	assert.Equal(t, []string{"KEY_A"}, closed, "the renewer should close its own listen key when it stops")
 }
 
-// failingDialConn is a connection whose dial always fails
-type failingDialConn struct {
-	websocket.Connection
-	url string
-}
-
-func (c *failingDialConn) GetURL() string  { return c.url }
-func (c *failingDialConn) SetURL(u string) { c.url = u }
-func (c *failingDialConn) Dial(context.Context, *gws.Dialer, http.Header, url.Values) error {
-	return errors.New("dial refused")
-}
-
 // TestWsConnectPrivateReleasesListenKeyOnFailedDial releases the listen key minted for a connection whose
 // dial fails: no renewer owns it yet, and the monitor retries a failed connect every few seconds.
 func TestWsConnectPrivateReleasesListenKeyOnFailedDial(t *testing.T) {
@@ -1589,7 +1551,7 @@ func TestWsConnectPrivateReleasesListenKeyOnFailedDial(t *testing.T) {
 	}))
 	ex.Websocket.SetCanUseAuthenticatedEndpoints(true)
 	for range 3 {
-		assert.Error(t, ex.wsConnectPrivate(t.Context(), &failingDialConn{url: spotWebsocketURL}), "wsConnectPrivate should report the failed dial")
+		assert.Error(t, ex.wsConnectPrivate(t.Context(), &testexch.FakeWebsocketConnection{URL: spotWebsocketURL, DialErr: errors.New("dial refused")}), "wsConnectPrivate should report the failed dial")
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -1610,9 +1572,9 @@ func TestWsConnectPublicConnectionsTakeNoListenKey(t *testing.T) {
 		_, _ = w.Write([]byte(`{"listenKey":"key-1"}`))
 	}))
 	ex.Websocket.SetCanUseAuthenticatedEndpoints(true)
-	conn := &listenKeyTestConn{url: "wss://one"}
+	conn := &testexch.FakeWebsocketConnection{URL: "wss://one"}
 	require.NoError(t, ex.WsConnect(t.Context(), conn), "WsConnect must not error")
-	assert.Equal(t, "wss://one", conn.url, "a public connection should dial without a listen key")
+	assert.Equal(t, "wss://one", conn.GetURL(), "a public connection should dial without a listen key")
 	assert.Zero(t, minted.Load(), "a public connection should not mint a listen key")
 }
 
@@ -1857,18 +1819,18 @@ func TestAPIKeyInfoCreateTime(t *testing.T) {
 	assert.Error(t, json.Unmarshal([]byte(`{"createTime":"yesterday"}`), &info), "an unreadable creation time should be reported")
 }
 
-// subscriptionTestConn answers each subscription request with the reply configured for its channel.
-type subscriptionTestConn struct {
-	websocket.Connection
-	replies map[string]string
-}
-
-func (c *subscriptionTestConn) SendMessageReturnResponse(_ context.Context, _ request.EndpointLimit, _, req any) ([]byte, error) {
-	p, ok := req.(*WsSubscriptionPayload)
-	if !ok || len(p.Params) != 1 {
-		return nil, errors.New("unexpected subscription payload")
+// newSubscriptionReplyConn returns a FakeWebsocketConnection answering each subscription request
+// with the reply configured for its channel.
+func newSubscriptionReplyConn(replies map[string]string) *testexch.FakeWebsocketConnection {
+	return &testexch.FakeWebsocketConnection{
+		SendMessageReturnResponseFn: func(_ context.Context, _ request.EndpointLimit, _, req any) ([]byte, error) {
+			p, ok := req.(*WsSubscriptionPayload)
+			if !ok || len(p.Params) != 1 {
+				return nil, errors.New("unexpected subscription payload")
+			}
+			return []byte(replies[p.Params[0]]), nil
+		},
 	}
-	return []byte(c.replies[p.Params[0]]), nil
 }
 
 // TestHandleSubscriptionKeepsAcceptedWhenOneIsRejected registers the accepted subscriptions when another
@@ -1879,10 +1841,10 @@ func TestHandleSubscriptionKeepsAcceptedWhenOneIsRejected(t *testing.T) {
 	ex := newSignedTestExchange(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	accepted := &subscription.Subscription{Channel: channelLimitDepthV3, Asset: asset.Spot, Pairs: currency.Pairs{currency.NewBTCUSDT()}, Levels: 5, QualifiedChannel: "spot@public.limit.depth.v3.api.pb@BTCUSDT@5"}
 	refused := &subscription.Subscription{Channel: channelLimitDepthV3, Asset: asset.Spot, Pairs: currency.Pairs{currency.NewPair(currency.ETH, currency.USDT)}, Levels: 50, QualifiedChannel: "spot@public.limit.depth.v3.api.pb@ETHUSDT@50"}
-	conn := &subscriptionTestConn{replies: map[string]string{
+	conn := newSubscriptionReplyConn(map[string]string{
 		accepted.QualifiedChannel: `{"id":0,"code":0,"msg":"` + accepted.QualifiedChannel + `"}`,
 		refused.QualifiedChannel:  `{"id":0,"code":0,"msg":"Not Subscribed successfully! [` + refused.QualifiedChannel + `]. Reason: Blocked!"}`,
-	}}
+	})
 	err := ex.handleSubscription(t.Context(), conn, "SUBSCRIPTION", subscription.List{accepted, refused})
 	require.ErrorIs(t, err, websocket.ErrSubscriptionFailure, "a rejected subscription must be reported")
 	assert.ErrorContains(t, err, "ETH/USDT", "the error should name the rejected subscription")
@@ -2307,22 +2269,14 @@ func TestReferralAssetIsABracket(t *testing.T) {
 // refuseRepeatedWindows answers an aggregated trades window it has answered before with an error. These fakes never
 // fail a request, so a correct pager never asks them for the same window twice: a repeat means it has stopped moving
 // back, and without the error the fake would answer it forever and the test would spin until go test's timeout.
-func refuseRepeatedWindows(next http.HandlerFunc) http.HandlerFunc {
-	var mu sync.Mutex
-	seen := make(common.Seen[string])
-	return func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/aggTrades") {
-			window := r.URL.Query().Get("startTime") + "-" + r.URL.Query().Get("endTime")
-			mu.Lock()
-			repeated := seen.CheckAndRecord(window)
-			mu.Unlock()
-			if repeated {
-				http.Error(w, `{"code":-1,"msg":"window `+window+` requested again"}`, http.StatusBadRequest)
-				return
-			}
+func refuseRepeatedWindows(t *testing.T, next http.HandlerFunc) http.Handler {
+	t.Helper()
+	return testexch.RejectDuplicateRequests(t, func(r *http.Request) string {
+		if !strings.HasSuffix(r.URL.Path, "/aggTrades") {
+			return ""
 		}
-		next(w, r)
-	}
+		return r.URL.Query().Get("startTime") + "-" + r.URL.Query().Get("endTime")
+	}, next)
 }
 
 // TestSubmitOrderReadsBackAMarketOrderWithoutAQuantity reads back a market order acknowledged with origQty 0, as MEXC can
@@ -2527,10 +2481,10 @@ func TestHandleSubscription(t *testing.T) {
 			ex := newSignedTestExchange(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 			accepted := &subscription.Subscription{Channel: channelLimitDepthV3, Asset: asset.Spot, Pairs: currency.Pairs{currency.NewBTCUSDT()}, Levels: 5, QualifiedChannel: "spot@public.limit.depth.v3.api.pb@BTCUSDT@5"}
 			refused := &subscription.Subscription{Channel: channelLimitDepthV3, Asset: asset.Spot, Pairs: currency.Pairs{currency.NewPair(currency.ETH, currency.USDT)}, Levels: 5, QualifiedChannel: "spot@public.limit.depth.v3.api.pb@ETHUSDT@5"}
-			conn := &subscriptionTestConn{replies: map[string]string{
+			conn := newSubscriptionReplyConn(map[string]string{
 				accepted.QualifiedChannel: `{"code":0,"msg":"` + accepted.QualifiedChannel + `"}`,
 				refused.QualifiedChannel:  tc.reply,
-			}}
+			})
 			require.NoError(t, ex.Websocket.AddSuccessfulSubscriptions(conn, accepted, refused))
 			err := ex.handleSubscription(t.Context(), conn, "UNSUBSCRIPTION", subscription.List{accepted, refused})
 			require.ErrorIs(t, err, websocket.ErrSubscriptionFailure)

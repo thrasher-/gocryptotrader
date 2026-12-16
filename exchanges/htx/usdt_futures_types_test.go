@@ -124,42 +124,6 @@ func TestV5OrderAcknowledgementUnmarshalJSON(t *testing.T) {
 	}
 }
 
-func TestV5OrderIdentifierUnmarshalJSON(t *testing.T) {
-	t.Parallel()
-	type testCase struct {
-		name, payload, want string
-		wantErr             bool
-	}
-	for _, tc := range []testCase{
-		{name: "null", payload: `null`},
-		{name: "empty string", payload: `""`},
-		{name: "client identifier", payload: `"my-order-1"`, want: "my-order-1"},
-		{name: "escaped identifier", payload: `"my\u002dorder"`, want: "my-order"},
-		{name: "zero", payload: `0`, want: "0"},
-		{name: "maximum integer", payload: `18446744073709551615`, want: "18446744073709551615"},
-		{name: "whitespace", payload: ` 123 `, want: "123"},
-		{name: "negative integer", payload: `-1`, wantErr: true},
-		{name: "fraction", payload: `1.5`, wantErr: true},
-		{name: "overflow", payload: `18446744073709551616`, wantErr: true},
-		{name: "boolean", payload: `true`, wantErr: true},
-		{name: "object", payload: `{}`, wantErr: true},
-		{name: "invalid string", payload: `"`, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			identifier := v5OrderIdentifier("previous")
-			err := identifier.UnmarshalJSON([]byte(tc.payload))
-			if tc.wantErr {
-				require.Error(t, err, "invalid identifiers must fail decoding")
-				assert.Equal(t, v5OrderIdentifier("previous"), identifier, "failed decoding should preserve the identifier")
-				return
-			}
-			require.NoError(t, err, "valid identifiers must decode")
-			assert.Equal(t, tc.want, string(identifier), "identifier should retain its exact value")
-		})
-	}
-}
-
 func TestV5OpenInterestResponseUnmarshal(t *testing.T) {
 	t.Parallel()
 	var resp *V5OpenInterestResponse

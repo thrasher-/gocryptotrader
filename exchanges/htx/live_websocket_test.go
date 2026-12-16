@@ -16,6 +16,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/fill"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 )
 
@@ -61,9 +62,7 @@ func TestHTXLivePrivateWebsocket(t *testing.T) {
 	} {
 		t.Run(tc.asset.String(), func(t *testing.T) {
 			t.Parallel()
-			if mockTests {
-				t.Skip("Live testing requires the mock_test_off build tag")
-			}
+			livetest.RequireLive(t)
 			h := newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true})
 			if tc.asset != asset.USDTMarginedFutures {
 				require.NoError(t, h.CurrencyPairs.SetAssetEnabled(asset.USDTMarginedFutures, false), "test must isolate the requested private socket")

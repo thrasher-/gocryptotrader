@@ -4,11 +4,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/types/decimal"
 )
 
 // TestNumberUnmarshalJSON asserts the following behaviour:
 // * Literal numbers and quoted are valid
+// * Values parsing as NaN or an infinity return ErrNonFiniteNumber
 // * Anything else returns errInvalidNumberValue
 func TestNumberUnmarshalJSON(t *testing.T) {
 	t.Parallel()
@@ -35,6 +37,51 @@ func TestNumberUnmarshalJSON(t *testing.T) {
 		err = n.UnmarshalJSON([]byte(i))
 		assert.ErrorIsf(t, err, errInvalidNumberValue, "UnmarshalJSON should error with invalid Value for %q", i)
 	}
+
+	t.Run("non-finite values", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct{ data, text string }{
+			{`"NaN"`, "NaN"},
+			{`"nan"`, "nan"},
+			{`"Inf"`, "Inf"},
+			{`"+Inf"`, "+Inf"},
+			{`"-Inf"`, "-Inf"},
+			{`"inf"`, "inf"},
+			{`"Infinity"`, "Infinity"},
+			{`"-infinity"`, "-infinity"},
+			{`"NAN"`, "NAN"},
+			{`"+INFINITY"`, "+INFINITY"},
+			{`"nAn"`, "nAn"},
+			{`"+iNF"`, "+iNF"},
+			{`"-InFiNiTy"`, "-InFiNiTy"},
+			{`-Inf`, "-Inf"},
+			{`-infinity`, "-infinity"},
+		} {
+			t.Run(tc.data, func(t *testing.T) {
+				t.Parallel()
+				held := Number(7)
+				err := held.UnmarshalJSON([]byte(tc.data))
+				assert.ErrorIs(t, err, ErrNonFiniteNumber, "UnmarshalJSON should refuse a non-finite value")
+				assert.EqualError(t, err, ErrNonFiniteNumber.Error()+": "+tc.text, "UnmarshalJSON should name the value it refuses")
+				assert.Equal(t, Number(7), held, "UnmarshalJSON should leave the number as it was when it refuses a value")
+			})
+		}
+	})
+
+	t.Run("non-finite values through the JSON decoder", func(t *testing.T) {
+		t.Parallel()
+		for _, text := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf", "inf", "Infinity", "-infinity", "NAN", "+INFINITY", "nAn", "+iNF", "-InFiNiTy"} {
+			t.Run(text, func(t *testing.T) {
+				t.Parallel()
+				var decoded struct {
+					Value Number `json:"value"`
+				}
+				err := json.Unmarshal([]byte(`{"value":"`+text+`"}`), &decoded)
+				assert.ErrorIs(t, err, ErrNonFiniteNumber, "Unmarshal should refuse a non-finite value")
+				assert.ErrorContains(t, err, text, "Unmarshal should name the value it refuses")
+			})
+		}
+	})
 }
 
 // TestNumberMarshalJSON asserts the following behaviour:

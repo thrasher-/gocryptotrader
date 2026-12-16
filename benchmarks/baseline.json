@@ -161,6 +161,14 @@
     "allocs": 18,
     "bytes": 648
   },
+  "encoding/json.BenchmarkUnmarshalTuple/book_update": {
+    "allocs": 1,
+    "bytes": 32
+  },
+  "encoding/json.BenchmarkUnmarshalTuple/order": {
+    "allocs": 6,
+    "bytes": 248
+  },
   "exchange/order/limits.BenchmarkAmountStepCommonBaseIncrement": {
     "allocs": 57,
     "bytes": 1008

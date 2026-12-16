@@ -27,20 +27,11 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/standin"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
 const canManipulateRealOrders = false
-
-// errRefusedDecode is what refusingDecoder returns, so a test can follow a decode error through a sender
-var errRefusedDecode = errors.New("decode refused")
-
-// refusingDecoder refuses every reply, standing in for a result a reply cannot decode into
-type refusingDecoder struct{}
-
-func (*refusingDecoder) UnmarshalJSON([]byte) error {
-	return errRefusedDecode
-}
 
 const (
 	// fractionalSeconds holds part of a second, which Gate refuses where it reads a duration in whole seconds
@@ -241,8 +232,8 @@ func TestSendUnversionedHTTPRequest(t *testing.T) {
 	require.Error(t, err, "sendUnversionedHTTPRequest must error on a labelled error body in place of the result")
 	assert.Contains(t, err.Error(), "label: BAD_REQUEST message: meme token not found", "error should carry the error label and message")
 
-	err = ex.sendUnversionedHTTPRequest(t.Context(), exchange.EdgeCase1, publicIsolatedMarginPoolLoansEPL, "/apiw/v2/labelled", new(refusingDecoder))
-	assert.ErrorIs(t, err, errRefusedDecode, "sendUnversionedHTTPRequest should keep the decode error of a labelled error body")
+	err = ex.sendUnversionedHTTPRequest(t.Context(), exchange.EdgeCase1, publicIsolatedMarginPoolLoansEPL, "/apiw/v2/labelled", new(standin.RefusingDecoder))
+	assert.ErrorIs(t, err, standin.ErrRefusedDecode, "sendUnversionedHTTPRequest should keep the decode error of a labelled error body")
 
 	var status *BotCreateResponse
 	err = ex.sendUnversionedHTTPRequest(t.Context(), exchange.EdgeCase1, publicIsolatedMarginPoolLoansEPL, "/apiw/v2/status", &status)
@@ -461,9 +452,9 @@ func TestSendAuthenticatedHTTPRequest(t *testing.T) {
 	require.ErrorIs(t, err, request.ErrAuthRequestFailed, "SendAuthenticatedHTTPRequest must fail a labelled error body in place of the result")
 	assert.Contains(t, err.Error(), "label: BAD_REQUEST message: meme token not found", "error should carry the error label and message")
 
-	err = ex.SendAuthenticatedHTTPRequest(t.Context(), exchange.RestSpot, spotAccountsEPL, http.MethodGet, "labelled", nil, nil, new(refusingDecoder))
+	err = ex.SendAuthenticatedHTTPRequest(t.Context(), exchange.RestSpot, spotAccountsEPL, http.MethodGet, "labelled", nil, nil, new(standin.RefusingDecoder))
 	require.ErrorIs(t, err, request.ErrAuthRequestFailed, "SendAuthenticatedHTTPRequest must fail a labelled error body the result refuses")
-	assert.ErrorIs(t, err, errRefusedDecode, "SendAuthenticatedHTTPRequest should keep the decode error of a labelled error body")
+	assert.ErrorIs(t, err, standin.ErrRefusedDecode, "SendAuthenticatedHTTPRequest should keep the decode error of a labelled error body")
 
 	err = ex.SendAuthenticatedHTTPRequest(t.Context(), exchange.RestSpot, spotAccountsEPL, http.MethodGet, "mistyped", nil, nil, &result)
 	require.ErrorIs(t, err, request.ErrAuthRequestFailed, "SendAuthenticatedHTTPRequest must fail a reply that does not decode")
@@ -548,7 +539,7 @@ func TestDecodeReply(t *testing.T) {
 	require.Error(t, wrapped, "decodeReply must wrap the decode error")
 	assert.Equal(t, decodeErr.Error(), wrapped.Error(), "decodeReply should wrap the decode error unchanged")
 
-	assert.ErrorIs(t, decodeReply(reply, new(refusingDecoder)), errRefusedDecode, "decodeReply should keep the decode error of a labelled reply")
+	assert.ErrorIs(t, decodeReply(reply, new(standin.RefusingDecoder)), standin.ErrRefusedDecode, "decodeReply should keep the decode error of a labelled reply")
 
 	var mistyped []string
 	err = decodeReply(json.RawMessage(`{"value":1}`), &mistyped)
@@ -570,7 +561,7 @@ func TestDecodeReply(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.ErrorIsf(t, decodeReply(json.RawMessage(tc.unlabelled), new(refusingDecoder)), errRefusedDecode, "decodeReply should keep the decode error of %s", tc.unlabelled)
+			assert.ErrorIsf(t, decodeReply(json.RawMessage(tc.unlabelled), new(standin.RefusingDecoder)), standin.ErrRefusedDecode, "decodeReply should keep the decode error of %s", tc.unlabelled)
 		})
 	}
 }
@@ -608,18 +599,10 @@ func newRefusingRoutedExchange(t *testing.T, refused string, routes map[string]s
 // placeholder credentials
 func newServedExchange(t *testing.T, handler http.HandlerFunc) *Exchange {
 	t.Helper()
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.API.AuthenticatedSupport = true
-	ex.SetCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"})
-	ex.SkipAuthCheck = true
-	require.NoError(t, ex.DisableRateLimiter(), "DisableRateLimiter must not error")
-	server := httptest.NewTestServer(t, handler)
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	for _, u := range []exchange.URL{exchange.RestSpot, exchange.RestFutures} {
-		require.NoError(t, ex.API.Endpoints.SetRunningURL(u.String(), server.URL), "SetRunningURL must not error")
-	}
-	return ex
+	return testexch.MockHTTPHandler[Exchange](t, handler,
+		testexch.WithEndpoints(exchange.RestSpot, exchange.RestFutures),
+		testexch.WithCredentials(&accounts.Credentials{Key: "mock-api-key", Secret: "mock-api-secret"}),
+	)
 }
 
 // routeEndpoint moves the exchange's spot REST endpoint to a path on its server, as a proxy route forwarding to Gate's

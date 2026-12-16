@@ -7627,7 +7627,7 @@ func TestOrderPushData(t *testing.T) {
 	t.Parallel()
 	e := new(Exchange)
 	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
-	testexch.FixtureToDataHandler(t, "testdata/wsOrders.jsonl", func(ctx context.Context, b []byte) error { return e.wsHandleData(ctx, nil, b) })
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsOrders.jsonl", nil, e.wsHandleData)
 	e.Websocket.DataHandler.Close()
 	require.Len(t, e.Websocket.DataHandler.C, 4, "Should see 4 orders")
 	for resp := range e.Websocket.DataHandler.C {
@@ -8053,7 +8053,7 @@ func TestWSProcessTrades(t *testing.T) {
 		})
 		require.NoError(t, err, "AddSubscriptions must not error")
 	}
-	testexch.FixtureToDataHandler(t, "testdata/wsAllTrades.jsonl", func(ctx context.Context, b []byte) error { return e.wsHandleData(ctx, nil, b) })
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsAllTrades.jsonl", nil, e.wsHandleData)
 
 	exp := []trade.Data{
 		{
@@ -8073,20 +8073,12 @@ func TestWSProcessTrades(t *testing.T) {
 	}
 
 	total := len(assets) * len(exp)
-	require.Len(t, e.Websocket.DataHandler.C, total, "Must see correct number of trades")
+	relayed := testexch.DrainDataOf[trade.Data](t, e)
+	require.Len(t, relayed, total, "Must see correct number of trades")
 
 	trades := make(map[asset.Item][]trade.Data)
-
-	for len(e.Websocket.DataHandler.C) > 0 {
-		resp := <-e.Websocket.DataHandler.C
-		switch v := resp.Data.(type) {
-		case trade.Data:
-			trades[v.AssetType] = append(trades[v.AssetType], v)
-		case error:
-			t.Error(v)
-		default:
-			t.Errorf("Unexpected type in DataHandler: %T (%s)", v, v)
-		}
+	for _, v := range relayed {
+		trades[v.AssetType] = append(trades[v.AssetType], v)
 	}
 
 	for _, assetType := range assets {
@@ -8269,15 +8261,7 @@ const fakeRequestBudget = 50
 // requesting past fakeRequestBudget, as a paging regression would
 func cappedHandler(t *testing.T, next http.HandlerFunc) http.HandlerFunc {
 	t.Helper()
-	var calls atomic.Int32
-	return func(w http.ResponseWriter, r *http.Request) {
-		if n := calls.Add(1); n > fakeRequestBudget {
-			assert.Failf(t, "unexpected request", "request %d to %s should not exceed the fake's budget of %d", n, r.URL.Path, fakeRequestBudget)
-			http.Error(w, "unexpected request", http.StatusBadRequest)
-			return
-		}
-		next(w, r)
-	}
+	return testexch.MaxRequests(t, fakeRequestBudget, next).ServeHTTP
 }
 
 func TestGetHistoricalFundingRates(t *testing.T) {

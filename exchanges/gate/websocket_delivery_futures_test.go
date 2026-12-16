@@ -12,6 +12,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 )
 
 func TestWebsocketDeliveryFuturesConnect(t *testing.T) {
@@ -21,13 +22,13 @@ func TestWebsocketDeliveryFuturesConnect(t *testing.T) {
 		t.Parallel()
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
-		conn := &dialRecorderConnection{url: deliveryRealUSDTTradingURL}
+		conn := &testexch.FakeWebsocketConnection{URL: deliveryRealUSDTTradingURL}
 		require.NoError(t, ex.WebsocketDeliveryFuturesConnect(t.Context(), conn, asset.DeliveryFutures), "WebsocketDeliveryFuturesConnect must dial an enabled asset")
-		assert.True(t, conn.dialled, "WebsocketDeliveryFuturesConnect should dial")
-		require.True(t, conn.pinged, "WebsocketDeliveryFuturesConnect must set up the ping handler")
+		assert.NotEmpty(t, conn.DialCalls(), "WebsocketDeliveryFuturesConnect should dial")
+		require.Len(t, conn.PingHandlers(), 1, "WebsocketDeliveryFuturesConnect must set up the ping handler")
 		exp, err := getWSPingHandler(futuresPingChannel)
 		require.NoError(t, err, "getWSPingHandler must not error")
-		assert.Equal(t, exp, conn.pingHandler, "WebsocketDeliveryFuturesConnect should ping on the futures ping channel")
+		assert.Equal(t, exp, conn.PingHandlers()[0], "WebsocketDeliveryFuturesConnect should ping on the futures ping channel")
 	})
 
 	t.Run("disabled asset", func(t *testing.T) {
@@ -35,9 +36,9 @@ func TestWebsocketDeliveryFuturesConnect(t *testing.T) {
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.DeliveryFutures, false), "SetAssetEnabled must not error")
-		conn := &dialRecorderConnection{url: deliveryRealUSDTTradingURL}
+		conn := &testexch.FakeWebsocketConnection{URL: deliveryRealUSDTTradingURL}
 		assert.ErrorIs(t, ex.WebsocketDeliveryFuturesConnect(t.Context(), conn, asset.DeliveryFutures), asset.ErrNotEnabled, "WebsocketDeliveryFuturesConnect should reject a disabled asset")
-		assert.False(t, conn.dialled, "WebsocketDeliveryFuturesConnect should not dial for a disabled asset")
+		assert.Empty(t, conn.DialCalls(), "WebsocketDeliveryFuturesConnect should not dial for a disabled asset")
 	})
 
 	t.Run("failed dial", func(t *testing.T) {
@@ -45,16 +46,14 @@ func TestWebsocketDeliveryFuturesConnect(t *testing.T) {
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		errDial := errors.New("dial failed")
-		conn := &dialRecorderConnection{url: deliveryRealUSDTTradingURL, dialErr: errDial}
+		conn := &testexch.FakeWebsocketConnection{URL: deliveryRealUSDTTradingURL, DialErr: errDial}
 		assert.ErrorIs(t, ex.WebsocketDeliveryFuturesConnect(t.Context(), conn, asset.DeliveryFutures), errDial, "WebsocketDeliveryFuturesConnect should return a dial error")
-		assert.False(t, conn.pinged, "WebsocketDeliveryFuturesConnect should not set up the ping handler after a failed dial")
+		assert.Empty(t, conn.PingHandlers(), "WebsocketDeliveryFuturesConnect should not set up the ping handler after a failed dial")
 	})
 
 	t.Run("live", func(t *testing.T) {
 		t.Parallel()
-		if mockTests {
-			t.Skip("the mock build serves no Gate websocket")
-		}
+		livetest.RequireLive(t, "the mock build serves no Gate websocket")
 		ex, _ := newLiveWebsocketConnection(t, asset.DeliveryFutures)
 		assert.True(t, ex.Websocket.IsConnected(), "WebsocketDeliveryFuturesConnect should connect")
 	})

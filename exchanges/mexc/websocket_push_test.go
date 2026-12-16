@@ -26,25 +26,13 @@ import (
 // drainData returns everything relayed to the data handler so far, whatever its concrete type.
 func drainData(tb testing.TB) []any {
 	tb.Helper()
-	var out []any
-	for {
-		select {
-		case p := <-e.Websocket.DataHandler.C:
-			out = append(out, p.Data)
-		default:
-			return out
-		}
-	}
+	return testexch.DrainData(tb, e)
 }
 
 // requireOneOf drains the data handler and asserts a single payload of the requested type arrived.
 func requireOneOf[T any](tb testing.TB) T {
 	tb.Helper()
-	got := drainData(tb)
-	require.Lenf(tb, got, 1, "exactly one payload must be relayed, got %#v", got)
-	typed, ok := got[0].(T)
-	require.Truef(tb, ok, "payload must be %T, got %T", *new(T), got[0])
-	return typed
+	return testexch.RequireSingleData[T](tb, e)
 }
 
 // TestWsHandleAggreDeals asserts public trades are decoded with the side derived from tradeType, MEXC

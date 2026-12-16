@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/common/file"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 )
 
 func TestSendHTTPRequest(t *testing.T) {
@@ -833,4 +836,220 @@ func TestContextFunctions(t *testing.T) {
 	assert.Equal(t, "value1", merged.Value(k1), "should have k1 from frozen")
 	assert.Equal(t, "value2", merged.Value(k2), "should have k2 from frozen")
 	assert.Equal(t, "value3_new", merged.Value(k3), "should have k3 from parent")
+}
+
+func TestEqualFoldIgnoringDelimiters(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		a, b  string
+		equal bool
+	}{
+		{a: "BTC_USDT", b: "BTC_USDT", equal: true},
+		{a: "BTC_USDT", b: "btc_usdt", equal: true},
+		{a: "BTC_USDT", b: "BTCUSDT", equal: true},
+		{a: "BTC-USDT", b: "BTC/USDT", equal: true},
+		{a: "BTC__USDT", b: "BTC-/USDT", equal: true},
+		{a: " BTC_USDT ", b: "\tbtcusdt\n", equal: true},
+		{a: "", b: "", equal: true},
+		{a: "_-/", b: "", equal: true},
+		{a: "BTC_USDT", b: ""},
+		{a: "BTC_USDT", b: "ETH_USDT"},
+		{a: "BTC_USDT", b: "BTC_USDTX"},
+		{a: "BTC_USDT", b: "BTC_USD"},
+		{a: "BTC_USDT", b: "BTC.USDT"},
+		{a: "BTC_USDT", b: "BTC:USDT"},
+		{a: "BTC_USDT", b: "BTC USDT"},
+	} {
+		t.Run(strconv.Quote(tc.a)+" and "+strconv.Quote(tc.b), func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.equal, EqualFoldIgnoringDelimiters(tc.a, tc.b), "EqualFoldIgnoringDelimiters should match symbols differing only in case, surrounding spaces and underscore, hyphen or slash delimiters")
+			assert.Equal(t, tc.equal, EqualFoldIgnoringDelimiters(tc.b, tc.a), "EqualFoldIgnoringDelimiters should give the same answer with its arguments swapped")
+		})
+	}
+}
+
+func TestUnixMilliParam(t *testing.T) {
+	t.Parallel()
+	west := time.FixedZone("UTC-5", -5*60*60)
+	for _, tc := range []struct {
+		name string
+		t    time.Time
+		exp  uint64
+		err  error
+	}{
+		{name: "zero time"},
+		{name: "after the epoch", t: time.UnixMilli(1700000000123), exp: 1700000000123},
+		{name: "the epoch", t: time.Unix(0, 0)},
+		{name: "the epoch in a zone west of UTC", t: time.Unix(0, 0).In(west)},
+		{name: "before the epoch", t: time.Unix(0, -1), err: ErrTimeBeforeUnixEpoch},
+		{name: "a nanosecond after the epoch", t: time.Unix(0, 1)},
+		{name: "the zero time in a zone west of UTC", t: time.Time{}.In(west)},
+		{name: "a nanosecond after the zero time", t: time.Time{}.Add(time.Nanosecond), err: ErrTimeBeforeUnixEpoch},
+		{name: "the last millisecond an int64 holds", t: time.UnixMilli(math.MaxInt64), exp: math.MaxInt64},
+		{name: "the end of the last millisecond an int64 holds", t: time.UnixMilli(math.MaxInt64).Add(time.Millisecond - time.Nanosecond), exp: math.MaxInt64},
+		{name: "after the last millisecond an int64 holds", t: time.UnixMilli(math.MaxInt64).Add(time.Millisecond), err: ErrTimeTooLate},
+		{name: "so long before the epoch its milliseconds would wrap", t: time.Date(-300000000, 1, 1, 0, 0, 0, 0, time.UTC), err: ErrTimeBeforeUnixEpoch},
+		{name: "so long after the epoch its milliseconds would wrap to zero", t: time.Unix(18446744073709551, 616000000), err: ErrTimeTooLate},
+		{name: "a millisecond after its milliseconds wrap to zero", t: time.Unix(18446744073709551, 617000000), err: ErrTimeTooLate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := UnixMilliParam(tc.t)
+			require.ErrorIsf(t, err, tc.err, "UnixMilliParam must return the expected error for %s", tc.t)
+			assert.Equalf(t, tc.exp, got, "UnixMilliParam should give %s in Unix milliseconds", tc.t)
+		})
+	}
+}
+
+func TestUnixNanoParam(t *testing.T) {
+	t.Parallel()
+	west := time.FixedZone("UTC-5", -5*60*60)
+	for _, tc := range []struct {
+		name string
+		t    time.Time
+		exp  uint64
+		err  error
+	}{
+		{name: "zero time"},
+		{name: "after the epoch", t: time.Unix(0, 1700000000123456789), exp: 1700000000123456789},
+		{name: "before the epoch", t: time.Unix(0, -1), err: ErrTimeBeforeUnixEpoch},
+		{name: "the epoch", t: time.Unix(0, 0)},
+		{name: "the epoch in a zone west of UTC", t: time.Unix(0, 0).In(west)},
+		{name: "a nanosecond after the epoch", t: time.Unix(0, 1), exp: 1},
+		{name: "the zero time in a zone west of UTC", t: time.Time{}.In(west)},
+		{name: "a nanosecond after the zero time", t: time.Time{}.Add(time.Nanosecond), err: ErrTimeBeforeUnixEpoch},
+		{name: "the last nanosecond an int64 holds", t: time.Unix(0, math.MaxInt64), exp: math.MaxInt64},
+		{name: "after the last nanosecond an int64 holds", t: time.Unix(0, math.MaxInt64).Add(time.Nanosecond), err: ErrTimeTooLate},
+		{name: "after the last millisecond an int64 holds", t: time.UnixMilli(math.MaxInt64).Add(time.Millisecond), err: ErrTimeTooLate},
+		{name: "so long after the epoch its nanoseconds would wrap to zero", t: time.Unix(18446744073, 709551616), err: ErrTimeTooLate},
+		{name: "so long after the epoch its milliseconds would wrap to zero", t: time.Unix(18446744073709551, 616000000), err: ErrTimeTooLate},
+		{name: "a year an int64 of nanoseconds wraps", t: time.Date(2600, 1, 1, 0, 0, 0, 0, time.UTC), err: ErrTimeTooLate},
+		{name: "a year before the first an int64 of nanoseconds holds", t: time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), err: ErrTimeBeforeUnixEpoch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := UnixNanoParam(tc.t)
+			require.ErrorIsf(t, err, tc.err, "UnixNanoParam must return the expected error for %s", tc.t)
+			assert.Equalf(t, tc.exp, got, "UnixNanoParam should give %s in Unix nanoseconds", tc.t)
+		})
+	}
+}
+
+func TestObjectOrArrayUnmarshalJSON(t *testing.T) {
+	t.Parallel()
+	held := func(n, capacity int) ObjectOrArray[map[string]string] {
+		h := make(ObjectOrArray[map[string]string], n, capacity)
+		for i := range h {
+			h[i] = map[string]string{"held": strconv.Itoa(i + 1)}
+		}
+		return h
+	}
+	for _, decoder := range []struct {
+		name   string
+		decode func([]byte, *ObjectOrArray[map[string]string]) error
+	}{
+		{name: "Unmarshal", decode: func(data []byte, o *ObjectOrArray[map[string]string]) error { return json.Unmarshal(data, o) }},
+		{name: "UnmarshalJSON", decode: func(data []byte, o *ObjectOrArray[map[string]string]) error { return o.UnmarshalJSON(data) }},
+	} {
+		for _, tc := range []struct {
+			name     string
+			input    string
+			held     int
+			capacity int
+			exp      ObjectOrArray[map[string]string]
+		}{
+			{name: "array", input: `[{"symbol":"BTCUSDT","price":"73716.55000000"},{"symbol":"ETHUSDT","price":"2713.26000000"}]`, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT", "price": "73716.55000000"}, {"symbol": "ETHUSDT", "price": "2713.26000000"}}},
+			{name: "array after whitespace", input: " \t\r\n[{\"symbol\":\"BTCUSDT\"},{\"symbol\":\"ETHUSDT\"}]", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "array between whitespace", input: " \t\r\n[{\"symbol\":\"BTCUSDT\"},{\"symbol\":\"ETHUSDT\"}] \t\r\n", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "object", input: ` {"symbol":"BTCUSDT","price":"73716.55000000"}`, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT", "price": "73716.55000000"}}},
+			{name: "object after whitespace", input: " \t\r\n{\"symbol\":\"BTCUSDT\"}", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "object before whitespace", input: "{\"symbol\":\"BTCUSDT\"} \t\r\n", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "object between whitespace", input: " \t\r\n{\"symbol\":\"BTCUSDT\"} \t\r\n", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "object with whitespace inside", input: "{ \t\r\n\"symbol\" : \"BTCUSDT\" \t\r\n}", exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "empty object", input: `{}`, exp: ObjectOrArray[map[string]string]{{}}},
+			{name: "empty array", input: `[]`, exp: ObjectOrArray[map[string]string]{}},
+			{name: "empty array with whitespace inside", input: "[ \t\r\n]", exp: ObjectOrArray[map[string]string]{}},
+			{name: "null", input: `null`},
+			{name: "null between whitespace", input: " \t\r\nnull \t\r\n"},
+			{name: "array into an empty slice", input: `[{"symbol":"BTCUSDT"},{"symbol":"ETHUSDT"}]`, capacity: 4, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "array into a slice holding elements", input: `[{"symbol":"BTCUSDT"}]`, held: 2, capacity: 4, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "array into a slice holding as many elements", input: `[{"symbol":"BTCUSDT"},{"symbol":"ETHUSDT"}]`, held: 2, capacity: 4, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "array into a slice holding fewer elements", input: `[{"symbol":"BTCUSDT"},{"symbol":"ETHUSDT"}]`, held: 1, capacity: 4, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "array into a full slice holding fewer elements", input: `[{"symbol":"BTCUSDT"},{"symbol":"ETHUSDT"}]`, held: 1, capacity: 1, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}, {"symbol": "ETHUSDT"}}},
+			{name: "object into a slice holding elements", input: `{"symbol":"BTCUSDT"}`, held: 2, capacity: 4, exp: ObjectOrArray[map[string]string]{{"symbol": "BTCUSDT"}}},
+			{name: "empty array into a slice holding elements", input: `[]`, held: 2, capacity: 4, exp: ObjectOrArray[map[string]string]{}},
+			{name: "null into a slice holding elements", input: `null`, held: 2, capacity: 4},
+		} {
+			t.Run(decoder.name+" given "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				var result ObjectOrArray[map[string]string]
+				if tc.capacity > 0 {
+					result = held(tc.held, tc.capacity)
+				}
+				prior := result
+				require.NoError(t, decoder.decode([]byte(tc.input), &result), "decoding must not error")
+				assert.Equal(t, tc.exp, result, "decoding should return the expected slice")
+				if tc.capacity == 0 {
+					return
+				}
+				assert.Equal(t, held(tc.held, tc.capacity), prior, "decoding should leave the elements the slice held unchanged")
+				prior = append(prior, map[string]string{"appended": "prior"})
+				result = append(result, map[string]string{"appended": "result"})
+				assert.Equal(t, append(held(tc.held, tc.capacity), map[string]string{"appended": "prior"}), prior, "growing the result should leave the grown slice decoded into unchanged")
+				assert.Equal(t, append(slices.Clone(tc.exp), map[string]string{"appended": "result"}), result, "growing the slice decoded into should leave the grown result unchanged")
+			})
+		}
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{name: "malformed object", input: `{"symbol":1}`},
+			{name: "malformed array element", input: `[{"symbol":1}]`},
+			{name: "malformed first array element", input: `[{"symbol":1},{"symbol":"ETHUSDT"}]`},
+			{name: "malformed second array element", input: `[{"symbol":"BTCUSDT"},{"symbol":1}]`},
+			{name: "neither an object nor an array", input: `"BTCUSDT"`},
+			{name: "empty input", input: ``},
+			{name: "object after a vertical tab", input: "\v{\"symbol\":\"BTCUSDT\"}"},
+			{name: "object after a no-break space", input: "\u00a0{\"symbol\":\"BTCUSDT\"}"},
+			{name: "array after a no-break space", input: "\u00a0[{\"symbol\":\"BTCUSDT\"}]"},
+			{name: "null after a no-break space", input: "\u00a0null"},
+		} {
+			t.Run(decoder.name+" given "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				var fresh ObjectOrArray[map[string]string]
+				assert.Error(t, decoder.decode([]byte(tc.input), &fresh), "decoding should error into a nil slice")
+				assert.Nil(t, fresh, "decoding should leave a nil slice nil when it fails")
+				filled := held(2, 4)
+				assert.Error(t, decoder.decode([]byte(tc.input), &filled), "decoding should error into a slice holding elements")
+				assert.Equal(t, held(2, 4), filled, "decoding should leave the slice as it was when it fails")
+			})
+		}
+	}
+	// Only a direct call passes UnmarshalJSON data after the value: Unmarshal refuses such data itself, and with sonic
+	// can replace the slice first
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "object followed by another value", input: `{"symbol":"BTCUSDT"} {"symbol":"ETHUSDT"}`},
+		{name: "object followed by a no-break space", input: "{\"symbol\":\"BTCUSDT\"}\u00a0"},
+		{name: "array followed by another value", input: `[{"symbol":"BTCUSDT"}] []`},
+		{name: "array followed by a no-break space", input: "[{\"symbol\":\"BTCUSDT\"}]\u00a0"},
+		{name: "null followed by another value", input: `null []`},
+		{name: "null followed by a no-break space", input: "null\u00a0"},
+	} {
+		t.Run("UnmarshalJSON given "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			filled := held(2, 4)
+			assert.Error(t, filled.UnmarshalJSON([]byte(tc.input)), "UnmarshalJSON should refuse data after the value")
+			assert.Equal(t, held(2, 4), filled, "UnmarshalJSON should leave the slice as it was when it fails")
+		})
+	}
+	for _, input := range []string{`[]`, `[{"symbol":"BTCUSDT"}]`, `null`, `{"symbol":"BTCUSDT"}`, `{`, `[`, `"BTCUSDT"`} {
+		t.Run("nil receiver given "+input, func(t *testing.T) {
+			t.Parallel()
+			var result *ObjectOrArray[map[string]string]
+			assert.ErrorIs(t, result.UnmarshalJSON([]byte(input)), ErrNilPointer, "UnmarshalJSON should refuse a nil receiver")
+		})
+	}
 }

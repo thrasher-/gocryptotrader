@@ -1,7 +1,6 @@
 package htx
 
 import (
-	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -27,9 +26,9 @@ func TestWebsocketHandleMyAccountMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	conn := addTestSubscription(t, e, exchange.WebsocketPrivate, &subscription.Subscription{QualifiedChannel: "accounts.update#2", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.MyAccountChannel})
 	e.SetSaveTradeDataStatus(true)
-	testexch.FixtureToDataHandler(t, "testdata/wsMyAccount.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
-	e.Websocket.DataHandler.Close()
-	require.Len(t, e.Websocket.DataHandler.C, 3, "Must see correct number of records")
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsMyAccount.jsonl", conn, e.wsHandleData)
+	updates := testexch.DrainDataOf[WebsocketAccountUpdate](t, e)
+	require.Len(t, updates, 3, "Must see correct number of records")
 	exp := []WebsocketAccountUpdate{
 		{Currency: currency.BTC.Lower(), AccountID: 123456, Balance: 23.111, ChangeType: "transfer", AccountType: "trade", ChangeTime: types.Time(time.UnixMilli(1568601800000))},
 		{Currency: currency.BTC.Lower(), AccountID: 33385, Available: 2028.69, ChangeType: "order.match", AccountType: "trade", ChangeTime: types.Time(time.UnixMilli(1574393385167))},
@@ -39,11 +38,7 @@ func TestWebsocketHandleMyAccountMsg(t *testing.T) {
 		var err error
 		ex.SequenceNumber, err = types.NewPreciseNumberFromString(strconv.Itoa(i + 1))
 		require.NoError(t, err, "expected sequence number must parse")
-		uAny := <-e.Websocket.DataHandler.C
-		u, ok := uAny.Data.(WebsocketAccountUpdate)
-		require.True(t, ok, "Must get the correct type from DataHandler")
-		require.NotNil(t, u)
-		assert.Equal(t, ex, u)
+		assert.Equal(t, ex, updates[i])
 	}
 }
 
@@ -53,7 +48,7 @@ func TestWebsocketHandleMyOrdersMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	conn := addTestSubscription(t, e, exchange.WebsocketPrivate, &subscription.Subscription{QualifiedChannel: "orders#*", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.MyOrdersChannel})
 	e.SetSaveTradeDataStatus(true)
-	errs := testexch.FixtureToDataHandlerWithErrors(t, "testdata/wsMyOrders.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
+	errs := testexch.FixtureToConnectionDataHandlerWithErrors(t, "testdata/wsMyOrders.jsonl", conn, e.wsHandleData)
 	e.Websocket.DataHandler.Close()
 	require.Equal(t, 1, len(errs), "Must receive the correct number of errors back")
 	require.ErrorContains(t, errs[0].Err, "error with order \"test1\": invalid.client.order.id (NT) (2002)")
@@ -118,10 +113,8 @@ func TestWebsocketHandleMyTradesMsg(t *testing.T) {
 	require.NoError(t, testexch.Setup(e), "Setup Instance must not error")
 	conn := addTestSubscription(t, e, exchange.WebsocketPrivate, &subscription.Subscription{QualifiedChannel: "trade.clearing#btcusdt#1", Asset: asset.Spot, Pairs: currency.Pairs{btcusdtPair}, Channel: subscription.MyTradesChannel})
 	e.SetSaveTradeDataStatus(true)
-	testexch.FixtureToDataHandler(t, "testdata/wsMyTrades.jsonl", func(ctx context.Context, data []byte) error { return e.wsHandleData(ctx, conn, data) })
-	e.Websocket.DataHandler.Close()
-	require.Len(t, e.Websocket.DataHandler.C, 1, "Must see correct number of records")
-	m := <-e.Websocket.DataHandler.C
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsMyTrades.jsonl", conn, e.wsHandleData)
+	detail := testexch.RequireSingleData[*order.Detail](t, e)
 	exp := &order.Detail{
 		Exchange:      e.Name,
 		Pair:          btcusdtPair,
@@ -148,10 +141,8 @@ func TestWebsocketHandleMyTradesMsg(t *testing.T) {
 			},
 		},
 	}
-	require.IsType(t, &order.Detail{}, m.Data, "Must get the correct type from DataHandler")
-	d, _ := m.Data.(*order.Detail)
-	require.NotNil(t, d)
-	assert.Equal(t, exp, d, "Order Detail should match")
+	require.NotNil(t, detail, "Order Detail must not be nil")
+	assert.Equal(t, exp, detail, "Order Detail should match")
 }
 
 func TestWebsocketGenerateSignature(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -335,9 +336,7 @@ func TestWebsocketFuturesAmendOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if !mockTests {
-				t.Skip("the amended order is only recorded for mock tests")
-			}
+			livetest.RequireMock(t, "the amended order is only recorded for mock tests")
 			ex := newWsAPITestExchange(t, asset.USDTMarginedFutures)
 			got, err := ex.WebsocketFuturesAmendOrder(t.Context(), tc.amend)
 			require.NoError(t, err, "WebsocketFuturesAmendOrder must not error")

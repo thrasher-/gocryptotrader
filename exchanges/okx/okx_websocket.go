@@ -785,11 +785,7 @@ func (e *Exchange) wsProcessPublicSpreadTicker(ctx context.Context, respRaw []by
 			LastUpdated:  data[x].Timestamp.Time(),
 		}
 	}
-	processed, err := ticker.ProcessBatch(tickers)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, tickers)
 }
 
 // wsProcessPublicSpreadTrades retrieve the recent trades data from sprd-public-trades.
@@ -1376,11 +1372,7 @@ func (e *Exchange) wsProcessTickers(ctx context.Context, data []byte) error {
 			})
 		}
 	}
-	processed, err := ticker.ProcessBatch(tickerPrices)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, tickerPrices)
 }
 
 // generateSubscriptions returns a list of subscriptions from the configured subscriptions feature

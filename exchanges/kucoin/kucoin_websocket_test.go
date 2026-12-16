@@ -17,7 +17,6 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
-	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket/orderbookmanager"
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
@@ -30,30 +29,6 @@ import (
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	testsubs "github.com/thrasher-corp/gocryptotrader/internal/testing/subscriptions"
 )
-
-// ConnectionFixture is a websocket connection mock, this is used in test that previously used the actual websocket connection.
-// The current design makes it difficult to connect and subscribe using the actual websocket connection in tests, so
-// this mock is used to simulate the connection behaviour.
-type ConnectionFixture struct {
-	websocket.Connection
-	messageResponse string
-	messageError    error
-	sendFn          func(any) ([]byte, error)
-	sentRequests    []WsSubscriptionInput
-}
-
-func (c *ConnectionFixture) SendMessageReturnResponse(_ context.Context, _ request.EndpointLimit, _, req any) ([]byte, error) {
-	if input, ok := req.(WsSubscriptionInput); ok {
-		c.sentRequests = append(c.sentRequests, input)
-	}
-	if c.messageError != nil {
-		return nil, c.messageError
-	}
-	if c.sendFn != nil {
-		return c.sendFn(req)
-	}
-	return []byte(c.messageResponse), nil
-}
 
 func expectedPerPairSubscriptions(channel string, a asset.Item, pairs currency.Pairs, qualifiedPrefix string, interval kline.Interval, suffixFn func(currency.Pair) string) subscription.List {
 	if suffixFn == nil {
@@ -1735,18 +1710,10 @@ func TestProcessMarketSnapshot(t *testing.T) {
 	t.Parallel()
 	ku := testInstance(t)
 	ku.Name = t.Name()
-	testexch.FixtureToDataHandler(t, "testdata/wsMarketSnapshot.jsonl", func(ctx context.Context, b []byte) error { return ku.wsHandleData(ctx, nil, b) })
-	ku.Websocket.DataHandler.Close()
+	testexch.FixtureToConnectionDataHandler(t, "testdata/wsMarketSnapshot.jsonl", nil, ku.wsHandleData)
 	var tickers []ticker.Price
-	for resp := range ku.Websocket.DataHandler.C {
-		switch v := resp.Data.(type) {
-		case []ticker.Price:
-			tickers = append(tickers, v...)
-		case error:
-			t.Error(v)
-		default:
-			t.Errorf("Got unexpected data: %T %v", v, v)
-		}
+	for _, batch := range testexch.DrainDataOf[[]ticker.Price](t, ku) {
+		tickers = append(tickers, batch...)
 	}
 	require.Len(t, tickers, 4, "processMarketSnapshot must send four tickers")
 	for i := range tickers {
@@ -1791,18 +1758,21 @@ func TestSubscribeBatches(t *testing.T) {
 	require.NoError(t, err, "GetEnabledPairs must not error for futures pairs")
 	require.Len(t, subs, len(spotPairs)+len(futuresPairs)+len(spotPairs), "generateSubscriptions must return one subscription per enabled pair")
 
-	conn := &ConnectionFixture{messageResponse: `{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`}
+	conn := &testexch.FakeWebsocketConnection{Response: []byte(`{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`)}
 	err = ku.Subscribe(t.Context(), conn, subs)
 	require.NoError(t, err, "Subscribe must not error for small batches")
 
 	expectedOutbound := collapseSubscriptionList(subs)
-	require.Len(t, conn.sentRequests, len(expectedOutbound), "Subscribe must send one request per collapsed batch")
+	sentRequests := conn.SentRequests()
+	require.Len(t, sentRequests, len(expectedOutbound), "Subscribe must send one request per collapsed batch")
 	expectedTopics := make(map[string]struct{}, len(expectedOutbound))
 	for _, outbound := range expectedOutbound {
 		expectedTopics[outbound.QualifiedChannel] = struct{}{}
 	}
-	for _, req := range conn.sentRequests {
-		_, ok := expectedTopics[req.Topic]
+	for _, call := range sentRequests {
+		req, ok := call.Request.(WsSubscriptionInput)
+		require.True(t, ok, "recorded request must be WsSubscriptionInput")
+		_, ok = expectedTopics[req.Topic]
 		assert.Truef(t, ok, "Request topic should match a collapsed subscription: %s", req.Topic)
 	}
 	assert.Len(t, ku.Websocket.GetSubscriptions(), len(subs), "Subscribe should track each original subscription")
@@ -1861,16 +1831,16 @@ func TestSubscribeBatchLimit(t *testing.T) {
 		ku, subs := setupSubs(t, expectedLimit)
 		require.Len(t, subs, expectedLimit, "generateSubscriptions must return one subscription per enabled pair")
 
-		conn := &ConnectionFixture{messageResponse: `{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`}
+		conn := &testexch.FakeWebsocketConnection{Response: []byte(`{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`)}
 		err := ku.Subscribe(t.Context(), conn, subs)
 		require.NoError(t, err, "Subscribe must not error at KuCoin's session limit")
-		require.Len(t, conn.sentRequests, 4, "Subscribe must send four batched requests at KuCoin's session limit")
+		require.Len(t, conn.SentRequests(), 4, "Subscribe must send four batched requests at KuCoin's session limit")
 		assert.Len(t, ku.Websocket.GetSubscriptions(), expectedLimit, "Subscribe should track each original subscription at KuCoin's session limit")
 
-		unsubConn := &ConnectionFixture{messageResponse: `{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`}
+		unsubConn := &testexch.FakeWebsocketConnection{Response: []byte(`{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`)}
 		err = ku.Unsubscribe(t.Context(), unsubConn, subs)
 		require.NoError(t, err, "Unsubscribe must not error at KuCoin's session limit")
-		require.Len(t, unsubConn.sentRequests, 4, "Unsubscribe must send four batched requests at KuCoin's session limit")
+		require.Len(t, unsubConn.SentRequests(), 4, "Unsubscribe must send four batched requests at KuCoin's session limit")
 		assert.Empty(t, ku.Websocket.GetSubscriptions(), "Unsubscribe should remove all tracked subscriptions")
 	})
 
@@ -1885,9 +1855,9 @@ func TestSubscribeBatchLimit(t *testing.T) {
 			batchSizes[outbound.QualifiedChannel] = len(*assoc)
 		}
 
-		conn := &ConnectionFixture{}
-		conn.sendFn = func(_ any) ([]byte, error) {
-			if len(conn.sentRequests) == 5 {
+		conn := &testexch.FakeWebsocketConnection{}
+		conn.SendMessageReturnResponseFn = func(context.Context, request.EndpointLimit, any, any) ([]byte, error) {
+			if len(conn.SentRequests()) == 5 {
 				return []byte(`{"id":"019ae22f-4718-7da4-846d-999b085cc24a","type":"error","code":509,"data":"exceed max subscription count limitation of 400 per session"}`), nil
 			}
 			return []byte(`{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`), nil
@@ -1895,9 +1865,12 @@ func TestSubscribeBatchLimit(t *testing.T) {
 
 		err := ku.Subscribe(t.Context(), conn, subs)
 		require.Error(t, err, "Subscribe must error once KuCoin's session limit is exceeded")
-		require.Len(t, conn.sentRequests, 5, "Subscribe must send five batched requests when more than 400 pairs are enabled")
+		sentRequests := conn.SentRequests()
+		require.Len(t, sentRequests, 5, "Subscribe must send five batched requests when more than 400 pairs are enabled")
 		assert.ErrorContains(t, err, "exceed max subscription count limitation of 400 per session", "Subscribe should return KuCoin's session limit error")
-		failedBatchSize := batchSizes[conn.sentRequests[len(conn.sentRequests)-1].Topic]
+		lastReq, ok := sentRequests[len(sentRequests)-1].Request.(WsSubscriptionInput)
+		require.True(t, ok, "recorded request must be WsSubscriptionInput")
+		failedBatchSize := batchSizes[lastReq.Topic]
 		assert.Len(t, ku.Websocket.GetSubscriptions(), len(subs)-failedBatchSize, "Only acknowledged subscriptions should be tracked after KuCoin rejects one batch")
 	})
 }
@@ -1938,7 +1911,7 @@ func TestSubscribeTickerAll(t *testing.T) {
 	require.Len(t, subs, 1, "Must generate one subscription")
 	assert.Equal(t, "/market/ticker:all", subs[0].QualifiedChannel, "QualifiedChannel should be correct")
 
-	err = ku.Subscribe(t.Context(), &ConnectionFixture{messageResponse: `{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`}, subs)
+	err = ku.Subscribe(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"id":"019ae225-c584-7b71-a634-489c7249e000","type":"ack"}`)}, subs)
 	assert.NoError(t, err, "Subscribe to should not error")
 }
 
@@ -1962,7 +1935,7 @@ func TestManageSubscriptions(t *testing.T) {
 			ku := testInstance(t)
 			errExpected := errors.New("send failure")
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageError: errExpected}, subscription.List{baseSub()}, "subscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{ResponseErr: errExpected}, subscription.List{baseSub()}, "subscribe")
 			require.ErrorIs(t, err, errExpected)
 		})
 
@@ -1970,7 +1943,7 @@ func TestManageSubscriptions(t *testing.T) {
 			t.Parallel()
 			ku := testInstance(t)
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageResponse: `{"type":`}, subscription.List{baseSub()}, "subscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"type":`)}, subscription.List{baseSub()}, "subscribe")
 			require.Error(t, err)
 		})
 
@@ -1978,7 +1951,7 @@ func TestManageSubscriptions(t *testing.T) {
 			t.Parallel()
 			ku := testInstance(t)
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageResponse: `{"type":"error","code":509,"data":{}}`}, subscription.List{baseSub()}, "subscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"type":"error","code":509,"data":{}}`)}, subscription.List{baseSub()}, "subscribe")
 			require.Error(t, err)
 			assert.ErrorContains(t, err, "unknown error (509)")
 		})
@@ -1987,7 +1960,7 @@ func TestManageSubscriptions(t *testing.T) {
 			t.Parallel()
 			ku := testInstance(t)
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageResponse: `{"type":"mystery","code":1}`}, subscription.List{baseSub()}, "subscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"type":"mystery","code":1}`)}, subscription.List{baseSub()}, "subscribe")
 			require.ErrorIs(t, err, errInvalidMsgType)
 			assert.ErrorContains(t, err, "mystery")
 		})
@@ -1999,7 +1972,7 @@ func TestManageSubscriptions(t *testing.T) {
 			sub := baseSub()
 			require.NoError(t, sub.SetState(subscription.SubscribedState), "SetState must not error")
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageResponse: `{"type":"ack"}`}, subscription.List{sub}, "subscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"type":"ack"}`)}, subscription.List{sub}, "subscribe")
 			require.ErrorIs(t, err, subscription.ErrInStateAlready)
 		})
 
@@ -2007,7 +1980,7 @@ func TestManageSubscriptions(t *testing.T) {
 			t.Parallel()
 			ku := testInstance(t)
 
-			err := ku.manageSubscriptions(t.Context(), &ConnectionFixture{messageResponse: `{"type":"ack"}`}, subscription.List{baseSub()}, "unsubscribe")
+			err := ku.manageSubscriptions(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{"type":"ack"}`)}, subscription.List{baseSub()}, "unsubscribe")
 			require.ErrorIs(t, err, subscription.ErrNotFound)
 		})
 	})

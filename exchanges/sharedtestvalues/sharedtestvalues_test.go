@@ -32,6 +32,22 @@ func TestNewTestWebsocket(t *testing.T) {
 	assert.Equal(t, WebsocketChannelOverrideCapacity, cap(w.DataHandler.C), "NewTestWebsocket should give the DataHandler the test capacity")
 }
 
+func TestSetTestCredentials(t *testing.T) {
+	t.Parallel()
+
+	SetTestCredentials(nil, &accounts.Credentials{Key: "k"})
+	var typedNil *baseEx
+	SetTestCredentials(typedNil, &accounts.Credentials{Key: "k"})
+	SetTestCredentials(new(CustomEx), &accounts.Credentials{Key: "k"})
+
+	exch := new(baseEx)
+	creds := &accounts.Credentials{Key: "test-key", Secret: "test-secret"}
+	SetTestCredentials(exch, creds)
+	assert.True(t, exch.API.AuthenticatedSupport, "AuthenticatedSupport should be enabled")
+	assert.True(t, exch.API.AuthenticatedWebsocketSupport, "AuthenticatedWebsocketSupport should be enabled")
+	assert.Equal(t, creds, exch.GetDefaultCredentials(), "credentials should be installed on the exchange")
+}
+
 func TestSkipLiveTestIfCredentialsUnset(t *testing.T) {
 	t.Parallel()
 	const restURL = "https://api.example.invalid"

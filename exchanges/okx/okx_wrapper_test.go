@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -59,32 +58,17 @@ const mockRequestLimit = 100
 // the rest.
 func limitMockRequests(t *testing.T, h http.Handler) http.Handler {
 	t.Helper()
-	var served atomic.Int64
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if served.Add(1) > mockRequestLimit {
-			t.Errorf("mock exchange received more than %d requests, the last for %s", mockRequestLimit, r.URL)
-			http.Error(w, "mock request limit exceeded", http.StatusBadRequest)
-			return
-		}
-		h.ServeHTTP(w, r)
-	})
+	return testexch.MaxRequests(t, mockRequestLimit, h)
 }
 
 // newMockExchange returns an exchange whose REST endpoints all point at a test
 // server running h.
 func newMockExchange(t *testing.T, h http.Handler) *Exchange {
 	t.Helper()
-	e := new(Exchange)
-	require.NoError(t, testexch.Setup(e), "Test instance Setup must not error")
-	require.NoError(t, e.DisableRateLimiter(), "the limiter must disable: the mock answers at once, so the rate limiters every test in the package shares would only hold its requests back behind other tests")
-	srv := httptest.NewTestServer(t, limitMockRequests(t, h))
-	b := e.GetBase()
-	b.SkipAuthCheck = true
-	require.NoError(t, e.SetHTTPClient(srv.Client()), "SetHTTPClient must not error")
-	for k := range b.API.Endpoints.GetURLMap() {
-		require.NoErrorf(t, b.API.Endpoints.SetRunningURL(k, srv.URL+"/"), "Setup must point endpoint %s at the mock server", k)
-	}
-	return e
+	return testexch.MockHTTPHandler[Exchange](t, h,
+		testexch.WithRequestLimit(mockRequestLimit),
+		testexch.WithPathSuffix("/"),
+	)
 }
 
 func TestMessageID(t *testing.T) {

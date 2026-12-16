@@ -10,6 +10,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 )
 
 // transferRequestErrors are the transfer requests refused before they are sent
@@ -79,9 +80,7 @@ func TestTransferFromMainAccount(t *testing.T) {
 	})
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked transfer is not sent live, to avoid transferring funds")
-		}
+		testexch.RequireReplay(t, e, "The mocked transfer is not sent live, to avoid transferring funds")
 		assert.NoError(t, e.TransferFromMainAccount(t.Context(), &TransferRequest{Amount: 10, Currency: currency.BTC, SubAccount: 990129}), "TransferFromMainAccount should not error")
 	})
 	t.Run("live", func(t *testing.T) {

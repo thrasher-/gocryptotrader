@@ -24,6 +24,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
@@ -221,9 +222,7 @@ func TestWebsocketPlaceV5Order(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {
@@ -296,9 +295,7 @@ func TestWebsocketPlaceV5BatchOrders(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {
@@ -346,9 +343,7 @@ func TestWebsocketCancelV5Order(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {
@@ -394,9 +389,7 @@ func TestWebsocketCancelV5BatchOrders(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {
@@ -484,9 +477,7 @@ func TestWebsocketCancelAllV5Orders(t *testing.T) {
 			t.Parallel()
 			var h *Exchange
 			if tc.response == "" {
-				if mockTests {
-					t.Skip("Live testing requires the mock_test_off build tag")
-				}
+				livetest.RequireLive(t)
 				h = newHTXLiveExchange(t, apiCredentials, htxLiveOptions{websocket: true, changesAccount: true})
 				connectHTXLiveWebsocket(t, h, nil)
 			} else {
