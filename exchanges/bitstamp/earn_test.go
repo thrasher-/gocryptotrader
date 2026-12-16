@@ -10,6 +10,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -53,9 +54,7 @@ func TestEarnSubscribe(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked subscription is not sent live, to avoid moving funds")
-		}
+		testexch.RequireReplay(t, e, "The mocked subscription is not sent live, to avoid moving funds")
 		assert.NoError(t, e.EarnSubscribe(t.Context(), &EarnSubscriptionRequest{Currency: currency.ETH, EarnType: EarnTypeStaking, EarnTerm: EarnTermFlexible, Amount: 10}), "EarnSubscribe should not error")
 	})
 	t.Run("live", func(t *testing.T) {
@@ -79,9 +78,7 @@ func TestEarnUnsubscribe(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked unsubscription is not sent live, to avoid moving funds")
-		}
+		testexch.RequireReplay(t, e, "The mocked unsubscription is not sent live, to avoid moving funds")
 		assert.NoError(t, e.EarnUnsubscribe(t.Context(), &EarnSubscriptionRequest{Currency: currency.ETH, EarnType: EarnTypeStaking, EarnTerm: EarnTermFlexible, Amount: 10}), "EarnUnsubscribe should not error")
 	})
 	t.Run("live", func(t *testing.T) {
@@ -114,9 +111,7 @@ func TestSetEarnSubscriptionSetting(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked setting is not sent live, to avoid changing the account's settings")
-		}
+		testexch.RequireReplay(t, e, "The mocked setting is not sent live, to avoid changing the account's settings")
 		err := e.SetEarnSubscriptionSetting(t.Context(), &EarnSubscriptionSettingRequest{Setting: EarnSettingOptIn, Currency: currency.ADA, EarnType: EarnTypeStaking})
 		assert.NoError(t, err, "SetEarnSubscriptionSetting should not error")
 	})

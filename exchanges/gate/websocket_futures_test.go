@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gws "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/common"
@@ -299,30 +297,6 @@ func TestGenerateFuturesPayload(t *testing.T) {
 	})
 }
 
-// dialRecorderConnection records a dial in place of connecting
-type dialRecorderConnection struct {
-	websocket.Connection
-	url         string
-	dialErr     error
-	header      http.Header
-	dialled     bool
-	pinged      bool
-	pingHandler websocket.PingHandler
-}
-
-func (c *dialRecorderConnection) Dial(_ context.Context, _ *gws.Dialer, header http.Header, _ url.Values) error {
-	c.dialled = true
-	c.header = header
-	return c.dialErr
-}
-
-func (c *dialRecorderConnection) GetURL() string { return c.url }
-
-func (c *dialRecorderConnection) SetupPingHandler(_ request.EndpointLimit, handler websocket.PingHandler) {
-	c.pinged = true
-	c.pingHandler = handler
-}
-
 func TestWebsocketFuturesConnect(t *testing.T) {
 	t.Parallel()
 	ex := new(Exchange)
@@ -330,20 +304,20 @@ func TestWebsocketFuturesConnect(t *testing.T) {
 	require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.USDTMarginedFutures, false), "SetAssetEnabled must not error")
 
 	// A configured coin margined URL no longer decides which asset the connection checks
-	conn := &dialRecorderConnection{url: "wss://proxy.example/v4/ws/btc"}
+	conn := &testexch.FakeWebsocketConnection{URL: "wss://proxy.example/v4/ws/btc"}
 	require.NoError(t, ex.WebsocketFuturesConnect(t.Context(), conn, asset.CoinMarginedFutures), "WebsocketFuturesConnect must dial an enabled coin margined connection")
-	assert.True(t, conn.dialled, "WebsocketFuturesConnect should dial")
-	assert.Equal(t, "1", conn.header.Get(sizeDecimalHeader), "WebsocketFuturesConnect should request decimal sizes")
-	assert.True(t, conn.pinged, "WebsocketFuturesConnect should set up the ping handler")
+	require.Len(t, conn.DialCalls(), 1, "WebsocketFuturesConnect must dial")
+	assert.Equal(t, "1", conn.DialCalls()[0].Headers.Get(sizeDecimalHeader), "WebsocketFuturesConnect should request decimal sizes")
+	assert.NotEmpty(t, conn.PingHandlers(), "WebsocketFuturesConnect should set up the ping handler")
 
-	conn = &dialRecorderConnection{url: usdtFuturesWebsocketURL}
+	conn = &testexch.FakeWebsocketConnection{URL: usdtFuturesWebsocketURL}
 	assert.ErrorIs(t, ex.WebsocketFuturesConnect(t.Context(), conn, asset.USDTMarginedFutures), asset.ErrNotEnabled, "WebsocketFuturesConnect should reject a disabled asset")
-	assert.False(t, conn.dialled, "WebsocketFuturesConnect should not dial for a disabled asset")
+	assert.Empty(t, conn.DialCalls(), "WebsocketFuturesConnect should not dial for a disabled asset")
 
 	errDial := errors.New("dial failed")
-	conn = &dialRecorderConnection{url: btcFuturesWebsocketURL, dialErr: errDial}
+	conn = &testexch.FakeWebsocketConnection{URL: btcFuturesWebsocketURL, DialErr: errDial}
 	assert.ErrorIs(t, ex.WebsocketFuturesConnect(t.Context(), conn, asset.CoinMarginedFutures), errDial, "WebsocketFuturesConnect should return a dial error")
-	assert.False(t, conn.pinged, "WebsocketFuturesConnect should not set up the ping handler after a failed dial")
+	assert.Empty(t, conn.PingHandlers(), "WebsocketFuturesConnect should not set up the ping handler after a failed dial")
 }
 
 func TestProcessFuturesTrades(t *testing.T) {

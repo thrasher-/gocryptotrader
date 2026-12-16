@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 )
 
 func TestCreateInstantConvertAddress(t *testing.T) {
@@ -17,9 +18,7 @@ func TestCreateInstantConvertAddress(t *testing.T) {
 	})
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked address is not created live, as the API would sell deposits to it")
-		}
+		testexch.RequireReplay(t, e, "The mocked address is not created live, as the API would sell deposits to it")
 		resp, err := e.CreateInstantConvertAddress(t.Context(), currency.USD, "BECH32")
 		require.NoError(t, err, "CreateInstantConvertAddress must not error")
 		assert.Equal(t, &InstantConvertAddressResponse{Address: "3MDvHUAg41uJx1511gDotsf4ccKuc9frz1"}, resp, "CreateInstantConvertAddress should return the address")

@@ -1,10 +1,23 @@
 package mexc
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	gws "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/thrasher-corp/gocryptotrader/config"
+	"github.com/thrasher-corp/gocryptotrader/encoding/json"
+	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
+	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/kline"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/mexc/mexc_proto_types"
@@ -291,4 +304,123 @@ func TestMiniTickersSubscription(t *testing.T) {
 	for _, s := range defaultSubscriptions {
 		assert.NotEqual(t, channelMiniTickersV3, s.Channel, "the all-symbols channel should not be a default subscription")
 	}
+}
+
+// TestKeepListenKeyAlive is serial, as its last case shortens package-level timings that other tests' renewers read
+func TestKeepListenKeyAlive(t *testing.T) {
+	t.Run("retries a failed renewal while the key remains valid", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			var mu sync.Mutex
+			var renewals []time.Duration
+			ex := newSignedTestExchange(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPut {
+					renewals = append(renewals, time.Since(start))
+					if len(renewals) <= 3 {
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ex.keepListenKeyAlive(ctx, nil, "KEY_1")
+			}()
+			time.Sleep(70 * time.Minute)
+			synctest.Wait()
+			cancel()
+			<-done
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, []time.Duration{30 * time.Minute, 31 * time.Minute, 33 * time.Minute, 37 * time.Minute, 67 * time.Minute}, renewals,
+				"a refused renewal should be tried again after 1, 2 and 4 minutes, and a successful one after the full interval")
+		})
+	})
+
+	t.Run("reconnects for a new key once no retry fits before the key expires", func(t *testing.T) {
+		interval, validity, retryDelay := listenKeyKeepAliveInterval, listenKeyValidity, listenKeyRetryDelay
+		listenKeyKeepAliveInterval, listenKeyValidity, listenKeyRetryDelay = 5*time.Millisecond, 40*time.Millisecond, 10*time.Millisecond
+		t.Cleanup(func() {
+			listenKeyKeepAliveInterval, listenKeyValidity, listenKeyRetryDelay = interval, validity, retryDelay
+		})
+
+		var mu sync.Mutex
+		var minted int
+		var released, subscribed []string
+		var upgrader gws.Upgrader
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			listenKey := r.URL.Query().Get("listenKey")
+			if strings.Contains(r.URL.Path, "userDataStream") {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == http.MethodPost:
+					minted++
+					_, _ = fmt.Fprintf(w, `{"listenKey":"KEY_%d"}`, minted)
+					return
+				case r.Method == http.MethodDelete:
+					released = append(released, listenKey)
+				case listenKey == "KEY_1":
+					w.WriteHeader(http.StatusBadRequest)
+				}
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			for {
+				_, msg, err := c.ReadMessage()
+				if err != nil {
+					return
+				}
+				var req WsSubscriptionPayload
+				if json.Unmarshal(msg, &req) != nil || req.Method != "SUBSCRIPTION" || len(req.Params) != 1 {
+					continue
+				}
+				resp, err := json.Marshal(&WsSubscriptionResponse{ID: req.ID, Message: req.Params[0]})
+				if err != nil || c.WriteMessage(gws.TextMessage, resp) != nil {
+					return
+				}
+				mu.Lock()
+				subscribed = append(subscribed, listenKey)
+				mu.Unlock()
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		ex := new(Exchange)
+		require.NoError(t, testexch.SetupWithConfig(ex, func(c *config.Exchange) { c.ConnectionMonitorDelay = 10 * time.Millisecond }), "SetupWithConfig must not error")
+		ex.SetCredentials(&accounts.Credentials{Key: testCredentialKey, Secret: testCredentialSecret})
+		ex.SkipAuthCheck = true
+		require.NoError(t, ex.DisableRateLimiter(), "DisableRateLimiter must not error")
+		require.NoError(t, ex.SetHTTPClient(srv.Client()), "SetHTTPClient must not error")
+		require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), srv.URL), "SetRunningURL must not error")
+		ex.API.AuthenticatedWebsocketSupport = true
+		ex.Websocket.SetCanUseAuthenticatedEndpoints(true)
+		require.NoError(t, ex.Websocket.SetAllConnectionURLs("ws"+strings.TrimPrefix(srv.URL, "http")), "SetAllConnectionURLs must not error")
+		ex.Features.Subscriptions = subscription.List{{Enabled: true, Asset: asset.Spot, Channel: subscription.MyAccountChannel, Authenticated: true}}
+		require.NoError(t, ex.Websocket.Connect(t.Context()), "Connect must not error")
+		t.Cleanup(func() {
+			assert.NoError(t, ex.Websocket.Disable(), "Disable should not error")
+			// Errors when the connection monitor has shut the disabled websocket down first, and waits for it either way
+			_ = ex.Websocket.Shutdown()
+		})
+
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(subscribed) == 2
+		}, 10*time.Second, 5*time.Millisecond, "the private channel must be subscribed again after reconnecting")
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{"KEY_1", "KEY_2"}, subscribed, "the private channel should move to a connection with a new key")
+		assert.Equal(t, []string{"KEY_1"}, released, "the key that could not be renewed should be released")
+	})
 }

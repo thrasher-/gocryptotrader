@@ -1,7 +1,6 @@
 package gate
 
 import (
-	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -14,8 +13,8 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
-	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -65,10 +64,10 @@ func TestWebsocketLogin(t *testing.T) {
 
 		// Gate's documented reply to a login with an invalid key
 		reply := `{"request_id":"xxxx","header":{"response_time":"1677816784084","status":"401","channel":"spot.login","event":"api","client_id":"::1-0x14002ba2300"},"data":{"errs":{"label":"INVALID_KEY","message":"Invalid key provided"}}}`
-		err := ex.websocketLogin(t.Context(), &replyConnection{reply: []byte(reply)}, "spot.login")
+		err := ex.websocketLogin(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(reply)}, "spot.login")
 		assert.EqualError(t, err, "INVALID_KEY: Invalid key provided", "websocketLogin should return Gate's error label and message")
 
-		err = ex.websocketLogin(t.Context(), &replyConnection{reply: []byte(`null`)}, "spot.login")
+		err = ex.websocketLogin(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`null`)}, "spot.login")
 		assert.ErrorIs(t, err, common.ErrNoResponse, "websocketLogin should reject a null reply")
 
 		ctx := t.Context()
@@ -79,7 +78,7 @@ func TestWebsocketLogin(t *testing.T) {
 		} {
 			t.Run(exp, func(t *testing.T) {
 				reply := `{"request_id":"xxxx","header":{"response_time":"1677816784084","status":"401","channel":"spot.login","event":"api"},"data":` + data + `}`
-				err := ex.websocketLogin(ctx, &replyConnection{reply: []byte(reply)}, "spot.login")
+				err := ex.websocketLogin(ctx, &testexch.FakeWebsocketConnection{Response: []byte(reply)}, "spot.login")
 				assert.ErrorContainsf(t, err, exp, "websocketLogin should return what Gate sends of its error for data %s", data)
 			})
 		}
@@ -94,7 +93,7 @@ func TestWebsocketLogin(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reply := `{"request_id":"xxxx","header":{"response_time":"1677816784084","status":"401","channel":"spot.login","event":"api"},"data":` + tc.data + `}`
-				err := ex.websocketLogin(ctx, &replyConnection{reply: []byte(reply)}, "spot.login")
+				err := ex.websocketLogin(ctx, &testexch.FakeWebsocketConnection{Response: []byte(reply)}, "spot.login")
 				assert.ErrorIsf(t, err, common.ErrNoResponse, "websocketLogin should reject a failed reply whose data is %s", tc.data)
 			})
 		}
@@ -111,16 +110,6 @@ func TestWebsocketLogin(t *testing.T) {
 	require.ErrorIs(t, err, errChannelEmpty)
 
 	require.NoError(t, ex.websocketLogin(t.Context(), c, "spot.login"), "websocketLogin must not error")
-}
-
-// replyConnection answers every request with the reply it holds
-type replyConnection struct {
-	websocket.Connection
-	reply []byte
-}
-
-func (c *replyConnection) SendMessageReturnResponse(context.Context, request.EndpointLimit, any, any) ([]byte, error) {
-	return c.reply, nil
 }
 
 func TestWebsocketSpotSubmitOrder(t *testing.T) {
@@ -302,9 +291,7 @@ func TestWebsocketSpotCancelAllOrdersByIDs(t *testing.T) {
 
 	t.Run("outcomes carry their order IDs", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests {
-			t.Skip("the cancelled orders are only recorded for mock tests")
-		}
+		livetest.RequireMock(t, "the cancelled orders are only recorded for mock tests")
 		ethUSDT := currency.NewPairWithDelimiter("ETH", "USDT", "_")
 		ex := newWsAPITestExchange(t, asset.Spot)
 		got, err := ex.WebsocketSpotCancelAllOrdersByIDs(t.Context(), []WebsocketOrderBatchRequest{

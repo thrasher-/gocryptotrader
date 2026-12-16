@@ -348,11 +348,7 @@ func (e *Exchange) processTicker(ctx context.Context, result *SubscriptionRespon
 			LastUpdated:  r.Timestamp.Time(),
 		}
 	}
-	processed, err := ticker.ProcessBatch(tickerData)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, tickerData)
 }
 
 func (e *Exchange) processTrades(result *SubscriptionResponse) error {

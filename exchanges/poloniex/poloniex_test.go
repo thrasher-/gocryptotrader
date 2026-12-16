@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -3702,27 +3700,11 @@ func TestWsProcessTickers(t *testing.T) {
 func TestUpdateTickersReachesTheStore(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body string
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/markets/ticker24h"):
-			// Trimmed from GET /markets/ticker24h
-			body = `[{"symbol":"BTC_USDT","close":"78616.33","high":"79000","low":"78000","bid":"78615","bidQuantity":"1.5","ask":"78617","askQuantity":"2.5","quantity":"6454.56","amount":"507434304","markPrice":"78616","ts":1788926190000}]`
-		case strings.HasSuffix(r.URL.Path, "market/tickers"):
-			// Trimmed from GET /v3/market/tickers
-			body = `{"code":200,"data":[{"s":"BTC_USDT_PERP","c":"78850.77","qty":"77706","amt":"6100138.7169","mPx":"78849.1","ts":1788926190000}]}`
-		default:
-			assert.Failf(t, "unexpected request path", "no request should reach %s", r.URL.Path)
-		}
-		_, err := fmt.Fprint(w, body)
-		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	ex := testexch.MockHTTPHandler[Exchange](t, testexch.JSONRoutes(t, map[string]string{
+		// Trimmed from GET /markets/ticker24h and GET /v3/market/tickers
+		"/markets/ticker24h": `[{"symbol":"BTC_USDT","close":"78616.33","high":"79000","low":"78000","bid":"78615","bidQuantity":"1.5","ask":"78617","askQuantity":"2.5","quantity":"6454.56","amount":"507434304","markPrice":"78616","ts":1788926190000}]`,
+		"market/tickers":     `{"code":200,"data":[{"s":"BTC_USDT_PERP","c":"78850.77","qty":"77706","amt":"6100138.7169","mPx":"78849.1","ts":1788926190000}]}`,
+	}), testexch.WithIsolatedName(t), testexch.WithEndpoints(exchange.RestSpot))
 
 	require.NoError(t, ex.UpdateTickers(t.Context(), asset.Spot), "UpdateTickers must not error for spot")
 	spot, err := ticker.GetTicker(ex.Name, currency.NewPairWithDelimiter("BTC", "USDT", "_"), asset.Spot)
@@ -3746,18 +3728,12 @@ func TestUpdateTickersReachesTheStore(t *testing.T) {
 func TestUpdateTickerStoresTheRequestedPair(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := testexch.MockHTTPHandler[Exchange](t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Trimmed from GET /v3/market/tickers?symbol=BTC_USDT_PERP
 		assert.Equal(t, "BTC_USDT_PERP", r.URL.Query().Get("symbol"), "the requested pair should reach the exchange formatted")
 		_, err := fmt.Fprint(w, `{"code":200,"data":[{"s":"BTC_USDT_PERP","c":"78850.77","qty":"77706","amt":"6100138.7169","mPx":"78849.1","ts":1788926190000}]}`)
 		assert.NoError(t, err, "writing the ticker response should not error")
-	}))
-
-	ex := new(Exchange)
-	require.NoError(t, testexch.Setup(ex), "Setup must not error")
-	ex.Name = t.Name()
-	require.NoError(t, ex.SetHTTPClient(server.Client()), "SetHTTPClient must not error")
-	require.NoError(t, ex.API.Endpoints.SetRunningURL(exchange.RestSpot.String(), server.URL), "SetRunningURL must not error")
+	}), testexch.WithIsolatedName(t), testexch.WithEndpoints(exchange.RestSpot))
 
 	pair := currency.NewPairWithDelimiter("BTC_USDT", "PERP", "_")
 	got, err := ex.UpdateTicker(t.Context(), pair, asset.Futures)

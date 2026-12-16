@@ -287,11 +287,7 @@ func (e *Exchange) processTicker(ctx context.Context, incoming []byte, pushTime 
 			})
 		}
 	}
-	processed, err := ticker.ProcessBatch(out)
-	if len(processed) == 0 {
-		return err
-	}
-	return common.AppendError(err, e.Websocket.DataHandler.Send(ctx, processed))
+	return ticker.ProcessBatchAndRelay(ctx, e.Websocket.DataHandler, out)
 }
 
 func (e *Exchange) processTrades(incoming []byte) error {

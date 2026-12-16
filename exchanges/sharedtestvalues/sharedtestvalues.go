@@ -97,14 +97,14 @@ func SkipLiveTestIfCredentialsUnset(tb testing.TB, exch exchange.IBotExchange, m
 // SkipTestIfCannotManipulateOrders will only skip if the credentials are set
 // correctly and can manipulate orders is set to false. It will continue normal
 // operations if credentials are not set, giving better code coverage.
-func SkipTestIfCannotManipulateOrders(t *testing.T, exch exchange.IBotExchange, canManipulateOrders bool) {
-	t.Helper()
+func SkipTestIfCannotManipulateOrders(tb testing.TB, exch exchange.IBotExchange, canManipulateOrders bool) {
+	tb.Helper()
 
 	if !AreAPICredentialsSet(exch) || canManipulateOrders {
 		return
 	}
 
-	t.Skip(warningSkip + ", " + warningManipulateOrders)
+	tb.Skip(warningSkip + ", " + warningManipulateOrders)
 }
 
 // AreAPICredentialsSet returns if the API credentials are set.
@@ -118,8 +118,8 @@ var EmptyStringPotentialPattern = `.*float64.*json:"[^"]*,string".*`
 
 // ForceFileStandard will check all files in the current directory for a regular
 // expression pattern. If the pattern is found the test will fail.
-func ForceFileStandard(t *testing.T, pattern string) error {
-	t.Helper()
+func ForceFileStandard(tb testing.TB, pattern string) error {
+	tb.Helper()
 
 	r := regexp.MustCompile(pattern)
 
@@ -137,13 +137,13 @@ func ForceFileStandard(t *testing.T, pattern string) error {
 		if !d.IsDir() && strings.HasSuffix(path, ".go") {
 			fileContents, err := root.ReadFile(path)
 			if err != nil {
-				t.Fatalf("Failed to read file: %v", err)
+				tb.Fatalf("Failed to read file: %v", err)
 			}
 
 			lines := bytes.Split(fileContents, []byte("\n"))
 			for x, line := range lines {
 				if r.Match(line) {
-					t.Errorf("File: %s line contains pattern [%s] match with [%s] at line %d", path, pattern, string(line), x+1)
+					tb.Errorf("File: %s line contains pattern [%s] match with [%s] at line %d", path, pattern, string(line), x+1)
 				}
 			}
 		}
@@ -158,32 +158,32 @@ func ForceFileStandard(t *testing.T, pattern string) error {
 // SetupCurrencyPairsForExchangeAsset enables an asset for an exchange
 // and adds the currency pair(s) to the available and enabled list of existing pairs
 // if it is already enabled or part of the pairs, no error is raised
-func SetupCurrencyPairsForExchangeAsset(t *testing.T, exch exchange.IBotExchange, a asset.Item, cp ...currency.Pair) {
-	t.Helper()
+func SetupCurrencyPairsForExchangeAsset(tb testing.TB, exch exchange.IBotExchange, a asset.Item, cp ...currency.Pair) {
+	tb.Helper()
 	if len(cp) == 0 {
 		return
 	}
 	b := exch.GetBase()
 
 	err := b.CurrencyPairs.SetAssetEnabled(a, true)
-	require.NoError(t, err, "SetAssetEnabled must not error")
+	require.NoError(tb, err, "SetAssetEnabled must not error")
 
 	availPairs, err := b.CurrencyPairs.GetPairs(a, false)
-	require.NoError(t, err, "GetPairs must not error")
+	require.NoError(tb, err, "GetPairs must not error")
 
 	apLen := len(availPairs)
 	enabledPairs, err := b.CurrencyPairs.GetPairs(a, true)
-	require.NoError(t, err, "GetPairs must not error")
+	require.NoError(tb, err, "GetPairs must not error")
 
 	epLen := len(enabledPairs)
 	availPairs = availPairs.Add(cp...)
 	enabledPairs = enabledPairs.Add(cp...)
 	if len(availPairs) != apLen {
 		err = b.CurrencyPairs.StorePairs(a, availPairs, false)
-		require.NoError(t, err, "StorePairs must not error")
+		require.NoError(tb, err, "StorePairs must not error")
 	}
 	if len(enabledPairs) != epLen {
 		err = b.CurrencyPairs.StorePairs(a, enabledPairs, true)
-		require.NoError(t, err, "StorePairs must not error")
+		require.NoError(tb, err, "StorePairs must not error")
 	}
 }

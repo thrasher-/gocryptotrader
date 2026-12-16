@@ -12,6 +12,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/order"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
@@ -276,9 +277,7 @@ func TestCryptoWithdrawal(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked withdrawal is not sent live, to avoid withdrawing funds")
-		}
+		testexch.RequireReplay(t, e, "The mocked withdrawal is not sent live, to avoid withdrawing funds")
 		resp, err := e.CryptoWithdrawal(t.Context(), &CryptoWithdrawalRequest{
 			Currency:                        currency.BTC,
 			Amount:                          0.002,
@@ -323,9 +322,7 @@ func TestRippleIOUWithdrawal(t *testing.T) {
 	}
 	t.Run("mocked", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests || e.HTTPRecording {
-			t.Skip("The mocked withdrawal is not sent live, to avoid withdrawing funds")
-		}
+		testexch.RequireReplay(t, e, "The mocked withdrawal is not sent live, to avoid withdrawing funds")
 		resp, err := e.RippleIOUWithdrawal(t.Context(), &RippleIOUWithdrawalRequest{Currency: currency.USD, Amount: 123, Address: "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B"})
 		require.NoError(t, err, "RippleIOUWithdrawal must not error")
 		assert.Equal(t, &CryptoWithdrawalResponse{ID: 2}, resp, "RippleIOUWithdrawal should return the withdrawal")

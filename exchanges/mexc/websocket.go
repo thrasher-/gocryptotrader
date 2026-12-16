@@ -113,9 +113,15 @@ func (e *Exchange) wsDial(ctx context.Context, conn websocket.Connection, privat
 	return nil
 }
 
-// listenKeyKeepAliveInterval renews the user data stream well within its 60-minute expiry. A variable
-// rather than a constant so tests can shorten it.
-var listenKeyKeepAliveInterval = 30 * time.Minute
+// Variables rather than constants so tests can shorten them
+var (
+	// listenKeyKeepAliveInterval renews the user data stream well within its 60-minute expiry
+	listenKeyKeepAliveInterval = 30 * time.Minute
+	// listenKeyValidity is how long a listen key lasts after it is created or renewed
+	listenKeyValidity = time.Hour
+	// listenKeyRetryDelay is the wait before a failed renewal is first tried again
+	listenKeyRetryDelay = time.Minute
+)
 
 // listenKeyCloseTimeout bounds the request that releases a listen key once its renewer stops
 const listenKeyCloseTimeout = 5 * time.Second
@@ -129,38 +135,51 @@ const listenKeyCloseTimeout = 5 * time.Second
 // the key, since the venue caps the listen keys an account may hold and every reconnect mints a new
 // one. The renewer stops when the manager shuts down or its context is cancelled; a connection lost on
 // its own is only noticed at the next renewal tick, so its key is released up to one interval later.
+// A failed renewal is tried again, after longer waits, while the key remains valid; once no attempt fits
+// before it expires, the websocket reconnects, which mints a new key.
 func (e *Exchange) keepListenKeyAlive(ctx context.Context, conn websocket.Connection, listenKey string) {
 	e.Websocket.Wg.Add(1)
 	defer e.Websocket.Wg.Done()
-	defer e.releaseListenKey(ctx, listenKey)
-	renew := time.NewTicker(listenKeyKeepAliveInterval)
-	defer renew.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-e.Websocket.ShutdownC:
-			return
-		case <-renew.C:
-			// The manager can close one connection without closing ShutdownC: it rolls back the
-			// connections already made when a later one fails. Stop renewing a key whose socket is gone,
-			// so a rolled-back connection does not go on burning one of the account's listen keys.
-			if c, ok := conn.(interface{ IsConnected() bool }); ok && !c.IsConnected() {
-				return
-			}
-			if err := e.ExtendListenKey(ctx, listenKey); err != nil {
-				_ = e.Websocket.DataHandler.Send(ctx, err)
-			}
-		}
+	if err := websocket.KeepListenKeyAlive(ctx, &websocket.ListenKeyConfig{
+		Key:        listenKey,
+		Interval:   listenKeyKeepAliveInterval,
+		Validity:   listenKeyValidity,
+		RetryDelay: listenKeyRetryDelay,
+		Shutdown:   e.Websocket.ShutdownC,
+		// The manager can close one connection without closing ShutdownC: it rolls back the
+		// connections already made when a later one fails. Stop renewing a key whose socket is gone,
+		// so a rolled-back connection does not go on burning one of the account's listen keys.
+		IsAlive: func() bool {
+			c, ok := conn.(interface{ IsConnected() bool })
+			return !ok || c.IsConnected()
+		},
+		Extend: e.ExtendListenKey,
+		OnExtendError: func(err error, _ time.Duration) {
+			_ = e.Websocket.DataHandler.Send(ctx, err)
+		},
+		OnExpired: func(err error) {
+			log.Warnf(log.WebsocketMgr, "%s websocket: reconnecting for a new listen key: %v", e.Name, err)
+			// Shutting down waits for this renewer, so it runs apart from it
+			go func() {
+				if err := e.Websocket.Shutdown(); err != nil { // Connection monitor will reconnect
+					log.Errorf(log.WebsocketMgr, "%s websocket: shutting down for a new listen key: %v", e.Name, err)
+				}
+			}()
+		},
+		Close:        e.CloseListenKey,
+		CloseTimeout: listenKeyCloseTimeout,
+		OnCloseError: func(err error) {
+			log.Warnf(log.WebsocketMgr, "%s: closing listen key: %v", e.Name, err)
+		},
+	}); err != nil {
+		log.Errorf(log.WebsocketMgr, "%s: keeping the listen key alive: %v", e.Name, err)
 	}
 }
 
 // releaseListenKey closes a connection's listen key. The connection's context is usually done by then,
 // so the request runs on a detached one.
 func (e *Exchange) releaseListenKey(ctx context.Context, listenKey string) {
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listenKeyCloseTimeout)
-	defer cancel()
-	if err := e.CloseListenKey(closeCtx, listenKey); err != nil {
+	if err := websocket.ReleaseListenKey(ctx, listenKeyCloseTimeout, listenKey, e.CloseListenKey); err != nil {
 		log.Warnf(log.WebsocketMgr, "%s: closing listen key: %v", e.Name, err)
 	}
 }

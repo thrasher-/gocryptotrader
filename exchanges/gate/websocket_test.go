@@ -33,6 +33,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
 	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
+	"github.com/thrasher-corp/gocryptotrader/internal/testing/livetest"
 	testsubs "github.com/thrasher-corp/gocryptotrader/internal/testing/subscriptions"
 	testutils "github.com/thrasher-corp/gocryptotrader/internal/testing/utils"
 	"github.com/thrasher-corp/gocryptotrader/types"
@@ -1320,7 +1321,7 @@ func TestHandleSubscription(t *testing.T) {
 		t.Parallel()
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
-		err := ex.handleSubscription(t.Context(), &replyConnection{reply: []byte(`{`)}, subscribeEvent, subscription.List{{Channel: subscription.OrderbookChannel}}, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
+		err := ex.handleSubscription(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`{`)}, subscribeEvent, subscription.List{{Channel: subscription.OrderbookChannel}}, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
 			return []*WebsocketChannelRequest{{}}, nil
 		})
 		assert.Error(t, err, "handleSubscription should reject a malformed reply")
@@ -1331,7 +1332,7 @@ func TestHandleSubscription(t *testing.T) {
 		ex := new(Exchange)
 		require.NoError(t, testexch.Setup(ex), "Setup must not error")
 		reply := []byte(`{"time":1726121320,"id":1,"channel":"spot.order_book_update","event":"subscribe","error":{"code":2,"message":"invalid argument"},"result":{"status":"fail"}}`)
-		err := ex.handleSubscription(t.Context(), &replyConnection{reply: reply}, subscribeEvent, subscription.List{{Channel: subscription.OrderbookChannel}}, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
+		err := ex.handleSubscription(t.Context(), &testexch.FakeWebsocketConnection{Response: reply}, subscribeEvent, subscription.List{{Channel: subscription.OrderbookChannel}}, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
 			return []*WebsocketChannelRequest{{Event: subscribeEvent, Channel: spotOrderbookUpdateChannel}}, nil
 		})
 		assert.ErrorContains(t, err, "error while subscribe to channel spot.order_book_update error code: 2 message: invalid argument", "handleSubscription should return Gate's refusal")
@@ -1348,7 +1349,7 @@ func TestHandleSubscription(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	err = e.handleSubscription(t.Context(), &replyConnection{reply: []byte(`null`)}, subscribeEvent, subs, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
+	err = e.handleSubscription(t.Context(), &testexch.FakeWebsocketConnection{Response: []byte(`null`)}, subscribeEvent, subs, func(context.Context, string, subscription.List) ([]*WebsocketChannelRequest, error) {
 		return []*WebsocketChannelRequest{{}}, nil
 	})
 	assert.ErrorIs(t, err, common.ErrNoResponse, "handleSubscription should reject a null reply")
@@ -1360,7 +1361,7 @@ func TestManageSubs(t *testing.T) {
 	t.Run("null reply", func(t *testing.T) {
 		t.Parallel()
 		subs := subscription.List{{Channel: subscription.TickerChannel, Asset: asset.Spot, Pairs: currency.Pairs{getPair(t, asset.Spot)}}}
-		err := e.manageSubs(t.Context(), subscribeEvent, &replyConnection{reply: []byte(`null`)}, subs)
+		err := e.manageSubs(t.Context(), subscribeEvent, &testexch.FakeWebsocketConnection{Response: []byte(`null`)}, subs)
 		assert.ErrorIs(t, err, common.ErrNoResponse, "manageSubs should reject a null reply")
 	})
 }
@@ -1467,9 +1468,7 @@ func TestSendWebsocketRequest(t *testing.T) {
 
 	t.Run("failed request", func(t *testing.T) {
 		t.Parallel()
-		if !mockTests {
-			t.Skip("the refused order is only recorded for mock tests")
-		}
+		livetest.RequireMock(t, "the refused order is only recorded for mock tests")
 		ex := newWsAPITestExchange(t, asset.Spot)
 		params := &CreateOrderRequest{Text: "t-rejected", CurrencyPair: BTCUSDT, Type: "limit", Account: asset.Spot, Side: "buy", Amount: 1, Price: 1}
 		err := ex.SendWebsocketRequest(t.Context(), spotPlaceOrderEPL, "spot.order_place", asset.Spot, params, new(*WebsocketOrderResponse), 2)
@@ -1734,9 +1733,7 @@ func newLiveWebsocketConnection(t *testing.T, a asset.Item) (*Exchange, websocke
 // and, when subscribe is set, subscribes it again with subscribe
 func liveSubscriptionCase(t *testing.T, a asset.Item, unsubscribe, subscribe func(*Exchange, context.Context, websocket.Connection, subscription.List) error) {
 	t.Helper()
-	if mockTests {
-		t.Skip("the mock build serves no Gate websocket")
-	}
+	livetest.RequireLive(t, "the mock build serves no Gate websocket")
 	ex, conn := newLiveWebsocketConnection(t, a)
 	subs := ex.Websocket.GetSubscriptions()
 	require.NotEmptyf(t, subs, "Connect must subscribe the %s connection", a)
