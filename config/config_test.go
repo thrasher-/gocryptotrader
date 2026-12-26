@@ -1681,6 +1681,9 @@ func TestConfigFixturesUseLatestVersion(t *testing.T) {
 // that changes settings it should leave alone fails here
 func TestConfigFixturesRoundTrip(t *testing.T) {
 	t.Parallel()
+	// Each round trip holds several full configs. Bound their overlap on machines with many CPUs.
+	slots := make(chan struct{}, 8)
+	release := func() { <-slots }
 	latest, err := versions.Manager.Latest()
 	require.NoError(t, err, "Latest must not error")
 	for _, path := range []string{TestFile, filepath.Join("..", "config_example.json")} {
@@ -1689,6 +1692,8 @@ func TestConfigFixturesRoundTrip(t *testing.T) {
 		for version := range latest {
 			t.Run(filepath.Base(path)+"/"+strconv.Itoa(int(version)), func(t *testing.T) {
 				t.Parallel()
+				slots <- struct{}{}
+				defer release()
 				saved, err := versions.Manager.Deploy(t.Context(), bytes.Clone(fixture), version)
 				require.NoErrorf(t, err, "Deploy must downgrade the config to version %d", version)
 				requireSavedVersion(t, saved, version)
@@ -1742,6 +1747,8 @@ func TestConfigFixturesRoundTrip(t *testing.T) {
 				}
 				t.Run(filepath.Base(path)+"/custom endpoints on "+custom.hosts+" hosts loaded from version "+strconv.Itoa(int(floor)), func(t *testing.T) {
 					t.Parallel()
+					slots <- struct{}{}
+					defer release()
 					saved, err := versions.Manager.Deploy(t.Context(), bytes.Clone(customised), floor)
 					require.NoErrorf(t, err, "Deploy must save the config at version %d", floor)
 					requireSavedVersion(t, saved, floor)

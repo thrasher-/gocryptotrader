@@ -822,17 +822,23 @@ func TestCheckAlignment(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
+				nan := math.Float64frombits(tc.bits)
 				for _, exch := range []string{"Bitfinex", "Binance"} {
 					for opts := range 1 << 6 {
 						fundingRate, priceDuplication, idAligned, checksumString, ascending, withIDs := opts&1 != 0, opts&2 != 0, opts&4 != 0, opts&8 != 0, opts&16 != 0, opts&32 != 0
 						for _, levels := range []int{1, 2, 30} {
+							side := newSide(levels, ascending, withIDs)
 							for _, nanCount := range []int{1, 2} {
+								prices := make([]float64, nanCount)
 								for first := range levels - nanCount + 1 {
-									side := newSide(levels, ascending, withIDs)
-									for i := first; i < first+nanCount; i++ {
-										side[i].Price = math.Float64frombits(tc.bits)
+									for i := range prices {
+										prices[i] = side[first+i].Price
+										side[first+i].Price = nan
 									}
 									err := checkAlignment(side, fundingRate, priceDuplication, idAligned, checksumString, ascending, exch)
+									for i, price := range prices {
+										side[first+i].Price = price
+									}
 									assert.ErrorIsf(t, err, errPriceNaN, "checkAlignment should refuse %d NaN prices from index %d of %d on %s with options %06b", nanCount, first, levels, exch, opts)
 								}
 							}
