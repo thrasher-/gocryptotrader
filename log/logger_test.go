@@ -1086,12 +1086,28 @@ func TestBenchmarkLoggerWorkloads(t *testing.T) {
 		sl, cleanup := benchmarkLoggerState(true, Levels{}, nil, &output)
 		defer cleanup()
 
+		assert.False(t, DebugEnabled(nil), "DebugEnabled should be false for a nil sublogger")
+		assert.False(t, DebugEnabled(sl), "DebugEnabled should be false when debug level and custom hook are inactive")
 		Infof(sl, "formatted %s", "message")
 		Debugf(sl, "formatted %s", "message")
 		Warnf(sl, "formatted %s", "message")
 		Errorf(sl, "formatted %s", "message")
 		drainBenchmarkLoggerJobs()
 		assert.Empty(t, output.String(), "level-disabled formatted logging should not write output")
+	})
+
+	t.Run("DebugEnabledStates", func(t *testing.T) {
+		sl, cleanup := benchmarkLoggerState(true, Levels{Debug: true}, nil, io.Discard)
+		assert.True(t, DebugEnabled(sl), "DebugEnabled should be true when debug level is enabled")
+		cleanup()
+
+		sl, cleanup = benchmarkLoggerState(false, Levels{Debug: true}, nil, io.Discard)
+		assert.False(t, DebugEnabled(sl), "DebugEnabled should be false when global logging is disabled")
+		cleanup()
+
+		sl, cleanup = benchmarkLoggerState(true, Levels{}, func(_, _ string, _ ...any) bool { return true }, io.Discard)
+		assert.True(t, DebugEnabled(sl), "DebugEnabled should be true when customLogHook is set")
+		cleanup()
 	})
 
 	t.Run("CustomHookBypass", func(t *testing.T) {

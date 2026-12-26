@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thrasher-corp/gocryptotrader/config"
 	"github.com/thrasher-corp/gocryptotrader/currency"
-	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/exchange/accounts"
 	"github.com/thrasher-corp/gocryptotrader/exchange/stream"
 	"github.com/thrasher-corp/gocryptotrader/exchange/websocket"
@@ -36,8 +35,6 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	testutils "github.com/thrasher-corp/gocryptotrader/internal/testing/utils"
 )
-
-var errCopyingExchangeConfig = errors.New("error copying exchange config")
 
 // testConfig is shared by every Setup call, so its result must not be modified
 var testConfig = sync.OnceValues(loadTestConfig)
@@ -54,24 +51,94 @@ func loadTestConfig() (*config.Config, error) {
 	return cfg, nil
 }
 
-func copyExchangeConfig(src *config.Exchange) (*config.Exchange, error) {
-	// Currencies and pairs are cloned because a JSON round trip re-parses them from strings, which can change them
-	rest := *src
-	rest.BaseCurrencies, rest.CurrencyPairs = nil, nil
-	data, err := json.Marshal(&rest)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errCopyingExchangeConfig, err)
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneParamValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = cloneParamValue(val)
+		}
+		return out
+	case []any:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = cloneParamValue(val)
+		}
+		return out
+	case []string:
+		return slices.Clone(x)
+	default:
+		return v
+	}
+}
+
+func cloneSubscriptions(src subscription.List) subscription.List {
+	if src == nil {
+		return nil
+	}
+	out := make(subscription.List, len(src))
+	for i, s := range src {
+		if s == nil {
+			continue
+		}
+		c := s.Clone()
+		if len(c.Params) > 0 {
+			for k, v := range c.Params {
+				c.Params[k] = cloneParamValue(v)
+			}
+		}
+		out[i] = c
+	}
+	return out
+}
+
+func copyExchangeConfig(src *config.Exchange) *config.Exchange {
+	if src == nil {
+		return nil
 	}
 	c := new(config.Exchange)
-	if err := json.Unmarshal(data, c); err != nil {
-		return nil, fmt.Errorf("%w: %w", errCopyingExchangeConfig, err)
-	}
+	*c = *src
 	c.BaseCurrencies = slices.Clone(src.BaseCurrencies)
 	if src.CurrencyPairs != nil {
 		c.CurrencyPairs = new(currency.PairsManager)
 		c.CurrencyPairs.Load(src.CurrencyPairs)
 	}
-	return c, nil
+	c.API.CredentialsValidator = clonePtr(src.API.CredentialsValidator)
+	c.API.OldEndPoints = clonePtr(src.API.OldEndPoints)
+	c.API.Endpoints = maps.Clone(src.API.Endpoints)
+	if src.Features != nil {
+		f := *src.Features
+		f.Subscriptions = cloneSubscriptions(src.Features.Subscriptions)
+		c.Features = &f
+	}
+	c.BankAccounts = slices.Clone(src.BankAccounts)
+	c.AuthenticatedAPISupport = clonePtr(src.AuthenticatedAPISupport)
+	c.AuthenticatedWebsocketAPISupport = clonePtr(src.AuthenticatedWebsocketAPISupport)
+	c.APIKey = clonePtr(src.APIKey)
+	c.APISecret = clonePtr(src.APISecret)
+	c.APIAuthPEMKeySupport = clonePtr(src.APIAuthPEMKeySupport)
+	c.APIAuthPEMKey = clonePtr(src.APIAuthPEMKey)
+	c.APIURL = clonePtr(src.APIURL)
+	c.APIURLSecondary = clonePtr(src.APIURLSecondary)
+	c.ClientID = clonePtr(src.ClientID)
+	c.SupportsAutoPairUpdates = clonePtr(src.SupportsAutoPairUpdates)
+	c.Websocket = clonePtr(src.Websocket)
+	c.WebsocketURL = clonePtr(src.WebsocketURL)
+	return c
 }
 
 // Setup takes an empty exchange instance, sets it up with its own copy of its testdata/configtest.json config and
@@ -91,22 +158,23 @@ func SetupWithConfig(e exchange.IBotExchange, configure func(*config.Exchange)) 
 	if err != nil {
 		return err
 	}
+	b := e.GetBase()
+	if b != nil {
+		// Assigned before SetDefaults so exchanges do not allocate and discard a full-sized websocket manager and
+		// orderbook update managers bind to this test manager's Orderbook
+		b.Websocket = sharedtestvalues.NewTestWebsocket()
+	}
 	e.SetDefaults()
 	eName := e.GetName()
 	shared, err := cfg.GetExchangeConfig(eName)
 	if err != nil {
 		return fmt.Errorf("GetExchangeConfig(%q) error: %w", eName, err)
 	}
-	exchConf, err := copyExchangeConfig(shared)
-	if err != nil {
-		return fmt.Errorf("%s %w", eName, err)
-	}
+	exchConf := copyExchangeConfig(shared)
 	if configure != nil {
 		configure(exchConf)
 	}
 
-	b := e.GetBase()
-	b.Websocket = sharedtestvalues.NewTestWebsocket()
 	// Assigned before Setup so SetupDefaults does not register the exchange in the global accounts store, which never
 	// releases it
 	b.Accounts = accounts.MustNewAccounts(b)

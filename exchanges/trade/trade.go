@@ -104,7 +104,6 @@ func AddTradesToBuffer(data ...Data) error {
 		if data[i].Side == order.Ask {
 			data[i].Side = order.Sell
 		}
-		data[i].ID = uuid.NewV4()
 		validDatas = append(validDatas, data[i])
 	}
 	processor.mutex.Lock()
@@ -130,14 +129,14 @@ func (p *Processor) Run(wg *sync.WaitGroup) {
 	for {
 		<-ticker.C
 		p.mutex.Lock()
-		bufferCopy := slices.Clone(p.buffer)
+		buffer := p.buffer
 		p.buffer = nil
 		p.mutex.Unlock()
-		if len(bufferCopy) == 0 {
+		if len(buffer) == 0 {
 			ticker.Stop()
 			return
 		}
-		err := SaveTradesToDatabase(bufferCopy...)
+		err := SaveTradesToDatabase(buffer...)
 		if err != nil {
 			log.Errorln(log.Trade, err)
 		}

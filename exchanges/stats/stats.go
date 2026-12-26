@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
@@ -21,20 +22,11 @@ func Add(exchange string, p currency.Pair, a asset.Item, price, volume float64) 
 	}
 
 	if p.Base.Equal(currency.XBT) {
-		newPair, err := currency.NewPairFromStrings(currency.BTC.String(),
-			p.Quote.String())
-		if err != nil {
-			return err
-		}
-		Append(exchange, newPair, a, price, volume)
+		Append(exchange, currency.NewPair(currency.BTC, p.Quote), a, price, volume)
 	}
 
 	if p.Quote.Equal(currency.USDT) {
-		newPair, err := currency.NewPairFromStrings(p.Base.String(), currency.USD.String())
-		if err != nil {
-			return err
-		}
-		Append(exchange, newPair, a, price, volume)
+		Append(exchange, currency.NewPair(p.Base, currency.USD), a, price, volume)
 	}
 
 	Append(exchange, p, a, price, volume)
@@ -49,25 +41,41 @@ func Append(exchange string, p currency.Pair, a asset.Item, price, volume float6
 	if alreadyExistsRequiresLock(exchange, p, a, price, volume) {
 		return
 	}
-	i := Item{
+	idx := len(items)
+	items = append(items, Item{
 		Exchange:  exchange,
 		Pair:      p,
 		AssetType: a,
 		Price:     price,
 		Volume:    volume,
+	})
+	if itemIndex == nil {
+		itemIndex = make(map[key.ExchangeAssetPair]int)
 	}
+	itemIndex[key.NewExchangeAssetPair(exchange, a, p)] = idx
+}
 
-	items = append(items, i)
+func syncItemIndexLocked() {
+	if len(itemIndex) == len(items) && (len(items) == 0 || itemIndex != nil) {
+		return
+	}
+	itemIndex = make(map[key.ExchangeAssetPair]int, len(items))
+	for i := range items {
+		itemIndex[key.NewExchangeAssetPair(items[i].Exchange, items[i].AssetType, items[i].Pair)] = i
+	}
 }
 
 // alreadyExistsRequiresLock checks to see if Item info already exists
 // requires a locking beforehand because of globals
 func alreadyExistsRequiresLock(exchange string, p currency.Pair, assetType asset.Item, price, volume float64) bool {
-	for i := range items {
-		if items[i].Exchange == exchange &&
-			items[i].Pair.EqualIncludeReciprocal(p) &&
-			items[i].AssetType == assetType {
-			items[i].Price, items[i].Volume = price, volume
+	syncItemIndexLocked()
+	if idx, ok := itemIndex[key.NewExchangeAssetPair(exchange, assetType, p)]; ok {
+		items[idx].Price, items[idx].Volume = price, volume
+		return true
+	}
+	if !p.Base.Equal(p.Quote) {
+		if idx, ok := itemIndex[key.ExchangeAssetPair{Exchange: exchange, Base: p.Quote.Item, Quote: p.Base.Item, Asset: assetType}]; ok {
+			items[idx].Price, items[idx].Volume = price, volume
 			return true
 		}
 	}

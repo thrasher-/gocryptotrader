@@ -116,8 +116,8 @@
     "bytes": 184753
   },
   "config.BenchmarkUpdateConfig": {
-    "allocs": 1986,
-    "bytes": 4476863,
+    "allocs": 1705,
+    "bytes": 2822626,
     "allocs_tolerance": 0.02,
     "reason": "the median moves by tens of allocations between runs: 14 BENCH_FLAGS runs on 21 December 2026, with LBank's contracts, Bitstamp's perpetual contracts and Crypto.com in testdata/configtest.json, gave medians from 1981 to 2014 and single samples from 1950 to 2045. 2% is about 40 allocations above the budget, which covers the highest median"
   },
@@ -210,8 +210,8 @@
     "bytes": 351652
   },
   "dispatch.BenchmarkRelayer": {
-    "allocs": 1,
-    "bytes": 32
+    "allocs": 0,
+    "bytes": 0
   },
   "dispatch.BenchmarkSubscribe": {
     "allocs": 0,
@@ -234,8 +234,8 @@
     "bytes": 1008
   },
   "exchange/websocket.BenchmarkParseBinaryResponse/gzip": {
-    "allocs": 5,
-    "bytes": 3008
+    "allocs": 1,
+    "bytes": 1281
   },
   "exchange/websocket/orderbookmanager.BenchmarkApplyPendingUpdates/1": {
     "allocs": 0,
@@ -278,8 +278,8 @@
     "bytes": 192
   },
   "exchanges/binance.BenchmarkWsHandleData/Depth": {
-    "allocs": 8,
-    "bytes": 400
+    "allocs": 4,
+    "bytes": 320
   },
   "exchanges/binance.BenchmarkWsHandleData/ExecutionReport": {
     "allocs": 7,
@@ -324,6 +324,54 @@
   "exchanges/gate.BenchmarkTimeInForceFromString": {
     "allocs": 0,
     "bytes": 0
+  },
+  "exchanges/gate.BenchmarkWsHandleData/FuturesCandlestick": {
+    "allocs": 6,
+    "bytes": 440
+  },
+  "exchanges/gate.BenchmarkWsHandleData/FuturesOrder": {
+    "allocs": 8,
+    "bytes": 944
+  },
+  "exchanges/gate.BenchmarkWsHandleData/FuturesOrderbookSnapshot": {
+    "allocs": 4,
+    "bytes": 3952
+  },
+  "exchanges/gate.BenchmarkWsHandleData/FuturesTicker": {
+    "allocs": 5,
+    "bytes": 736
+  },
+  "exchanges/gate.BenchmarkWsHandleData/FuturesTrade": {
+    "allocs": 5,
+    "bytes": 320
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotBookTicker": {
+    "allocs": 4,
+    "bytes": 512
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotCandlestick": {
+    "allocs": 4,
+    "bytes": 392
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotOBUSnapshot": {
+    "allocs": 4,
+    "bytes": 8545
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotOBUUpdate": {
+    "allocs": 3,
+    "bytes": 432
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotOrder": {
+    "allocs": 7,
+    "bytes": 968
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotTicker": {
+    "allocs": 4,
+    "bytes": 712
+  },
+  "exchanges/gate.BenchmarkWsHandleData/SpotTrade": {
+    "allocs": 4,
+    "bytes": 296
   },
   "exchanges/htx.BenchmarkWebsocketSubscriptionKeyLookup/subscriptions=16/indexed=false": {
     "allocs": 0,
@@ -382,24 +430,24 @@
     "bytes": 0
   },
   "exchanges/order.BenchmarkStringToOrderSide": {
-    "allocs": 1,
-    "bytes": 8
+    "allocs": 0,
+    "bytes": 0
   },
   "exchanges/order.BenchmarkStringToOrderStatus": {
-    "allocs": 1,
-    "bytes": 24
+    "allocs": 0,
+    "bytes": 0
   },
   "exchanges/order.BenchmarkStringToOrderType": {
-    "allocs": 1,
-    "bytes": 8
+    "allocs": 0,
+    "bytes": 0
   },
   "exchanges/order.BenchmarkStringToTimeInForce": {
-    "allocs": 13,
-    "bytes": 272
+    "allocs": 4,
+    "bytes": 120
   },
   "exchanges/orderbook.BenchmarkDeleteByID": {
-    "allocs": 1,
-    "bytes": 480
+    "allocs": 0,
+    "bytes": 0
   },
   "exchanges/orderbook.BenchmarkLevelsCalculateExecution": {
     "allocs": 32,
@@ -663,21 +711,19 @@
   },
   "exchanges/sharedtestvalues.BenchmarkNewTestWebsocket": {
     "allocs": 15,
-    "bytes": 13552
+    "bytes": 13584
   },
   "exchanges/ticker.BenchmarkProcessBatch": {
-    "allocs": 53,
-    "bytes": 17632
+    "allocs": 1,
+    "bytes": 14336
   },
   "exchanges/ticker.BenchmarkProcessTicker": {
     "allocs": 0,
     "bytes": 0
   },
   "internal/testing/exchange.BenchmarkSetup": {
-    "allocs": 309,
-    "bytes": 459861,
-    "allocs_tolerance": 0.01,
-    "reason": "the median moves by an allocation between runs: 30 BENCH_FLAGS runs on 2 December 2026 gave medians of 309 allocs/op in 23 and 310 in 7, with single samples from 308 to 311. 1% is three allocations above the budget, which covers that range"
+    "allocs": 244,
+    "bytes": 332323
   },
   "log.BenchmarkCustomLogHookBypass/Infof": {
     "allocs": 4,
@@ -692,20 +738,20 @@
     "bytes": 112
   },
   "log.BenchmarkFormattedDisabled/Debugf": {
-    "allocs": 2,
-    "bytes": 64
+    "allocs": 1,
+    "bytes": 16
   },
   "log.BenchmarkFormattedDisabled/Errorf": {
-    "allocs": 2,
-    "bytes": 64
+    "allocs": 1,
+    "bytes": 16
   },
   "log.BenchmarkFormattedDisabled/Infof": {
-    "allocs": 2,
-    "bytes": 64
+    "allocs": 1,
+    "bytes": 16
   },
   "log.BenchmarkFormattedDisabled/Warnf": {
-    "allocs": 2,
-    "bytes": 64
+    "allocs": 1,
+    "bytes": 16
   },
   "log.BenchmarkInfoDisabled": {
     "allocs": 1,
@@ -728,8 +774,8 @@
     "bytes": 32
   },
   "types.BenchmarkNumberUnmarshalJSON": {
-    "allocs": 1,
-    "bytes": 16
+    "allocs": 0,
+    "bytes": 0
   },
   "types.BenchmarkPreciseNumberDecimal": {
     "allocs": 2,

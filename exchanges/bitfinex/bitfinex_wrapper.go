@@ -166,7 +166,9 @@ func (e *Exchange) SetDefaults() {
 	if err != nil {
 		log.Errorln(log.ExchangeSys, err)
 	}
-	e.Websocket = websocket.NewManager()
+	if e.Websocket == nil {
+		e.Websocket = websocket.NewManager()
+	}
 	e.WebsocketResponseMaxLimit = exchange.DefaultWebsocketResponseMaxLimit
 	e.WebsocketResponseCheckTimeout = exchange.DefaultWebsocketResponseCheckTimeout
 }

@@ -128,4 +128,25 @@ func TestOBManagerProcessOrderbookUpdateHTTPMocked(t *testing.T) {
 	id, err := e.Websocket.Orderbook.LastUpdateID(currency.NewBTCUSDT(), asset.Spot)
 	require.NoError(t, err, "LastUpdateID must not error")
 	assert.Equal(t, int64(27596272449), id, "LastUpdateID should be updated to orderbook.Update.UpdateID")
+
+	t.Run("default update manager targets testexch websocket orderbook", func(t *testing.T) {
+		t.Parallel()
+		bound := new(Exchange)
+		require.NoError(t, testexch.Setup(bound), "Setup must not error")
+		bound.Name = t.Name()
+		require.NoError(t, testexch.MockHTTPInstance(bound), "MockHTTPInstance must not error")
+		require.NoError(t, storeTestPairs(bound), "storeTestPairs must not error")
+		require.NoError(t, bound.Websocket.AddSubscriptions(nil, &subscription.Subscription{Channel: subscription.OrderbookChannel, Interval: kline.TwentyMilliseconds}), "AddSubscriptions must not error")
+		require.NoError(t, bound.wsOBUpdateMgr.ProcessOrderbookUpdate(t.Context(), 27596272446, &orderbook.Update{
+			UpdateID:   27596272447,
+			Pair:       currency.NewBTCUSDT(),
+			Asset:      asset.Spot,
+			AllowEmpty: true,
+			UpdateTime: time.Now(),
+		}), "ProcessOrderbookUpdate must not error")
+		require.Eventually(t, func() bool {
+			_, err := bound.Websocket.Orderbook.LastUpdateID(currency.NewBTCUSDT(), asset.Spot)
+			return err == nil
+		}, time.Second*10, time.Millisecond*50, "default wsOBUpdateMgr must update the exchange's active Websocket.Orderbook")
+	})
 }

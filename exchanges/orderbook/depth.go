@@ -45,6 +45,8 @@ type Depth struct {
 
 	// validationError defines current book state and why it was invalidated.
 	validationError error
+	// validated tracks whether the stored book has passed full alignment validation since its last snapshot or option change.
+	validated bool
 
 	m sync.RWMutex
 }
@@ -137,6 +139,7 @@ func (d *Depth) loadUnlessStreamed(incoming *Book) (bool, error) {
 	d.bidLevels.load(incoming.Bids)
 	d.askLevels.load(incoming.Asks)
 	d.validationError = nil
+	d.validated = false
 	d.Alert()
 	return true, nil
 }
@@ -156,6 +159,7 @@ func (d *Depth) invalidate(withReason error) error {
 	d.bidLevels.load(nil)
 	d.askLevels.load(nil)
 	d.validationError = fmt.Errorf("%s %s %s Reason: [%w]", d.exchange, d.pair, d.asset, common.AppendError(ErrOrderbookInvalid, withReason))
+	d.validated = false
 	d.Alert()
 	return d.validationError
 }
@@ -195,6 +199,7 @@ func (d *Depth) AssignOptions(b *Book) {
 		maxDepth:               b.MaxDepth,
 		checksumStringRequired: b.ChecksumStringRequired,
 	}
+	d.validated = false
 	d.m.Unlock()
 }
 

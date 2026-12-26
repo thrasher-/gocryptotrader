@@ -5,12 +5,14 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +29,16 @@ import (
 // defaultHandshakeTimeout bounds the websocket handshake when the dialer does not set its own HandshakeTimeout, matching
 // gorilla's DefaultDialer. gorilla only bounds the handshake by a context deadline and connectors commonly dial without
 // one, so a server that accepts the connection but never answers the upgrade would otherwise block Dial indefinitely
-const defaultHandshakeTimeout = 45 * time.Second
+const (
+	defaultHandshakeTimeout = 45 * time.Second
+	// maxPooledReadBuf caps the per-connection frame read buffer retained between frames so an occasional
+	// large snapshot does not permanently pin megabytes of heap memory.
+	maxPooledReadBuf = 256 << 10
+	// maxGzipISIZEHint bounds pre-allocation from a gzip trailer ISIZE to guard against spoofed headers.
+	maxGzipISIZEHint = 4 << 20
+)
+
+var wsWriteBufferPool = &sync.Pool{}
 
 var (
 	// errConnectionFault is a connection fault error which alerts the system that a connection cycle needs to take place.
@@ -148,6 +159,8 @@ type connection struct {
 	ResponseMaxLimit     time.Duration
 	Traffic              chan struct{}
 	readMessageErrors    chan error
+	// readBuf is reused by the single reader goroutine across frames in ReadMessage.
+	readBuf bytes.Buffer
 }
 
 // Dial sets proxy URLs and then connects to the websocket.
@@ -167,6 +180,9 @@ func (c *connection) Dial(ctx context.Context, dialer *gws.Dialer, headers http.
 	}
 	if d.HandshakeTimeout == 0 {
 		d.HandshakeTimeout = defaultHandshakeTimeout
+	}
+	if d.WriteBufferPool == nil {
+		d.WriteBufferPool = wsWriteBufferPool
 	}
 
 	path := common.EncodeURLValues(c.URL, values)
@@ -288,9 +304,19 @@ func (c *connection) IsConnected() bool {
 	return c.connected.Load()
 }
 
-// ReadMessage reads messages, can handle text, gzip and binary
+// ReadMessage reads messages, can handle text, gzip and binary.
+// The returned Raw slice for text frames may reuse the connection's read buffer on the next ReadMessage call;
+// Match.IncomingWithData clones frames that cross goroutines.
 func (c *connection) ReadMessage() Response {
-	mType, resp, err := c.Connection.ReadMessage()
+	mType, r, err := c.Connection.NextReader()
+	if err == nil {
+		if c.readBuf.Cap() > maxPooledReadBuf {
+			c.readBuf = bytes.Buffer{}
+		} else {
+			c.readBuf.Reset()
+		}
+		_, err = c.readBuf.ReadFrom(r)
+	}
 	if err != nil {
 		// If any error occurs, a Response{Raw: nil, Type: 0} is returned, causing the
 		// reader routine to exit. This leaves the connection without an active reader,
@@ -313,6 +339,10 @@ func (c *connection) ReadMessage() Response {
 			}
 		}
 		return Response{}
+	}
+	resp := c.readBuf.Bytes()
+	if resp == nil {
+		resp = []byte{} // Non-nil so an empty frame is not mistaken for a closed connection.
 	}
 
 	select {
@@ -360,11 +390,27 @@ func parseBinaryResponse(resp []byte) ([]byte, error) {
 	if err := r.zr.Reset(&r.src); err != nil {
 		return nil, err
 	}
-	msg, err := io.ReadAll(&r.zr)
-	if err != nil {
-		return nil, err
+	// GZIP trailers carry the uncompressed size mod 2^32 in the final 4 bytes; pre-size the slice once when valid.
+	hint := 512
+	if len(resp) >= 18 {
+		if isize := int(binary.LittleEndian.Uint32(resp[len(resp)-4:])); isize > 0 && isize <= maxGzipISIZEHint {
+			hint = isize
+		}
 	}
-	return msg, nil
+	buf := make([]byte, 0, hint+1)
+	for {
+		n, err := r.zr.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return nil, err
+		}
+		if len(buf) == cap(buf) {
+			buf = slices.Grow(buf, max(len(buf), 512))
+		}
+	}
 }
 
 // Shutdown shuts down and closes specific connection.

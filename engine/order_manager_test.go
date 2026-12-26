@@ -404,6 +404,47 @@ func TestStore_modifyOrder(t *testing.T) {
 			"another_fake_order_id", 16., 256.,
 		)
 	}
+
+	t.Run("UpsertWebsocketOrder", func(t *testing.T) {
+		added, isUpdate, err := m.UpsertWebsocketOrder(&order.Detail{
+			Exchange:  testExchange,
+			AssetType: asset.Spot,
+			Pair:      pair,
+			OrderID:   "ws_order_1",
+			Price:     10,
+			Amount:    5,
+			Status:    order.Open,
+		}, false)
+		require.NoError(t, err, "UpsertWebsocketOrder add must not error")
+		assert.False(t, isUpdate, "first UpsertWebsocketOrder should report add")
+		require.NotNil(t, added, "added order must not be nil")
+
+		updated, isUpdate, err := m.UpsertWebsocketOrder(&order.Detail{
+			Exchange:       testExchange,
+			AssetType:      asset.Spot,
+			Pair:           pair,
+			OrderID:        "ws_order_1",
+			ExecutedAmount: 2,
+			Status:         order.PartiallyFilled,
+		}, false)
+		require.NoError(t, err, "UpsertWebsocketOrder update without copy must not error")
+		assert.True(t, isUpdate, "second UpsertWebsocketOrder should report update")
+		assert.Nil(t, updated, "update without wantCopy should not allocate a copy")
+
+		copied, isUpdate, err := m.UpsertWebsocketOrder(&order.Detail{
+			Exchange:       testExchange,
+			AssetType:      asset.Spot,
+			Pair:           pair,
+			OrderID:        "ws_order_1",
+			ExecutedAmount: 5,
+			Status:         order.Filled,
+		}, true)
+		require.NoError(t, err, "UpsertWebsocketOrder update with copy must not error")
+		assert.True(t, isUpdate, "third UpsertWebsocketOrder should report update")
+		require.NotNil(t, copied, "update with wantCopy must return a copy")
+		assert.Equal(t, order.Filled, copied.Status, "copied order should reflect updated status")
+		assert.Equal(t, 5.0, copied.ExecutedAmount, "copied order should reflect updated executed amount")
+	})
 }
 
 func TestOrderManagerCancel(t *testing.T) {

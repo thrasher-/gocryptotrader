@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
@@ -16,6 +17,7 @@ import (
 )
 
 type wsOBResubManager struct {
+	active atomic.Int32
 	lookup map[key.PairAsset]bool
 	m      sync.RWMutex
 }
@@ -26,6 +28,9 @@ func newWSOBResubManager() *wsOBResubManager {
 
 // IsResubscribing checks if a subscription is currently being resubscribed
 func (m *wsOBResubManager) IsResubscribing(pair currency.Pair, a asset.Item) bool {
+	if m.active.Load() == 0 {
+		return false
+	}
 	m.m.RLock()
 	defer m.m.RUnlock()
 	return m.lookup[key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a}]
@@ -45,7 +50,11 @@ func (m *wsOBResubManager) Resubscribe(ctx context.Context, e *Exchange, conn we
 	m.m.Lock()
 	defer m.m.Unlock()
 
-	m.lookup[key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a}] = true
+	k := key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a}
+	if !m.lookup[k] {
+		m.lookup[k] = true
+		m.active.Add(1)
+	}
 
 	go func() { // Has to be called in routine to not impede websocket throughput
 		if err := e.Websocket.ResubscribeToChannel(ctx, conn, sub); err != nil {
@@ -57,11 +66,28 @@ func (m *wsOBResubManager) Resubscribe(ctx context.Context, e *Exchange, conn we
 	return nil
 }
 
-// CompletedResubscribe removes a subscription from the resubscribing map
-func (m *wsOBResubManager) CompletedResubscribe(pair currency.Pair, a asset.Item) {
+func (m *wsOBResubManager) markResubscribing(pair currency.Pair, a asset.Item) {
 	m.m.Lock()
 	defer m.m.Unlock()
-	delete(m.lookup, key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a})
+	k := key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a}
+	if !m.lookup[k] {
+		m.lookup[k] = true
+		m.active.Add(1)
+	}
+}
+
+// CompletedResubscribe removes a subscription from the resubscribing map
+func (m *wsOBResubManager) CompletedResubscribe(pair currency.Pair, a asset.Item) {
+	if m.active.Load() == 0 {
+		return
+	}
+	m.m.Lock()
+	defer m.m.Unlock()
+	k := key.PairAsset{Base: pair.Base.Item, Quote: pair.Quote.Item, Asset: a}
+	if m.lookup[k] {
+		delete(m.lookup, k)
+		m.active.Add(-1)
+	}
 }
 
 type qualifiedChannelKey struct {

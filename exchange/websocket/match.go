@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -42,7 +43,8 @@ func (m *Match) IncomingWithData(signature any, data []byte) bool {
 	if !ok {
 		return false
 	}
-	ch.c <- data
+	// Clone data so callers reading from a reused connection frame buffer do not alias across goroutines.
+	ch.c <- bytes.Clone(data)
 	ch.expected--
 	if ch.expected == 0 {
 		close(ch.c)

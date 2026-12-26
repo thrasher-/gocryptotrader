@@ -249,17 +249,25 @@ func (m *SyncManager) Stop() error {
 }
 
 func (m *SyncManager) get(k key.ExchangeAssetPair) *currencyPairSyncAgent {
-	m.mux.Lock()
-	defer m.mux.Unlock()
+	m.mux.RLock()
+	c := m.currencyPairs[k]
+	m.mux.RUnlock()
 
-	return m.currencyPairs[k]
+	return c
 }
 
 func (m *SyncManager) getTickerBatchRefreshGuard(k key.ExchangeAsset) *tickerBatchRefreshGuard {
+	m.mux.RLock()
+	guard, ok := m.tickerBatchRefreshGuards[k]
+	m.mux.RUnlock()
+	if ok {
+		return guard
+	}
+
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
-	guard, ok := m.tickerBatchRefreshGuards[k]
+	guard, ok = m.tickerBatchRefreshGuards[k]
 	if !ok {
 		guard = new(tickerBatchRefreshGuard)
 		m.tickerBatchRefreshGuards[k] = guard

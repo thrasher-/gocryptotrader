@@ -181,7 +181,9 @@ func (e *Exchange) SetDefaults() {
 	}); err != nil {
 		log.Errorln(log.ExchangeSys, err)
 	}
-	e.Websocket = websocket.NewManager()
+	if e.Websocket == nil {
+		e.Websocket = websocket.NewManager()
+	}
 	e.WebsocketResponseMaxLimit = exchange.DefaultWebsocketResponseMaxLimit
 	e.WebsocketResponseCheckTimeout = exchange.DefaultWebsocketResponseCheckTimeout
 	e.wsOBResubMgr = newWSOBResubManager()
@@ -194,9 +196,9 @@ func (e *Exchange) SetDefaults() {
 	})
 }
 
-// Bootstrap caches futures account user IDs before websocket subscriptions are generated.
+// Bootstrap caches futures and options account user IDs before websocket subscriptions are generated.
 func (e *Exchange) Bootstrap(ctx context.Context) (continueBootstrap bool, err error) {
-	e.prepareFuturesUserIDs(ctx)
+	e.prepareWebsocketUserIDs(ctx)
 	return true, nil
 }
 
@@ -221,7 +223,7 @@ func (e *Exchange) Setup(exch *config.Exchange) error {
 	if err := e.Websocket.Setup(&websocket.ManagerSetup{
 		ExchangeConfig:               exch,
 		Features:                     &e.Features.Supports.WebsocketCapabilities,
-		PreConnect:                   e.prepareFuturesUserIDs,
+		PreConnect:                   e.prepareWebsocketUserIDs,
 		FillsFeed:                    e.Features.Enabled.FillsFeed,
 		TradeFeed:                    e.Features.Enabled.TradeFeed,
 		UseMultiConnectionManagement: true,

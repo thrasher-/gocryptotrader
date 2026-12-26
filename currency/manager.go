@@ -204,6 +204,7 @@ func (p *PairsManager) Store(a asset.Item, ps *PairStore) error {
 	}
 	p.Pairs[a] = ps.clone()
 	p.clearIndex(a)
+	delete(p.enabledIndex, a)
 	return nil
 }
 
@@ -212,6 +213,7 @@ func (p *PairsManager) Delete(a asset.Item) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	delete(p.matcher, a)
+	delete(p.enabledIndex, a)
 	delete(p.Pairs, a)
 }
 
@@ -337,6 +339,7 @@ func (p *PairsManager) StorePairs(a asset.Item, pairs Pairs, enabled bool) error
 			pairStore.AssetEnabled = true
 		}
 		pairStore.Enabled = slices.Clone(pairs)
+		delete(p.enabledIndex, a)
 	} else {
 		pairStore.Available = slices.Clone(pairs)
 		p.clearIndex(a)
@@ -372,6 +375,7 @@ func (p *PairsManager) CopyAssetPairsFrom(src *PairsManager, a asset.Item) error
 	}
 	dst.Available, dst.Enabled, dst.AssetEnabled = ps.Available, ps.Enabled, enabled
 	p.clearIndex(a)
+	delete(p.enabledIndex, a)
 	return nil
 }
 
@@ -402,6 +406,7 @@ func (p *PairsManager) EnsureOnePairEnabled() (Pair, asset.Item, error) {
 			return EMPTYPAIR, asset.Empty, err
 		}
 		p.Pairs[k].Enabled = v.Enabled.Add(rp)
+		delete(p.enabledIndex, k)
 		return rp, k, nil
 	}
 	return EMPTYPAIR, asset.Empty, ErrCurrencyPairsEmpty
@@ -432,6 +437,7 @@ func (p *PairsManager) DisablePair(a asset.Item, pair Pair) error {
 	if enabledLen == len(pairStore.Enabled) {
 		return fmt.Errorf("%w %s", ErrPairNotFound, pair)
 	}
+	delete(p.enabledIndex, a)
 
 	return nil
 }
@@ -463,6 +469,7 @@ func (p *PairsManager) EnablePair(a asset.Item, pair Pair) error {
 		return fmt.Errorf("%s %w in the list of available pairs", pair, ErrPairNotFound)
 	}
 	pairStore.Enabled = pairStore.Enabled.Add(pair)
+	delete(p.enabledIndex, a)
 	return nil
 }
 
@@ -486,6 +493,9 @@ func (p *PairsManager) IsPairAvailable(pair Pair, a asset.Item) (bool, error) {
 	return pairStore.AssetEnabled && pairStore.Available.Contains(pair, true), nil
 }
 
+// enabledLinearMax is the maximum number of enabled pairs checked linearly before indexing them by equalKey
+const enabledLinearMax = 8
+
 // IsPairEnabled checks if a pair is enabled for an enabled asset type
 func (p *PairsManager) IsPairEnabled(pair Pair, a asset.Item) (bool, error) {
 	if !a.IsValid() {
@@ -497,13 +507,49 @@ func (p *PairsManager) IsPairEnabled(pair Pair, a asset.Item) (bool, error) {
 	}
 
 	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
 	pairStore, err := p.getPairStoreRequiresLock(a)
+	if err != nil {
+		p.mutex.RUnlock()
+		return false, err
+	}
+	if !pairStore.AssetEnabled || len(pairStore.Enabled) == 0 {
+		p.mutex.RUnlock()
+		return false, nil
+	}
+	if len(pairStore.Enabled) <= enabledLinearMax {
+		ok := pairStore.Enabled.Contains(pair, true)
+		p.mutex.RUnlock()
+		return ok, nil
+	}
+	if idx, ok := p.enabledIndex[a]; ok {
+		_, enabled := idx[equalKey{Base: pair.Base.Item, Quote: pair.Quote.Item}]
+		p.mutex.RUnlock()
+		return enabled, nil
+	}
+	p.mutex.RUnlock()
+
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	pairStore, err = p.getPairStoreRequiresLock(a)
 	if err != nil {
 		return false, err
 	}
-	return pairStore.AssetEnabled && pairStore.Enabled.Contains(pair, true), nil
+	if !pairStore.AssetEnabled || len(pairStore.Enabled) == 0 {
+		return false, nil
+	}
+	idx, ok := p.enabledIndex[a]
+	if !ok {
+		if p.enabledIndex == nil {
+			p.enabledIndex = make(map[asset.Item]map[equalKey]struct{}, len(p.Pairs))
+		}
+		idx = make(map[equalKey]struct{}, len(pairStore.Enabled))
+		for i := range pairStore.Enabled {
+			idx[equalKey{Base: pairStore.Enabled[i].Base.Item, Quote: pairStore.Enabled[i].Quote.Item}] = struct{}{}
+		}
+		p.enabledIndex[a] = idx
+	}
+	_, enabled := idx[equalKey{Base: pair.Base.Item, Quote: pair.Quote.Item}]
+	return enabled, nil
 }
 
 // IsAssetEnabled checks to see if an asset is enabled
@@ -568,6 +614,7 @@ func (p *PairsManager) Load(seed *PairsManager) {
 	p.RequestFormat = seed.RequestFormat.clone()
 	p.ConfigFormat = seed.ConfigFormat.clone()
 	p.matcher = make(map[asset.Item]map[string]*Pair, len(p.Pairs))
+	p.enabledIndex = nil
 }
 
 // clearIndex drops an asset's index, so that its next match indexes its pairs again
@@ -638,6 +685,7 @@ func (p *PairsManager) SetDelimitersFromConfig() error {
 		}
 		// The configured delimiter can split a pair into other currencies, so its next match indexes it again
 		delete(p.matcher, a)
+		delete(p.enabledIndex, a)
 	}
 	return nil
 }

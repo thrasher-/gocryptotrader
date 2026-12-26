@@ -2,6 +2,7 @@
 package v23
 
 import (
+	"bytes"
 	"context"
 	"encoding/json" //nolint:depguard // Config versions must retain stable standard-library JSON behaviour
 	"errors"
@@ -38,40 +39,91 @@ func (*Version) DowngradeConfig(_ context.Context, config []byte) ([]byte, error
 	return renameExchange(config, newName, oldName)
 }
 
+func exchangeNameAndBankAccounts(exch []byte) (name string, hasBankAccounts bool, err error) {
+	var badName bool
+	objErr := jsonparser.ObjectEach(exch, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		switch {
+		case strings.EqualFold(string(key), "name"):
+			switch dataType {
+			case jsonparser.String:
+				if parsed, parseErr := jsonparser.ParseString(value); parseErr == nil {
+					name = parsed
+				} else {
+					badName = true
+				}
+			case jsonparser.Null:
+				name = ""
+			default:
+				badName = true
+			}
+		case strings.EqualFold(string(key), "bankAccounts"):
+			hasBankAccounts = dataType == jsonparser.Array
+		}
+		return nil
+	})
+	if objErr != nil || badName {
+		var exchange struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(exch, &exchange); err != nil {
+			return "", false, err
+		}
+		return exchange.Name, hasBankAccounts, nil
+	}
+	return name, hasBankAccounts, nil
+}
+
 func renameExchange(config []byte, from, to string) ([]byte, error) {
 	exchanges, err := getArray(config, "exchanges")
 	if err != nil {
 		return config, err
 	}
-	var renames []int
+	var renames, bankIndices []int
 	var held bool
 	for i := range exchanges {
-		var exchange struct {
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(exchanges[i], &exchange); err != nil {
+		name, hasBankAccounts, err := exchangeNameAndBankAccounts(exchanges[i])
+		if err != nil {
 			return config, err
 		}
+		if hasBankAccounts {
+			bankIndices = append(bankIndices, i)
+		}
 		switch {
-		case strings.EqualFold(exchange.Name, to):
+		case strings.EqualFold(name, to):
 			held = true
-		case strings.EqualFold(exchange.Name, from):
+		case strings.EqualFold(name, from):
 			renames = append(renames, i)
 		}
 	}
 	if held && len(renames) != 0 {
 		return config, fmt.Errorf("%w: remove either %s or %s", errExchangeNameConflict, from, to)
 	}
+	var exchangesChanged bool
 	for _, i := range renames {
-		if config, err = setString(config, to, "exchanges", index(i), "name"); err != nil {
+		if exchanges[i], err = setString(exchanges[i], to, "name"); err != nil {
 			return config, err
 		}
+		exchangesChanged = true
 	}
 	renameBankAccount := func(account []byte) ([]byte, error) {
 		return renameListed(account, "supportedExchanges", from, to)
 	}
-	for i := range exchanges {
-		if config, err = editArray(config, renameBankAccount, "exchanges", index(i), "bankAccounts"); err != nil {
+	for _, i := range bankIndices {
+		updated, err := editArray(exchanges[i], renameBankAccount, "bankAccounts")
+		if err != nil {
+			return config, err
+		}
+		if !bytes.Equal(updated, exchanges[i]) {
+			exchanges[i] = updated
+			exchangesChanged = true
+		}
+	}
+	if exchangesChanged {
+		v, err := json.Marshal(exchanges)
+		if err != nil {
+			return config, err
+		}
+		if config, err = set(config, v, "exchanges"); err != nil {
 			return config, err
 		}
 	}
@@ -172,19 +224,26 @@ func editArray(config []byte, edit func([]byte) ([]byte, error), path ...string)
 	if err != nil {
 		return config, err
 	}
+	var changed bool
 	for i := range elements {
 		element, err := edit(elements[i])
 		if err != nil {
 			return config, err
 		}
-		if string(element) == string(elements[i]) {
+		if bytes.Equal(element, elements[i]) {
 			continue
 		}
-		if config, err = set(config, element, append(path, index(i))...); err != nil {
-			return config, err
-		}
+		elements[i] = element
+		changed = true
 	}
-	return config, nil
+	if !changed {
+		return config, nil
+	}
+	v, err := json.Marshal(elements)
+	if err != nil {
+		return config, err
+	}
+	return set(config, v, path...)
 }
 
 // getArray returns the elements of the array at path, or none when there is no array there

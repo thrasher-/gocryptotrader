@@ -188,32 +188,73 @@ func validateTicker(p *Price) error {
 
 // ProcessBatch stores valid tickers and returns only those that succeeded.
 func ProcessBatch(p []Price) ([]Price, error) {
+	if len(p) == 0 {
+		return nil, nil
+	}
 	processed := make([]Price, 0, len(p))
-	indexes := make([]int, 0, len(p))
-	ids := make([][]uuid.UUID, 0, len(p))
 	var errs error
 	service.mu.Lock()
+	// Fast path when a non-nil mux has no subscribers: store every valid ticker without collecting publish IDs
+	if service.mux != nil && !service.mux.HasSubscribers() {
+		for i := range p {
+			if err := validateTicker(&p[i]); err != nil {
+				errs = common.AppendError(errs, err)
+				continue
+			}
+			if _, err := service.storeWithIDs(&p[i], nil, false); err != nil {
+				errs = common.AppendError(errs, err)
+				continue
+			}
+			processed = append(processed, p[i])
+		}
+		service.mu.Unlock()
+		return processed, errs
+	}
+
+	var (
+		stackIdx    [4]int
+		stackCounts [4]int
+		stackIDs    [8]uuid.UUID
+		indexes     []int
+		counts      []int
+		allIDs      []uuid.UUID
+	)
+	if len(p) <= len(stackIdx) {
+		indexes = stackIdx[:0]
+		counts = stackCounts[:0]
+		allIDs = stackIDs[:0]
+	} else {
+		indexes = make([]int, 0, len(p))
+		counts = make([]int, 0, len(p))
+		allIDs = make([]uuid.UUID, 0, len(p)*2)
+	}
 	for i := range p {
 		if err := validateTicker(&p[i]); err != nil {
 			errs = common.AppendError(errs, err)
 			continue
 		}
-		itemIDs, err := service.store(&p[i], nil)
+		start := len(allIDs)
+		var err error
+		allIDs, err = service.storeWithIDs(&p[i], allIDs, true)
 		if err != nil {
 			errs = common.AppendError(errs, err)
 			continue
 		}
 		indexes = append(indexes, i)
-		ids = append(ids, itemIDs)
+		counts = append(counts, len(allIDs)-start)
 	}
 	service.mu.Unlock()
 
+	offset := 0
 	for i, index := range indexes {
-		if len(ids[i]) > 0 {
-			if err := service.mux.Publish(&p[index], ids[i]...); err != nil {
+		n := counts[i]
+		if n > 0 {
+			if err := service.mux.Publish(&p[index], allIDs[offset:offset+n]...); err != nil {
 				errs = common.AppendError(errs, err)
+				offset += n
 				continue
 			}
+			offset += n
 		}
 		processed = append(processed, p[index])
 	}
@@ -224,7 +265,8 @@ func ProcessBatch(p []Price) ([]Price, error) {
 func (s *Service) update(p *Price) error {
 	var publishTo [2]uuid.UUID // A ticker's exchange and its own ID, held on the stack so publishing does not allocate
 	s.mu.Lock()
-	ids, err := s.store(p, publishTo[:0])
+	collect := s.mux == nil || s.mux.HasSubscribers()
+	ids, err := s.storeWithIDs(p, publishTo[:0], collect)
 	s.mu.Unlock()
 	if err != nil || len(ids) == 0 {
 		return err
@@ -234,6 +276,10 @@ func (s *Service) update(p *Price) error {
 
 // store updates a ticker while the caller holds the service lock, and appends the IDs to publish the update to onto ids
 func (s *Service) store(p *Price, ids []uuid.UUID) ([]uuid.UUID, error) {
+	return s.storeWithIDs(p, ids, true)
+}
+
+func (s *Service) storeWithIDs(p *Price, ids []uuid.UUID, collectIDs bool) ([]uuid.UUID, error) {
 	name, ok := s.lowerNames[p.ExchangeName]
 	if !ok {
 		name = strings.ToLower(p.ExchangeName)
@@ -247,13 +293,16 @@ func (s *Service) store(p *Price, ids []uuid.UUID) ([]uuid.UUID, error) {
 	if !ok || t == nil {
 		newTicker := &Ticker{}
 		if err := s.setItemID(newTicker, p, name); err != nil {
-			return nil, err
+			return ids, err
 		}
 		s.Tickers[mapKey] = newTicker
-		return nil, nil
+		return ids, nil
 	}
 
 	t.Price = *p
+	if !collectIDs {
+		return ids, nil
+	}
 	ids = slices.Grow(ids, len(t.Assoc)+1)
 	return append(append(ids, t.Assoc...), t.Main), nil
 }

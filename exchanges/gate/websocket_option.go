@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	gws "github.com/gorilla/websocket"
@@ -21,6 +20,8 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/ticker"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/trade"
+	"github.com/thrasher-corp/gocryptotrader/log"
+	"github.com/thrasher-corp/gocryptotrader/types"
 )
 
 const (
@@ -79,6 +80,53 @@ func (e *Exchange) WebsocketOptionsConnect(ctx context.Context, conn websocket.C
 	return nil
 }
 
+func (e *Exchange) prepareWebsocketUserIDs(ctx context.Context) {
+	e.prepareFuturesUserIDs(ctx)
+	e.prepareOptionsUserID(ctx)
+}
+
+func (e *Exchange) setOptionsUserID(credentialKey string, userID uint64) {
+	e.optionsUserIDMu.Lock()
+	defer e.optionsUserIDMu.Unlock()
+	if e.optionsUserIDs == nil {
+		e.optionsUserIDs = make(map[string]uint64)
+	}
+	e.optionsUserIDs[credentialKey] = userID
+}
+
+func (e *Exchange) getOptionsUserID(credentialKey string) uint64 {
+	e.optionsUserIDMu.RLock()
+	defer e.optionsUserIDMu.RUnlock()
+	return e.optionsUserIDs[credentialKey]
+}
+
+// prepareOptionsUserID warms the credential-scoped options account user ID cache outside the websocket manager lock.
+func (e *Exchange) prepareOptionsUserID(ctx context.Context) {
+	if !e.Websocket.IsEnabled() || !e.Websocket.CanUseAuthenticatedEndpoints() {
+		return
+	}
+	pairs, err := e.GetEnabledPairs(asset.Options)
+	if err != nil || len(pairs) == 0 {
+		return
+	}
+	creds, err := e.GetCredentials(ctx)
+	if err != nil {
+		e.Websocket.SetCanUseAuthenticatedEndpoints(false)
+		return
+	}
+	if e.getOptionsUserID(creds.Key) != 0 {
+		return
+	}
+	response, err := e.GetOptionAccount(ctx)
+	if err != nil {
+		log.Errorf(log.ExchangeSys, "%s: error preparing options account user ID: %v", e.Name, err)
+		return
+	}
+	if response != nil && response.UserID != 0 {
+		e.setOptionsUserID(creds.Key, response.UserID)
+	}
+}
+
 // GenerateOptionsDefaultSubscriptions generates list of channel subscriptions for options asset type.
 // TODO: Update to use the new subscription template system
 func (e *Exchange) GenerateOptionsDefaultSubscriptions(ctx context.Context) (subscription.List, error) {
@@ -92,20 +140,27 @@ func (e *Exchange) GenerateOptionsDefaultSubscriptions(ctx context.Context) (sub
 	}
 	var userID uint64
 	if e.Websocket.CanUseAuthenticatedEndpoints() {
-		if _, err = e.GetCredentials(ctx); err != nil {
+		creds, err := e.GetCredentials(ctx)
+		if err != nil {
 			e.Websocket.SetCanUseAuthenticatedEndpoints(false)
 			goto buildSubscriptions
 		}
-		response, err := e.GetOptionAccount(ctx)
-		if err != nil {
-			return nil, err
+		userID = e.getOptionsUserID(creds.Key)
+		if userID == 0 {
+			response, err := e.GetOptionAccount(ctx)
+			if err != nil {
+				return nil, err
+			}
+			userID = response.UserID
+			if userID != 0 {
+				e.setOptionsUserID(creds.Key, userID)
+			}
 		}
 		channelsToSubscribe = append(
 			channelsToSubscribe,
 			optionsUserTradesChannel,
 			optionsBalancesChannel,
 		)
-		userID = response.UserID
 	}
 
 buildSubscriptions:
@@ -113,16 +168,17 @@ buildSubscriptions:
 	var subscriptions subscription.List
 	for i := range channelsToSubscribe {
 		for j := range pairs {
-			params := make(map[string]any)
+			var params map[string]any
 			switch channelsToSubscribe[i] {
 			case optionsOrderbookChannel:
-				params["accuracy"] = "0"
-				params["level"] = "20"
+				params = map[string]any{"accuracy": "0", "level": "20"}
 			case optionsContractCandlesticksChannel, optionsUnderlyingCandlesticksChannel:
-				params["interval"] = kline.FiveMin
+				params = map[string]any{intervalParamKey: kline.FiveMin}
 			case optionsOrderbookUpdateChannel:
-				params["interval"] = kline.HundredMilliseconds
-				params["level"] = strconv.FormatUint(optionOrderbookUpdateLimit, 10)
+				params = map[string]any{
+					intervalParamKey: kline.HundredMilliseconds,
+					"level":          strconv.FormatUint(optionOrderbookUpdateLimit, 10),
+				}
 			case optionsOrdersChannel,
 				optionsUserTradesChannel,
 				optionsLiquidatesChannel,
@@ -133,7 +189,7 @@ buildSubscriptions:
 				if userID == 0 {
 					continue
 				}
-				params["user_id"] = userID
+				params = map[string]any{"user_id": userID}
 			}
 			fPair, err := e.FormatExchangeCurrency(pairs[j], asset.Options)
 			if err != nil {
@@ -154,8 +210,11 @@ func (e *Exchange) generateOptionsPayload(ctx context.Context, event string, cha
 	if len(channelsToSubscribe) == 0 {
 		return nil, errNoChannelsSupplied
 	}
-	var err error
-	var intervalString string
+	var (
+		err            error
+		intervalString string
+		creds          *accounts.Credentials
+	)
 	payloads := make([]*WebsocketChannelRequest, len(channelsToSubscribe))
 	for i := range channelsToSubscribe {
 		if len(channelsToSubscribe[i].Pairs) != 1 {
@@ -208,10 +267,11 @@ func (e *Exchange) generateOptionsPayload(ctx context.Context, event string, cha
 				return nil, fmt.Errorf("%w for channel %s", errUserIDRequired, channelsToSubscribe[i].Channel)
 			}
 			params = append([]string{strconv.FormatUint(userID, 10)}, params...)
-			var creds *accounts.Credentials
-			creds, err = e.GetCredentials(ctx)
-			if err != nil {
-				return nil, err
+			if creds == nil {
+				creds, err = e.GetCredentials(ctx)
+				if err != nil {
+					return nil, err
+				}
 			}
 			var sigTemp string
 			sigTemp, err = e.generateWebsocketSignature(creds.Secret, event, channelsToSubscribe[i].Channel, unixSeconds(timestamp))
@@ -276,64 +336,60 @@ func (e *Exchange) OptionsUnsubscribe(ctx context.Context, conn websocket.Connec
 
 // WebsocketHandleOptionsData handles options websocket data
 func (e *Exchange) WebsocketHandleOptionsData(ctx context.Context, conn websocket.Connection, respRaw []byte) error {
-	push, err := parseWSHeader(respRaw)
+	hdr, err := parseWSHeaderValue(respRaw)
 	if err != nil {
 		return err
 	}
 
-	if push.Event == subscribeEvent || push.Event == unsubscribeEvent {
-		return conn.RequireMatchWithData(push.ID, respRaw)
+	if string(hdr.event) == subscribeEvent || string(hdr.event) == unsubscribeEvent {
+		return conn.RequireMatchWithData(hdr.id, respRaw)
 	}
 
-	switch push.Channel {
+	switch string(hdr.channel) {
 	case optionsContractTickersChannel:
-		return e.processOptionsContractTickers(ctx, push.Result)
+		return e.processOptionsContractTickers(ctx, hdr.result)
 	case optionsUnderlyingTickersChannel:
 		var data WebsocketOptionUnderlyingTicker
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsTradesChannel,
 		optionsUnderlyingTradesChannel:
-		return e.processOptionsTradesPushData(respRaw)
+		return e.processOptionsTradesResult(hdr.result)
 	case optionsUnderlyingPriceChannel:
 		var data WebsocketOptionsUnderlyingPrice
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsMarkPriceChannel:
 		var data WebsocketOptionsMarkPrice
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsSettlementChannel:
 		var data WebsocketOptionsSettlement
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsContractsChannel:
 		var data WebsocketOptionsContract
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsContractCandlesticksChannel,
 		optionsUnderlyingCandlesticksChannel:
-		return e.processOptionsCandlestickPushData(ctx, respRaw)
+		return e.processOptionsCandlestickResult(ctx, hdr.result)
 	case optionsOrderbookChannel:
-		return e.processOptionsOrderbookSnapshotPushData(ctx, push.Event, push.Result, push.Time)
+		return e.processOptionsOrderbookSnapshotPushData(ctx, string(hdr.event), hdr.result, hdr.pushTime)
 	case optionsOrderbookTickerChannel:
 		var data WebsocketOptionsOrderbookTicker
-		return e.processResponse(ctx, push.Result, &data)
+		return e.processResponse(ctx, hdr.result, &data)
 	case optionsOrderbookUpdateChannel:
-		return e.processOptionsOrderbookUpdate(ctx, push.Result, asset.Options, push.Time)
+		return e.processOptionsOrderbookUpdate(ctx, hdr.result, asset.Options, hdr.pushTime)
 	case optionsOrdersChannel:
-		return e.processOptionsOrderPushData(ctx, respRaw)
+		return e.processOptionsOrderResult(ctx, hdr.result)
 	case optionsUserTradesChannel:
-		return e.processOptionsUserTradesPushData(respRaw)
+		return e.processOptionsUserTradesResult(hdr.result)
 	case optionsLiquidatesChannel:
-		var data websocketResponse[[]*WebsocketOptionsLiquidates]
-		return e.processResponse(ctx, respRaw, &data)
+		return sendWebsocketResponse[[]*WebsocketOptionsLiquidates](ctx, e, &hdr)
 	case optionsUserSettlementChannel:
-		var data websocketResponse[[]*WebsocketOptionsUserSettlement]
-		return e.processResponse(ctx, respRaw, &data)
+		return sendWebsocketResponse[[]*WebsocketOptionsUserSettlement](ctx, e, &hdr)
 	case optionsPositionCloseChannel:
-		var data websocketResponse[[]*WebsocketPositionClose]
-		return e.processResponse(ctx, respRaw, &data)
+		return sendWebsocketResponse[[]*WebsocketPositionClose](ctx, e, &hdr)
 	case optionsBalancesChannel:
-		return e.processBalancePushData(ctx, push.Result, asset.Options)
+		return e.processBalancePushData(ctx, hdr.result, asset.Options)
 	case optionsPositionsChannel:
-		var data websocketResponse[[]*WebsocketOptionsPosition]
-		return e.processResponse(ctx, respRaw, &data)
+		return sendWebsocketResponse[[]*WebsocketOptionsPosition](ctx, e, &hdr)
 	case "options.pong":
 		return nil
 	default:
@@ -368,26 +424,39 @@ func (e *Exchange) processOptionsContractTickers(ctx context.Context, incoming [
 
 func (e *Exchange) processOptionsTradesPushData(data []byte) error {
 	saveTradeData := e.IsSaveTradeDataEnabled()
-	if !saveTradeData &&
-		!e.IsTradeFeedEnabled() {
+	if !saveTradeData && !e.IsTradeFeedEnabled() {
 		return nil
 	}
-	var resp WebsocketPush[[]WebsocketOptionsTrades]
+	var resp WebsocketPush[json.RawMessage]
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return err
 	}
-	trades := make([]trade.Data, len(resp.Result))
-	for x := range resp.Result {
-		side, amount := tradeSideAndAmount(resp.Result[x].Size.Float64())
+	return e.processOptionsTradesResult(resp.Result)
+}
+
+func (e *Exchange) processOptionsTradesResult(result []byte) error {
+	saveTradeData := e.IsSaveTradeDataEnabled()
+	if !saveTradeData && !e.IsTradeFeedEnabled() {
+		return nil
+	}
+	var items []WebsocketOptionsTrades
+	if len(result) != 0 {
+		if err := json.Unmarshal(result, &items); err != nil {
+			return err
+		}
+	}
+	trades := make([]trade.Data, len(items))
+	for x := range items {
+		side, amount := tradeSideAndAmount(items[x].Size.Float64())
 		trades[x] = trade.Data{
-			Timestamp:    resp.Result[x].CreateTime.Time(),
-			CurrencyPair: resp.Result[x].Contract,
+			Timestamp:    items[x].CreateTime.Time(),
+			CurrencyPair: items[x].Contract,
 			AssetType:    asset.Options,
 			Exchange:     e.Name,
-			Price:        resp.Result[x].Price.Float64(),
+			Price:        items[x].Price.Float64(),
 			Amount:       amount,
 			Side:         side,
-			TID:          strconv.FormatUint(resp.Result[x].ID, 10),
+			TID:          strconv.FormatUint(items[x].ID, 10),
 		}
 	}
 	return e.Websocket.Trade.Update(saveTradeData, trades...)
@@ -401,21 +470,31 @@ func (e *Exchange) processResponse(ctx context.Context, incoming []byte, data an
 }
 
 func (e *Exchange) processOptionsCandlestickPushData(ctx context.Context, data []byte) error {
-	var resp WebsocketPush[[]WebsocketOptionsContractCandlestick]
+	var resp WebsocketPush[json.RawMessage]
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return err
 	}
-	klineDatas := make([]kline.Item, len(resp.Result))
-	for x := range resp.Result {
-		icp := strings.Split(resp.Result[x].NameOfSubscription, currency.UnderscoreDelimiter)
-		if len(icp) < 3 {
+	return e.processOptionsCandlestickResult(ctx, resp.Result)
+}
+
+func (e *Exchange) processOptionsCandlestickResult(ctx context.Context, result []byte) error {
+	var items []WebsocketOptionsContractCandlestick
+	if len(result) != 0 {
+		if err := json.Unmarshal(result, &items); err != nil {
+			return err
+		}
+	}
+	klineDatas := make([]kline.Item, len(items))
+	for x := range items {
+		intervalStr, pairStr, ok := splitCandlestickSubscription(items[x].NameOfSubscription)
+		if !ok {
 			return errors.New("malformed options candlestick websocket push data")
 		}
-		interval, err := e.GetIntervalFromString(icp[0])
+		interval, err := e.GetIntervalFromString(intervalStr)
 		if err != nil {
 			return err
 		}
-		currencyPair, err := currency.NewPairFromString(strings.Join(icp[1:], currency.UnderscoreDelimiter))
+		currencyPair, err := currency.NewPairFromString(pairStr)
 		if err != nil {
 			return err
 		}
@@ -425,12 +504,12 @@ func (e *Exchange) processOptionsCandlestickPushData(ctx context.Context, data [
 			Exchange: e.Name,
 			Interval: interval,
 			Candles: []kline.Candle{{
-				Time:   resp.Result[x].Timestamp.Time(),
-				Open:   resp.Result[x].OpenPrice.Float64(),
-				Close:  resp.Result[x].ClosePrice.Float64(),
-				High:   resp.Result[x].HighestPrice.Float64(),
-				Low:    resp.Result[x].LowestPrice.Float64(),
-				Volume: resp.Result[x].Amount.Float64(),
+				Time:   items[x].Timestamp.Time(),
+				Open:   items[x].OpenPrice.Float64(),
+				Close:  items[x].ClosePrice.Float64(),
+				High:   items[x].HighestPrice.Float64(),
+				Low:    items[x].LowestPrice.Float64(),
+				Volume: items[x].Amount.Float64(),
 			}},
 		}
 	}
@@ -438,19 +517,9 @@ func (e *Exchange) processOptionsCandlestickPushData(ctx context.Context, data [
 }
 
 func (e *Exchange) processOptionsOrderbookUpdate(ctx context.Context, incoming []byte, a asset.Item, pushTime time.Time) error {
-	var data WebsocketFuturesAndOptionsOrderbookUpdate
+	var data wsFuturesOrderbookUpdate
 	if err := json.Unmarshal(incoming, &data); err != nil {
 		return err
-	}
-	asks := make([]orderbook.Level, len(data.Asks))
-	for x := range data.Asks {
-		asks[x].Price = data.Asks[x].Price.Float64()
-		asks[x].Amount = data.Asks[x].Size.Float64()
-	}
-	bids := make([]orderbook.Level, len(data.Bids))
-	for x := range data.Bids {
-		bids[x].Price = data.Bids[x].Price.Float64()
-		bids[x].Amount = data.Bids[x].Size.Float64()
 	}
 	return e.wsOBUpdateMgr.ProcessOrderbookUpdate(ctx, data.FirstUpdatedID, &orderbook.Update{
 		Asset:      a,
@@ -458,37 +527,36 @@ func (e *Exchange) processOptionsOrderbookUpdate(ctx context.Context, incoming [
 		UpdateTime: data.Timestamp.Time(),
 		LastPushed: pushTime,
 		Pair:       data.ContractName,
-		Asks:       asks,
-		Bids:       bids,
+		Asks:       orderbook.Levels(data.Asks),
+		Bids:       orderbook.Levels(data.Bids),
 		AllowEmpty: true,
 	})
 }
 
+type wsOptionsOrderbookSnapshot struct {
+	ID        uint64         `json:"id"`
+	Timestamp types.Time     `json:"t"`
+	Contract  currency.Pair  `json:"contract"`
+	Asks      wsObjectLevels `json:"asks"`
+	Bids      wsObjectLevels `json:"bids"`
+}
+
 func (e *Exchange) processOptionsOrderbookSnapshotPushData(ctx context.Context, event string, incoming []byte, lastPushed time.Time) error {
 	if event == "all" {
-		var data WebsocketOptionsOrderbookSnapshot
+		var data wsOptionsOrderbookSnapshot
 		if err := json.Unmarshal(incoming, &data); err != nil {
 			return err
 		}
-		base := orderbook.Book{
+		return e.Websocket.Orderbook.LoadSnapshot(ctx, &orderbook.Book{
 			Asset:             asset.Options,
 			Exchange:          e.Name,
 			Pair:              data.Contract,
 			LastUpdated:       data.Timestamp.Time(),
 			LastPushed:        lastPushed,
 			ValidateOrderbook: e.ValidateOrderbook,
-			Asks:              make([]orderbook.Level, len(data.Asks)),
-			Bids:              make([]orderbook.Level, len(data.Bids)),
-		}
-		for x := range data.Asks {
-			base.Asks[x].Amount = data.Asks[x].Size.Float64()
-			base.Asks[x].Price = data.Asks[x].Price.Float64()
-		}
-		for x := range data.Bids {
-			base.Bids[x].Amount = data.Bids[x].Size.Float64()
-			base.Bids[x].Price = data.Bids[x].Price.Float64()
-		}
-		return e.Websocket.Orderbook.LoadSnapshot(ctx, &base)
+			Asks:              orderbook.Levels(data.Asks),
+			Bids:              orderbook.Levels(data.Bids),
+		})
 	}
 	var data []*WebsocketFuturesOrderbookUpdateEvent
 	if err := json.Unmarshal(incoming, &data); err != nil {
@@ -533,51 +601,61 @@ func (e *Exchange) processOptionsOrderbookSnapshotPushData(ctx context.Context, 
 }
 
 func (e *Exchange) processOptionsOrderPushData(ctx context.Context, data []byte) error {
-	var resp WebsocketPush[[]WebsocketOptionsOrder]
+	var resp WebsocketPush[json.RawMessage]
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return err
 	}
-	orderDetails := make([]order.Detail, len(resp.Result))
-	for x := range resp.Result {
+	return e.processOptionsOrderResult(ctx, resp.Result)
+}
+
+func (e *Exchange) processOptionsOrderResult(ctx context.Context, result []byte) error {
+	var orders []WebsocketOptionsOrder
+	if len(result) != 0 {
+		if err := json.Unmarshal(result, &orders); err != nil {
+			return err
+		}
+	}
+	orderDetails := make([]order.Detail, len(orders))
+	for x := range orders {
 		// A finished order says how it finished in finish_as
 		status := order.Cancelled
 		var err error
 		switch {
-		case resp.Result[x].Status != statusFinished:
-			status, err = order.StringToOrderStatus(resp.Result[x].Status)
-		case resp.Result[x].FinishAs != "":
-			status, err = orderStatusFromFinishAs(resp.Result[x].FinishAs)
+		case orders[x].Status != statusFinished:
+			status, err = order.StringToOrderStatus(orders[x].Status)
+		case orders[x].FinishAs != "":
+			status, err = orderStatusFromFinishAs(orders[x].FinishAs)
 		}
 		if err != nil {
 			return err
 		}
 		tif := order.GoodTillCancel // Gate documents tif as optional and defaults it to gtc.
-		if resp.Result[x].TimeInForce != "" {
-			if tif, err = timeInForceFromString(resp.Result[x].TimeInForce); err != nil {
+		if orders[x].TimeInForce != "" {
+			if tif, err = timeInForceFromString(orders[x].TimeInForce); err != nil {
 				return err
 			}
 		}
-		side, amount, remaining := getSideAndAmountFromSize(resp.Result[x].Size.Float64(), resp.Result[x].RemainingAmount.Float64())
+		side, amount, remaining := getSideAndAmountFromSize(orders[x].Size.Float64(), orders[x].RemainingAmount.Float64())
 		// The remaining amount is left out, as the order store ignores a zero and a filled order would keep the
 		// remainder of its last partial fill
 		orderDetails[x] = order.Detail{
 			Amount:               amount,
 			Exchange:             e.Name,
-			OrderID:              strconv.FormatUint(resp.Result[x].ID, 10),
-			ClientOrderID:        getClientOrderIDFromText(resp.Result[x].Text),
+			OrderID:              strconv.FormatUint(orders[x].ID, 10),
+			ClientOrderID:        getClientOrderIDFromText(orders[x].Text),
 			Side:                 side,
-			Type:                 getTypeFromTimeInForce(resp.Result[x].TimeInForce, resp.Result[x].Price.Float64()),
+			Type:                 getTypeFromTimeInForce(orders[x].TimeInForce, orders[x].Price.Float64()),
 			TimeInForce:          tif,
-			ReduceOnly:           resp.Result[x].IsReduceOnly,
+			ReduceOnly:           orders[x].IsReduceOnly,
 			Status:               status,
-			Pair:                 resp.Result[x].Contract,
-			Date:                 resp.Result[x].CreateTime.Time(),
-			LastUpdated:          resp.Result[x].MessageTime.Time(),
+			Pair:                 orders[x].Contract,
+			Date:                 orders[x].CreateTime.Time(),
+			LastUpdated:          orders[x].MessageTime.Time(),
 			ExecutedAmount:       amount - remaining,
-			Price:                resp.Result[x].Price.Float64(),
-			AverageExecutedPrice: resp.Result[x].FillPrice.Float64(),
+			Price:                orders[x].Price.Float64(),
+			AverageExecutedPrice: orders[x].FillPrice.Float64(),
 			AssetType:            asset.Options,
-			AccountID:            resp.Result[x].User,
+			AccountID:            orders[x].User,
 		}
 	}
 	return e.Websocket.DataHandler.Send(ctx, orderDetails)
@@ -587,21 +665,34 @@ func (e *Exchange) processOptionsUserTradesPushData(data []byte) error {
 	if !e.IsFillsFeedEnabled() {
 		return nil
 	}
-	var resp WebsocketPush[[]WebsocketOptionsUserTrade]
+	var resp WebsocketPush[json.RawMessage]
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return err
 	}
-	fills := make([]fill.Data, len(resp.Result))
-	for x := range resp.Result {
-		side, amount, _ := getSideAndAmountFromSize(resp.Result[x].Size.Float64(), 0)
+	return e.processOptionsUserTradesResult(resp.Result)
+}
+
+func (e *Exchange) processOptionsUserTradesResult(result []byte) error {
+	if !e.IsFillsFeedEnabled() {
+		return nil
+	}
+	var trades []WebsocketOptionsUserTrade
+	if len(result) != 0 {
+		if err := json.Unmarshal(result, &trades); err != nil {
+			return err
+		}
+	}
+	fills := make([]fill.Data, len(trades))
+	for x := range trades {
+		side, amount, _ := getSideAndAmountFromSize(trades[x].Size.Float64(), 0)
 		fills[x] = fill.Data{
-			Timestamp:    resp.Result[x].CreateTime.Time(),
+			Timestamp:    trades[x].CreateTime.Time(),
 			Exchange:     e.Name,
-			CurrencyPair: resp.Result[x].Contract,
+			CurrencyPair: trades[x].Contract,
 			Side:         side,
-			OrderID:      resp.Result[x].OrderID,
-			TradeID:      resp.Result[x].ID,
-			Price:        resp.Result[x].Price.Float64(),
+			OrderID:      trades[x].OrderID,
+			TradeID:      trades[x].ID,
+			Price:        trades[x].Price.Float64(),
 			Amount:       amount,
 			AssetType:    asset.Options,
 		}

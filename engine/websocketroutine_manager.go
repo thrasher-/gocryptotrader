@@ -287,13 +287,13 @@ func (m *WebsocketRoutineManager) websocketDataReceiver(ctx context.Context, ws 
 		if data == nil {
 			log.Errorf(log.WebsocketMgr, "exchange %s nil data sent to websocket", ws.GetName())
 		}
-		m.mu.RLock()
-		for x := range m.dataHandlers {
-			if err := m.dataHandlers[x](ws.GetName(), data); err != nil {
-				log.Errorln(log.WebsocketMgr, err)
+		if handlers := m.dataHandlers.Load(); handlers != nil {
+			for _, fn := range *handlers {
+				if err := fn(ws.GetName(), data); err != nil {
+					log.Errorln(log.WebsocketMgr, err)
+				}
 			}
 		}
-		m.mu.RUnlock()
 	}
 
 	// The receiver is counted in m.wg before releasing receiversMu so Stop
@@ -389,53 +389,14 @@ func (m *WebsocketRoutineManager) websocketDataHandler(exchName string, data any
 		if !m.orderManager.IsRunning() {
 			return nil
 		}
-		if !m.orderManager.Exists(d) {
-			err := m.orderManager.Add(d)
-			if err != nil {
-				return err
-			}
-			m.printOrderSummary(d, false)
-		} else {
-			od, err := m.orderManager.GetByExchangeAndID(d.Exchange, d.OrderID)
-			if err != nil {
-				return err
-			}
-			err = od.UpdateOrderFromDetail(d)
-			if err != nil {
-				return err
-			}
-
-			err = m.orderManager.UpdateExistingOrder(od)
-			if err != nil {
-				return err
-			}
-			m.printOrderSummary(od, true)
-		}
+		return m.handleWebsocketOrder(d)
 	case []order.Detail:
 		if !m.orderManager.IsRunning() {
 			return nil
 		}
 		for x := range d {
-			if !m.orderManager.Exists(&d[x]) {
-				err := m.orderManager.Add(&d[x])
-				if err != nil {
-					return err
-				}
-				m.printOrderSummary(&d[x], false)
-			} else {
-				od, err := m.orderManager.GetByExchangeAndID(d[x].Exchange, d[x].OrderID)
-				if err != nil {
-					return err
-				}
-				err = od.UpdateOrderFromDetail(&d[x])
-				if err != nil {
-					return err
-				}
-				err = m.orderManager.UpdateExistingOrder(od)
-				if err != nil {
-					return err
-				}
-				m.printOrderSummary(od, true)
+			if err := m.handleWebsocketOrder(&d[x]); err != nil {
+				return err
 			}
 		}
 	case order.ClassificationError:
@@ -492,10 +453,47 @@ func (m *WebsocketRoutineManager) FormatCurrency(p currency.Pair) currency.Pair 
 	return p.Format(*m.currencyConfig.CurrencyPairFormat)
 }
 
+type wsOrderUpserter interface {
+	UpsertWebsocketOrder(od *order.Detail, wantCopy bool) (updated *order.Detail, isUpdate bool, err error)
+}
+
+func (m *WebsocketRoutineManager) handleWebsocketOrder(d *order.Detail) error {
+	debugEnabled := m != nil && m.state.Load() != stoppedState && log.DebugEnabled(log.WebsocketMgr)
+	if upserter, ok := m.orderManager.(wsOrderUpserter); ok {
+		od, isUpdate, err := upserter.UpsertWebsocketOrder(d, debugEnabled)
+		if err != nil {
+			return err
+		}
+		if debugEnabled {
+			m.printOrderSummary(od, isUpdate)
+		}
+		return nil
+	}
+	if !m.orderManager.Exists(d) {
+		if err := m.orderManager.Add(d); err != nil {
+			return err
+		}
+		m.printOrderSummary(d, false)
+		return nil
+	}
+	od, err := m.orderManager.GetByExchangeAndID(d.Exchange, d.OrderID)
+	if err != nil {
+		return err
+	}
+	if err := od.UpdateOrderFromDetail(d); err != nil {
+		return err
+	}
+	if err := m.orderManager.UpdateExistingOrder(od); err != nil {
+		return err
+	}
+	m.printOrderSummary(od, true)
+	return nil
+}
+
 // printOrderSummary this function will be deprecated when a order manager
 // update is done.
 func (m *WebsocketRoutineManager) printOrderSummary(o *order.Detail, isUpdate bool) {
-	if m == nil || m.state.Load() == stoppedState || o == nil {
+	if m == nil || m.state.Load() == stoppedState || o == nil || !log.DebugEnabled(log.WebsocketMgr) {
 		return
 	}
 
@@ -544,7 +542,15 @@ func (m *WebsocketRoutineManager) registerWebsocketDataHandler(fn WebsocketDataH
 	m.mu.Lock()
 	// Push front so that any registered data handler has first preference
 	// over the GCT default handler.
-	m.dataHandlers = append([]WebsocketDataHandler{fn}, m.dataHandlers...)
+	var updated []WebsocketDataHandler
+	if existing := m.dataHandlers.Load(); existing != nil {
+		updated = make([]WebsocketDataHandler, 0, len(*existing)+1)
+		updated = append(updated, fn)
+		updated = append(updated, *existing...)
+	} else {
+		updated = []WebsocketDataHandler{fn}
+	}
+	m.dataHandlers.Store(&updated)
 	m.mu.Unlock()
 	return nil
 }
@@ -559,7 +565,8 @@ func (m *WebsocketRoutineManager) setWebsocketDataHandler(fn WebsocketDataHandle
 		return errNilWebsocketDataHandlerFunction
 	}
 	m.mu.Lock()
-	m.dataHandlers = []WebsocketDataHandler{fn}
+	updated := []WebsocketDataHandler{fn}
+	m.dataHandlers.Store(&updated)
 	m.mu.Unlock()
 	return nil
 }

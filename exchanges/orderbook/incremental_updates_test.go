@@ -84,6 +84,52 @@ func TestProcessUpdate(t *testing.T) {
 	d.validateOrderbook = false // Disable verification
 	err = d.ProcessUpdate(&Update{UpdateTime: time.Now(), Asks: Levels{{Price: 1337.5, Amount: 69420, ID: 69420}}, ExpectedChecksum: 1337, GenerateChecksum: func(*Book) uint32 { return 1337 }})
 	require.NoError(t, err, "must not error when ValidateOrderbook is false")
+
+	t.Run("atomic last update ID check", func(t *testing.T) {
+		t.Parallel()
+		d := NewDepth(id)
+		require.NoError(t, d.LoadSnapshot(newSnapshot(5)), "LoadSnapshot must not error")
+		err := d.ProcessUpdate(&Update{
+			UpdateTime:           time.Now(),
+			UpdateID:             2,
+			CheckLastUpdateID:    true,
+			ExpectedLastUpdateID: 1,
+			Asks:                 Levels{{Price: 1337.5, Amount: 2}},
+		})
+		require.NoError(t, err, "ProcessUpdate must succeed when ExpectedLastUpdateID matches")
+
+		err = d.ProcessUpdate(&Update{
+			UpdateTime:           time.Now(),
+			UpdateID:             5,
+			CheckLastUpdateID:    true,
+			ExpectedLastUpdateID: 4,
+			Asks:                 Levels{{Price: 1337.25, Amount: 3}},
+		})
+		require.ErrorIs(t, err, ErrUpdateIDMismatch, "ProcessUpdate must fail with ErrUpdateIDMismatch on sequence gap")
+		lastID, err := d.LastUpdateID()
+		require.NoError(t, err, "LastUpdateID must not error after mismatch")
+		assert.Equal(t, int64(2), lastID, "mismatched update should not advance LastUpdateID")
+	})
+
+	t.Run("incremental validation catches invalid steady-state updates", func(t *testing.T) {
+		t.Parallel()
+		d := NewDepth(id)
+		d.validateOrderbook = true
+		require.NoError(t, d.LoadSnapshot(newSnapshot(5)), "LoadSnapshot must not error")
+		// First update establishes the validated steady-state flag.
+		require.NoError(t, d.ProcessUpdate(&Update{
+			UpdateTime: time.Now(),
+			UpdateID:   2,
+			Asks:       Levels{{Price: 1337.5, Amount: 2}},
+		}), "initial ProcessUpdate must succeed")
+		// Subsequent steady-state update with zero price must still be rejected.
+		err := d.ProcessUpdate(&Update{
+			UpdateTime: time.Now(),
+			UpdateID:   3,
+			Asks:       Levels{{Price: 0, Amount: 1}},
+		})
+		assert.ErrorIs(t, err, ErrPriceZero, "steady-state ProcessUpdate should still reject zero-price levels")
+	})
 }
 
 func TestUpdate(t *testing.T) {

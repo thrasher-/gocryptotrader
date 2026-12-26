@@ -907,33 +907,43 @@ func TestGetAccountFundingHistory(t *testing.T) {
 
 func TestGetWithdrawalsHistory(t *testing.T) {
 	t.Parallel()
+	const (
+		testLimit     = 5
+		testMaxOffset = 15
+	)
 	t.Run("paging", func(t *testing.T) {
 		t.Parallel()
 		ex, requests := pagedTestExchange(t, "/api/v2/withdrawal-requests/", func(params url.Values) string {
 			offset := pageOffset(t, params)
-			return idList(`{"id":%d,"currency":"BTC","status":2,"type":1}`, offset+1, min(offset+maxResultLimit, 1500))
+			return idList(`{"id":%d,"currency":"BTC","status":2,"type":1}`, offset+1, min(offset+testLimit, 8))
 		})
+		assert.Equal(t, uint64(maxResultLimit), ex.pageLimit(), "default pageLimit should match maxResultLimit")
+		assert.Equal(t, uint64(maxResultOffset), ex.maxOffset(), "default maxOffset should match maxResultOffset")
+		ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
+
 		history, err := ex.GetWithdrawalsHistory(t.Context(), currency.BTC, asset.Spot)
 		require.NoError(t, err, "GetWithdrawalsHistory must not error")
-		require.Len(t, history, 1500, "GetWithdrawalsHistory must return every withdrawal")
-		assert.Equal(t, "1500", history[1499].TransferID, "GetWithdrawalsHistory should return the withdrawals in order")
+		require.Len(t, history, 8, "GetWithdrawalsHistory must return every withdrawal")
+		assert.Equal(t, "8", history[7].TransferID, "GetWithdrawalsHistory should return the withdrawals in order")
 		assert.Equal(t, []url.Values{
-			{"limit": {"1000"}, "offset": {"0"}, "timedelta": {"50000000"}},
-			{"limit": {"1000"}, "offset": {"1000"}, "timedelta": {"50000000"}},
+			{"limit": {"5"}, "offset": {"0"}, "timedelta": {"50000000"}},
+			{"limit": {"5"}, "offset": {"5"}, "timedelta": {"50000000"}},
 		}, requests(), "GetWithdrawalsHistory should request each page by offset over the longest time delta")
 
 		ex, requests = pagedTestExchange(t, "/api/v2/withdrawal-requests/", func(url.Values) string {
-			return idList(`{"id":%d,"currency":"BTC"}`, 1, maxResultLimit)
+			return idList(`{"id":%d,"currency":"BTC"}`, 1, testLimit)
 		})
+		ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 		history, err = ex.GetWithdrawalsHistory(t.Context(), currency.EMPTYCODE, asset.Spot)
 		require.NoError(t, err, "GetWithdrawalsHistory must not error when the offset is not applied")
-		assert.Len(t, history, maxResultLimit, "GetWithdrawalsHistory should not repeat withdrawals")
+		assert.Len(t, history, testLimit, "GetWithdrawalsHistory should not repeat withdrawals")
 		assert.Len(t, requests(), 2, "GetWithdrawalsHistory should stop at a page without new withdrawals")
 
 		ex, _ = pagedTestExchange(t, "/api/v2/withdrawal-requests/", func(params url.Values) string {
 			offset := pageOffset(t, params)
-			return idList(`{"id":%d,"currency":"BTC"}`, offset+1, offset+maxResultLimit)
+			return idList(`{"id":%d,"currency":"BTC"}`, offset+1, offset+testLimit)
 		})
+		ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 		_, err = ex.GetWithdrawalsHistory(t.Context(), currency.BTC, asset.Spot)
 		assert.ErrorIs(t, err, errInvalidOffset, "GetWithdrawalsHistory should error when the withdrawals exceed the maximum offset")
 	})
@@ -941,14 +951,15 @@ func TestGetWithdrawalsHistory(t *testing.T) {
 		t.Parallel()
 		ex, requests := pagedTestExchange(t, "/api/v2/withdrawal-requests/", func(params url.Values) string {
 			offset := pageOffset(t, params)
-			if offset < maxResultOffset {
-				return idList(`{"id":%d,"currency":"BTC"}`, offset+1, offset+maxResultLimit)
+			if offset < testMaxOffset {
+				return idList(`{"id":%d,"currency":"BTC"}`, offset+1, offset+testLimit)
 			}
 			return idList(`{"id":%d,"currency":"BTC"}`, offset+1, offset+1)
 		})
+		ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 		history, err := ex.GetWithdrawalsHistory(t.Context(), currency.EMPTYCODE, asset.Spot)
 		require.NoError(t, err, "GetWithdrawalsHistory must read the page at the maximum offset")
-		require.Len(t, history, maxResultOffset+1, "GetWithdrawalsHistory must return the page at the maximum offset")
+		require.Len(t, history, testMaxOffset+1, "GetWithdrawalsHistory must return the page at the maximum offset")
 		for i := range history {
 			if id := strconv.Itoa(i + 1); history[i].TransferID != id {
 				assert.Failf(t, "GetWithdrawalsHistory should return every withdrawal in order", "withdrawal %s is %s", id, history[i].TransferID)
@@ -956,8 +967,8 @@ func TestGetWithdrawalsHistory(t *testing.T) {
 			}
 		}
 		received := requests()
-		require.Len(t, received, maxResultOffset/maxResultLimit+1, "GetWithdrawalsHistory must request each page once")
-		assert.Equal(t, strconv.Itoa(maxResultOffset), received[len(received)-1].Get("offset"), "GetWithdrawalsHistory should request the last page at the maximum offset")
+		require.Len(t, received, testMaxOffset/testLimit+1, "GetWithdrawalsHistory must request each page once")
+		assert.Equal(t, strconv.Itoa(testMaxOffset), received[len(received)-1].Get("offset"), "GetWithdrawalsHistory should request the last page at the maximum offset")
 	})
 
 	sharedtestvalues.SkipLiveTestIfCredentialsUnset(t, e, mockTests)
@@ -4267,47 +4278,54 @@ func pageOffset(t *testing.T, params url.Values) uint64 {
 
 func TestAllUserTransactions(t *testing.T) {
 	t.Parallel()
+	const (
+		testLimit     = 5
+		testMaxOffset = 15
+	)
 	ex, requests := pagedTestExchange(t, "/api/v2/user_transactions/", func(params url.Values) string {
 		offset := pageOffset(t, params)
-		return idList(`{"id":%d}`, offset+1, min(offset+maxResultLimit, 1500))
+		return idList(`{"id":%d}`, offset+1, min(offset+testLimit, 8))
 	})
-	txs, err := ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: maxResultLimit, Sort: SortAscending})
+	ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
+	txs, err := ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: testLimit, Sort: SortAscending})
 	require.NoError(t, err, "allUserTransactions must not error")
-	require.Len(t, txs, 1500, "allUserTransactions must return every transaction")
-	assert.Equal(t, uint64(1500), txs[1499].ID, "allUserTransactions should return the transactions in order")
+	require.Len(t, txs, 8, "allUserTransactions must return every transaction")
+	assert.Equal(t, uint64(8), txs[7].ID, "allUserTransactions should return the transactions in order")
 	assert.Equal(t, []url.Values{
-		{"limit": {"1000"}, "sort": {"asc"}},
-		{"limit": {"1000"}, "offset": {"1000"}, "sort": {"asc"}},
+		{"limit": {"5"}, "sort": {"asc"}},
+		{"limit": {"5"}, "offset": {"5"}, "sort": {"asc"}},
 	}, requests(), "allUserTransactions should request each page by offset")
 
 	ex, requests = pagedTestExchange(t, "/api/v2/user_transactions/", func(url.Values) string {
-		return idList(`{"id":%d}`, 1, maxResultLimit)
+		return idList(`{"id":%d}`, 1, testLimit)
 	})
-	txs, err = ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: maxResultLimit, Sort: SortAscending})
+	ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
+	txs, err = ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: testLimit, Sort: SortAscending})
 	require.NoError(t, err, "allUserTransactions must not error when the offset is not applied")
-	assert.Len(t, txs, maxResultLimit, "allUserTransactions should not repeat transactions")
+	assert.Len(t, txs, testLimit, "allUserTransactions should not repeat transactions")
 	assert.Len(t, requests(), 2, "allUserTransactions should stop at a page without new transactions")
 
 	// Past the maximum offset the pages continue from the last transaction's ID, which this venue ignores
 	ex, requests = pagedTestExchange(t, "/api/v2/user_transactions/", func(params url.Values) string {
 		offset := pageOffset(t, params)
-		return idList(`{"id":%d}`, offset+1, offset+maxResultLimit)
+		return idList(`{"id":%d}`, offset+1, offset+testLimit)
 	})
-	_, err = ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: maxResultLimit, Sort: SortAscending})
+	ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
+	_, err = ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: testLimit, Sort: SortAscending})
 	assert.ErrorIs(t, err, errInvalidOffset, "allUserTransactions should error when the transactions after the maximum offset are not returned")
 	received := requests()
-	require.Len(t, received, maxResultOffset/maxResultLimit+2, "allUserTransactions must stop at a page from a transaction ID without new transactions")
-	assert.Equal(t, url.Values{"limit": {"1000"}, "offset": {"200000"}, "sort": {"asc"}}, received[len(received)-2], "allUserTransactions should page by offset up to the maximum offset")
-	assert.Equal(t, url.Values{"limit": {"1000"}, "since_id": {"201000"}, "sort": {"asc"}}, received[len(received)-1], "allUserTransactions should continue from the last transaction's ID")
+	require.Len(t, received, testMaxOffset/testLimit+2, "allUserTransactions must stop at a page from a transaction ID without new transactions")
+	assert.Equal(t, url.Values{"limit": {"5"}, "offset": {"15"}, "sort": {"asc"}}, received[len(received)-2], "allUserTransactions should page by offset up to the maximum offset")
+	assert.Equal(t, url.Values{"limit": {"5"}, "since_id": {"20"}, "sort": {"asc"}}, received[len(received)-1], "allUserTransactions should continue from the last transaction's ID")
 
 	// How the API applies since_id is not documented, so both an inclusive and an exclusive ID are paged through
-	const transactions = 230500
+	const transactions = 27
 	for _, inclusive := range []bool{true, false} {
 		t.Run("since ID inclusive "+strconv.FormatBool(inclusive), func(t *testing.T) {
 			t.Parallel()
 			ex, requests := pagedTestExchange(t, "/api/v2/user_transactions/", func(params url.Values) string {
 				offset := pageOffset(t, params)
-				assert.LessOrEqual(t, offset, uint64(maxResultOffset), "offset should not exceed the maximum")
+				assert.LessOrEqual(t, offset, uint64(testMaxOffset), "offset should not exceed the maximum")
 				first := offset + 1
 				if sinceID := params.Get("since_id"); sinceID != "" {
 					assert.Zero(t, offset, "a page from a transaction ID should not skip transactions")
@@ -4318,9 +4336,10 @@ func TestAllUserTransactions(t *testing.T) {
 						first++
 					}
 				}
-				return idList(`{"id":%d}`, first, min(first+maxResultLimit-1, transactions))
+				return idList(`{"id":%d}`, first, min(first+testLimit-1, transactions))
 			})
-			txs, err := ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: maxResultLimit, Sort: SortAscending})
+			ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
+			txs, err := ex.allUserTransactions(t.Context(), &UserTransactionsRequest{Limit: testLimit, Sort: SortAscending})
 			require.NoError(t, err, "allUserTransactions must not error past the maximum offset")
 			require.Len(t, txs, transactions, "allUserTransactions must return every transaction once")
 			for i := range txs {
@@ -4328,30 +4347,37 @@ func TestAllUserTransactions(t *testing.T) {
 					break
 				}
 			}
-			assert.Len(t, requests(), 231, "allUserTransactions should request each transaction's page once")
+			// 4 offset pages (1..20) + 2 since_id pages (inclusive: 20..24, 24..27; exclusive: 21..25, 26..27).
+			assert.Len(t, requests(), 6, "allUserTransactions should request each transaction's page once")
 		})
 	}
 }
 
 func TestAllCryptoTransactions(t *testing.T) {
 	t.Parallel()
+	const (
+		testLimit     = 5
+		testMaxOffset = 15
+	)
 	ex, requests := pagedTestExchange(t, "/api/v2/crypto-transactions/", func(params url.Values) string {
 		offset := pageOffset(t, params)
 		withdrawals := `[{"txid":"1"},{"txid":"2"}]`
 		if offset > 0 {
 			withdrawals = `[{"txid":"3"}]`
 		}
-		return `{"deposits":` + idList(`{"id":%d}`, offset+1, min(offset+maxResultLimit, 1200)) + `,"withdrawals":` + withdrawals + `,"ripple_iou_transactions":[]}`
+		return `{"deposits":` + idList(`{"id":%d}`, offset+1, min(offset+testLimit, 7)) + `,"withdrawals":` + withdrawals + `,"ripple_iou_transactions":[]}`
 	})
+	ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 	txs, err := ex.allCryptoTransactions(t.Context())
 	require.NoError(t, err, "allCryptoTransactions must not error")
-	assert.Len(t, txs.Deposits, 1200, "allCryptoTransactions should return every deposit")
+	assert.Len(t, txs.Deposits, 7, "allCryptoTransactions should return every deposit")
 	assert.Len(t, txs.Withdrawals, 3, "allCryptoTransactions should return the withdrawals of every page")
-	assert.Equal(t, []url.Values{{"limit": {"1000"}}, {"limit": {"1000"}, "offset": {"1000"}}}, requests(), "allCryptoTransactions should request pages until no list is full")
+	assert.Equal(t, []url.Values{{"limit": {"5"}}, {"limit": {"5"}, "offset": {"5"}}}, requests(), "allCryptoTransactions should request pages until no list is full")
 
 	ex, _ = pagedTestExchange(t, "/api/v2/crypto-transactions/", func(url.Values) string {
-		return `{"deposits":[],"withdrawals":[],"ripple_iou_transactions":` + idList(`{"txid":"%d"}`, 1, maxResultLimit) + `}`
+		return `{"deposits":[],"withdrawals":[],"ripple_iou_transactions":` + idList(`{"txid":"%d"}`, 1, testLimit) + `}`
 	})
+	ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 	_, err = ex.allCryptoTransactions(t.Context())
 	assert.ErrorIs(t, err, errInvalidOffset, "allCryptoTransactions should error when the transactions exceed the maximum offset")
 
@@ -4359,15 +4385,16 @@ func TestAllCryptoTransactions(t *testing.T) {
 		t.Parallel()
 		ex, requests := pagedTestExchange(t, "/api/v2/crypto-transactions/", func(params url.Values) string {
 			offset := pageOffset(t, params)
-			last := offset + maxResultLimit
-			if offset >= maxResultOffset {
+			last := offset + testLimit
+			if offset >= testMaxOffset {
 				last = offset + 1
 			}
 			return `{"deposits":` + idList(`{"id":%d}`, offset+1, last) + `,"withdrawals":[],"ripple_iou_transactions":[]}`
 		})
+		ex.resultPageLimit, ex.resultMaxOffset = testLimit, testMaxOffset
 		all, err := ex.allCryptoTransactions(t.Context())
 		require.NoError(t, err, "allCryptoTransactions must read the page at the maximum offset")
-		require.Len(t, all.Deposits, maxResultOffset+1, "allCryptoTransactions must return the page at the maximum offset")
+		require.Len(t, all.Deposits, testMaxOffset+1, "allCryptoTransactions must return the page at the maximum offset")
 		for i := range all.Deposits {
 			if id := uint64(i + 1); all.Deposits[i].ID != id {
 				assert.Failf(t, "allCryptoTransactions should return every deposit in order", "deposit %d is %d", id, all.Deposits[i].ID)
@@ -4377,13 +4404,14 @@ func TestAllCryptoTransactions(t *testing.T) {
 		assert.Empty(t, all.Withdrawals, "allCryptoTransactions should return no withdrawals")
 		assert.Empty(t, all.RippleIOUTransactions, "allCryptoTransactions should return no Ripple IOU transactions")
 		received := requests()
-		require.Len(t, received, maxResultOffset/maxResultLimit+1, "allCryptoTransactions must request each page once")
-		assert.Equal(t, strconv.Itoa(maxResultOffset), received[len(received)-1].Get("offset"), "allCryptoTransactions should request the last page at the maximum offset")
+		require.Len(t, received, testMaxOffset/testLimit+1, "allCryptoTransactions must request each page once")
+		assert.Equal(t, strconv.Itoa(testMaxOffset), received[len(received)-1].Get("offset"), "allCryptoTransactions should request the last page at the maximum offset")
 	})
 }
 
 func TestAllDerivativesTrades(t *testing.T) {
 	t.Parallel()
+	const testLimit = 5
 	ex, requests := pagedTestExchange(t, "/api/v2/trade_history/btcusd-perp/", func(params url.Values) string {
 		first := uint64(1)
 		if afterID := params.Get("after_id"); afterID != "" {
@@ -4392,22 +4420,24 @@ func TestAllDerivativesTrades(t *testing.T) {
 			first, err = strconv.ParseUint(afterID, 10, 64)
 			assert.NoError(t, err, "ParseUint should not error")
 		}
-		return idList(`{"trade_id":"%d"}`, first, min(first+maxResultLimit-1, 1500))
+		return idList(`{"trade_id":"%d"}`, first, min(first+testLimit-1, 8))
 	})
-	trades, err := ex.allDerivativesTrades(t.Context(), &DerivativesTradeHistoryRequest{Pair: perpetualPair, Limit: maxResultLimit, Sort: SortAscending})
+	ex.resultPageLimit = testLimit
+	trades, err := ex.allDerivativesTrades(t.Context(), &DerivativesTradeHistoryRequest{Pair: perpetualPair, Limit: testLimit, Sort: SortAscending})
 	require.NoError(t, err, "allDerivativesTrades must not error")
-	require.Len(t, trades, 1500, "allDerivativesTrades must return every trade once")
-	assert.Equal(t, uint64(1500), trades[1499].TradeID, "allDerivativesTrades should return the trades in order")
+	require.Len(t, trades, 8, "allDerivativesTrades must return every trade once")
+	assert.Equal(t, uint64(8), trades[7].TradeID, "allDerivativesTrades should return the trades in order")
 	assert.Equal(t, []url.Values{
-		{"limit": {"1000"}, "sort": {"asc"}},
-		{"after_id": {"1000"}, "limit": {"1000"}, "sort": {"asc"}},
+		{"limit": {"5"}, "sort": {"asc"}},
+		{"after_id": {"5"}, "limit": {"5"}, "sort": {"asc"}},
 	}, requests(), "allDerivativesTrades should request each page after the last trade")
 
 	ex, requests = pagedTestExchange(t, "/api/v2/trade_history/btcusd-perp/", func(url.Values) string {
-		return idList(`{"trade_id":"%d"}`, 1, maxResultLimit)
+		return idList(`{"trade_id":"%d"}`, 1, testLimit)
 	})
-	trades, err = ex.allDerivativesTrades(t.Context(), &DerivativesTradeHistoryRequest{Pair: perpetualPair, Limit: maxResultLimit, Sort: SortAscending})
+	ex.resultPageLimit = testLimit
+	trades, err = ex.allDerivativesTrades(t.Context(), &DerivativesTradeHistoryRequest{Pair: perpetualPair, Limit: testLimit, Sort: SortAscending})
 	require.NoError(t, err, "allDerivativesTrades must not error when the trade ID is not applied")
-	assert.Len(t, trades, maxResultLimit, "allDerivativesTrades should not repeat trades")
+	assert.Len(t, trades, testLimit, "allDerivativesTrades should not repeat trades")
 	assert.Len(t, requests(), 2, "allDerivativesTrades should stop at a page without new trades")
 }

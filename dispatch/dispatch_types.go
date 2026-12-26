@@ -30,7 +30,7 @@ type Dispatcher struct {
 	// See relayer() method below.
 	routes map[uuid.UUID][]chan any
 	// routesMtx protects the routes variable ensuring acceptable read/write access
-	routesMtx sync.Mutex
+	routesMtx sync.RWMutex
 
 	// Persistent buffered job queue for relayers
 	jobs chan job

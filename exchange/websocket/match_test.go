@@ -31,6 +31,17 @@ func TestMatch(t *testing.T) {
 	assert.False(t, match.IncomingWithData("hello", load), "Should not match with matching message and signature")
 
 	assert.Len(t, ch, 1, "Channel should have 1 items, 1 was already read above")
+
+	t.Run("clones incoming buffer", func(t *testing.T) {
+		t.Parallel()
+		m := NewMatch()
+		c, err := m.Set("buf", 1)
+		require.NoError(t, err, "Set must not error")
+		buf := []byte("original")
+		require.True(t, m.IncomingWithData("buf", buf), "IncomingWithData must match")
+		copy(buf, "mutated!")
+		assert.Equal(t, "original", string(<-c), "matched payload should be isolated from caller buffer reuse")
+	})
 }
 
 func TestRemoveSignature(t *testing.T) {

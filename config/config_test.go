@@ -1677,6 +1677,18 @@ func TestConfigFixturesUseLatestVersion(t *testing.T) {
 	}
 }
 
+// assertJSONEqual compares two JSON documents by canonicalising both in place before falling back to assert.JSONEqf
+// on a mismatch for a readable diff
+func assertJSONEqual(t *testing.T, expected, actual []byte, msg string, args ...any) {
+	t.Helper()
+	exp := json.RawMessage(bytes.Clone(expected))
+	act := json.RawMessage(bytes.Clone(actual))
+	if exp.Canonicalize() == nil && act.Canonicalize() == nil && bytes.Equal(exp, act) {
+		return
+	}
+	assert.JSONEqf(t, string(expected), string(actual), msg, args...)
+}
+
 // TestConfigFixturesRoundTrip downgrades each config fixture to every earlier version and upgrades it back, so a version
 // that changes settings it should leave alone fails here
 func TestConfigFixturesRoundTrip(t *testing.T) {
@@ -1695,7 +1707,7 @@ func TestConfigFixturesRoundTrip(t *testing.T) {
 				assertEndpointsDropped(t, fixture, saved, version)
 				upgraded, err := versions.Manager.Deploy(t.Context(), saved, versions.UseLatestVersion)
 				require.NoErrorf(t, err, "Deploy must upgrade the config from version %d", version)
-				assert.JSONEqf(t, string(restoredFixture(t, fixture, version)), string(upgraded), "Deploy should restore the config after a round trip through version %d", version)
+				assertJSONEqual(t, restoredFixture(t, fixture, version), upgraded, "Deploy should restore the config after a round trip through version %d", version)
 			})
 		}
 		// Custom values for the dropped endpoints, paths ending in a slash on hosts of their own or on the default host, go
@@ -1749,7 +1761,7 @@ func TestConfigFixturesRoundTrip(t *testing.T) {
 					upgraded, err := versions.Manager.Deploy(t.Context(), bytes.Clone(saved), versions.UseLatestVersion)
 					require.NoErrorf(t, err, "Deploy must bring the config saved at version %d to the latest version", floor)
 					restored := restoredFixture(t, customised, floor)
-					assert.JSONEqf(t, string(restored), string(upgraded), "Deploy should restore the expected config after a round trip through version %d", floor)
+					assertJSONEqual(t, restored, upgraded, "Deploy should restore the expected config after a round trip through version %d", floor)
 					// JSONEq compares numbers as float64, while the loader decodes each into its field's type
 					var expected Config
 					require.NoError(t, json.Unmarshal(restored, &expected), "Unmarshal must decode the config")

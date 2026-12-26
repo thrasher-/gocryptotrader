@@ -169,6 +169,16 @@ func (d *Dispatcher) isRunning() bool {
 	return d.running
 }
 
+// sendAsync delivers data to a slow subscriber without causing the caller's job value to escape on the fast path.
+func (d *Dispatcher) sendAsync(p chan any, data any) {
+	d.wg.Go(func() {
+		select {
+		case p <- data:
+		case <-d.shutdown: // Avoids race on blocking consumer when we go to stop
+		}
+	})
+}
+
 // relayer routine relays communications across the defined routes.
 func (d *Dispatcher) relayer() {
 	for {
@@ -179,11 +189,13 @@ func (d *Dispatcher) relayer() {
 				// every real job created has an ID set
 				continue
 			}
-			d.routesMtx.Lock()
+			var blockedBuf [4]chan any
+			blocked := blockedBuf[:0]
+			d.routesMtx.RLock()
 			pipes, ok := d.routes[j.ID]
 			if !ok {
 				log.Warnf(log.DispatchMgr, "%v: %v\n", errDispatcherUUIDNotFoundInRouteList, j.ID)
-				d.routesMtx.Unlock()
+				d.routesMtx.RUnlock()
 				continue
 			}
 			for i := range pipes {
@@ -193,14 +205,12 @@ func (d *Dispatcher) relayer() {
 					continue
 				default:
 				}
-				d.wg.Go(func() {
-					select {
-					case p <- j.Data:
-					case <-d.shutdown: // Avoids race on blocking consumer when we go to stop
-					}
-				})
+				blocked = append(blocked, p)
 			}
-			d.routesMtx.Unlock()
+			d.routesMtx.RUnlock()
+			for _, p := range blocked {
+				d.sendAsync(p, j.Data)
+			}
 		case <-d.shutdown:
 			d.wg.Done()
 			return
@@ -222,6 +232,13 @@ func (d *Dispatcher) publish(id uuid.UUID, data any) error {
 	defer d.m.RUnlock()
 
 	if !d.running {
+		return nil
+	}
+
+	d.routesMtx.RLock()
+	hasSubscribers := len(d.routes[id]) > 0
+	d.routesMtx.RUnlock()
+	if !hasSubscribers {
 		return nil
 	}
 

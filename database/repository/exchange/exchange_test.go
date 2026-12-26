@@ -162,6 +162,7 @@ func TestLoadCSV(t *testing.T) {
 // TestRenameGateIOMigration runs the rename migration on SQLite, from the schema the migration before it leaves, and
 // checks which exchange rows remain, by name and ID, after migrating up and then down
 func TestRenameGateIOMigration(t *testing.T) {
+	// Serial, as goose.Run writes a package-level dialect variable without synchronisation.
 	// Each row an exchange's history keeps in another table, as a statement taking the exchange's ID
 	history := map[string]string{
 		"candle":           `INSERT INTO candle (id, exchange_name_id, Base, Quote, Interval, Timestamp, Open, High, Low, Close, Volume, Asset) VALUES ('candle-%[1]s', '%[1]s', 'BTC', 'USDT', '60', '2026-10-23 00:00:00', 1, 1, 1, 1, 1, 'spot')`,
@@ -182,8 +183,10 @@ func TestRenameGateIOMigration(t *testing.T) {
 	}
 	run := func(t *testing.T, tc scenario) {
 		t.Helper()
-		db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "rename.db"))
+		db, err := sql.Open("sqlite3", ":memory:")
 		require.NoError(t, err, "Open must not error")
+		// Keep a single connection so every query and migration runs against the same in-memory database.
+		db.SetMaxOpenConns(1)
 		t.Cleanup(func() { assert.NoError(t, db.Close(), "Close should not error") })
 		exec := func(statements []string) {
 			t.Helper()

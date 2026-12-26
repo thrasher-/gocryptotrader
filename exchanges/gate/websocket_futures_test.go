@@ -651,6 +651,22 @@ func TestProcessPositionCloseData(t *testing.T) {
 			assert.Equal(t, order.Long, positions[0].LatestDirection, "latest direction should be preserved")
 		})
 	}
+
+	t.Run("usdt margined close", func(t *testing.T) {
+		t.Parallel()
+		ex := new(Exchange)
+		require.NoError(t, testexch.Setup(ex), "Test instance Setup must not error")
+		payload := []byte(`{"time":1541505434,"channel":"futures.position_closes","event":"update","result":[{"contract":"BTC_USDT","pnl":12.5,"side":"short","text":"web","time":1547198562,"time_ms":1547198562123,"user":"211xxxx"}]}`)
+		require.NoError(t, ex.processPositionCloseData(t.Context(), payload, asset.USDTMarginedFutures),
+			"processPositionCloseData must process the USDT-margined close update")
+		require.Len(t, ex.Websocket.DataHandler.C, 1, "processPositionCloseData must relay the close update")
+		message := <-ex.Websocket.DataHandler.C
+		positions, ok := message.Data.([]futures.Position)
+		require.True(t, ok, "position close must emit canonical futures positions")
+		require.Len(t, positions, 1, "position close must emit one position")
+		assert.Equal(t, asset.USDTMarginedFutures, positions[0].Asset, "position asset should preserve USDT-margined futures")
+		assert.Equal(t, order.Short, positions[0].OpeningDirection, "opening direction should be preserved")
+	})
 }
 
 func TestProcessFuturesCandlesticks(t *testing.T) {
@@ -860,6 +876,7 @@ func TestGenerateFuturesDefaultSubscriptions(t *testing.T) {
 	e.SetCredentials(&accounts.Credentials{Key: "key", Secret: "secret"})
 	e.Websocket.SetCanUseAuthenticatedEndpoints(true)
 	e.setFuturesUserID("key", currency.USDT, "20011")
+	e.setOptionsUserID("key", 20011)
 	continueBootstrap, err := e.Bootstrap(t.Context())
 	require.NoError(t, err, "Bootstrap must not error")
 	assert.True(t, continueBootstrap, "Bootstrap should continue with common startup actions")
@@ -957,6 +974,7 @@ func TestPreConnectWiring(t *testing.T) {
 	ex.Config.ConnectionMonitorDelay = time.Hour
 	ex.Websocket = sharedtestvalues.NewTestWebsocket()
 	require.NoError(t, ex.Setup(ex.Config), "Setup must not error with a long connection monitor delay")
+	t.Cleanup(func() { _ = ex.Websocket.Disable() })
 
 	var accountRequests atomic.Int64
 	var healthy atomic.Bool
@@ -966,8 +984,8 @@ func TestPreConnectWiring(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		_, err := w.Write([]byte(`{"user":20011}`))
-		assert.NoError(t, err, "Mock futures account response should be written")
+		_, err := w.Write([]byte(`{"user":20011,"user_id":20011}`))
+		assert.NoError(t, err, "Mock account response should be written")
 	}))
 	require.NoError(t, ex.SetHTTPClient(rest.Client()), "SetHTTPClient must not error")
 	for endpoint := range ex.API.Endpoints.GetURLMap() {
@@ -987,16 +1005,18 @@ func TestPreConnectWiring(t *testing.T) {
 	ex.Websocket.SetCanUseAuthenticatedEndpoints(true)
 
 	require.Error(t, ex.Websocket.Connect(t.Context()), "Connect must fail against the rejecting mock")
-	assert.Equal(t, int64(2), accountRequests.Load(), "Connect should run futures account preparation for both settlement accounts")
-	assert.Empty(t, ex.getFuturesUserID("key", currency.USDT), "a failed lookup should leave the cache cold")
+	assert.Equal(t, int64(3), accountRequests.Load(), "Connect should run account preparation for both futures settlement accounts and options")
+	assert.Empty(t, ex.getFuturesUserID("key", currency.USDT), "a failed lookup should leave the futures cache cold")
+	assert.Zero(t, ex.getOptionsUserID("key"), "a failed lookup should leave the options cache cold")
 
 	healthy.Store(true)
 	require.Error(t, ex.Websocket.Connect(t.Context()), "Connect must fail against the rejecting mock")
-	assert.Equal(t, int64(4), accountRequests.Load(), "a later connection attempt should retry the failed lookup")
-	assert.Equal(t, "20011", ex.getFuturesUserID("key", currency.USDT), "a successful retry should populate the cache")
+	assert.Equal(t, int64(6), accountRequests.Load(), "a later connection attempt should retry the failed lookup")
+	assert.Equal(t, "20011", ex.getFuturesUserID("key", currency.USDT), "a successful retry should populate the futures cache")
+	assert.Equal(t, uint64(20011), ex.getOptionsUserID("key"), "a successful retry should populate the options cache")
 
 	require.Error(t, ex.Websocket.Connect(t.Context()), "Connect must fail against the rejecting mock")
-	assert.Equal(t, int64(4), accountRequests.Load(), "a warm cache should not perform further account requests")
+	assert.Equal(t, int64(6), accountRequests.Load(), "a warm cache should not perform further account requests")
 }
 
 func TestPrepareFuturesUserIDs(t *testing.T) {

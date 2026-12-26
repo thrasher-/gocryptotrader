@@ -139,7 +139,9 @@ func (e *Exchange) SetDefaults() {
 			"%s setting default endpoints error %v",
 			e.Name, err)
 	}
-	e.Websocket = websocket.NewManager()
+	if e.Websocket == nil {
+		e.Websocket = websocket.NewManager()
+	}
 	e.WebsocketResponseMaxLimit = exchange.DefaultWebsocketResponseMaxLimit
 	e.WebsocketResponseCheckTimeout = exchange.DefaultWebsocketResponseCheckTimeout
 }

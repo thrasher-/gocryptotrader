@@ -24,15 +24,15 @@ func (f *Number) UnmarshalJSON(data []byte) error {
 		*f = Number(0)
 		return nil
 	case 't', 'f': // true, false
-		return fmt.Errorf("%w: %s", errInvalidNumberValue, data)
+		return fmt.Errorf("%w: %s", errInvalidNumberValue, string(data))
 	case '"': // string
 		if len(data) < 2 || data[len(data)-1] != '"' {
-			return fmt.Errorf("%w: %s", errInvalidNumberValue, data)
+			return fmt.Errorf("%w: %s", errInvalidNumberValue, string(data))
 		}
 		data = data[1 : len(data)-1] // Naive Unquote
 	default: // Should be a number
 		if c != '-' && (c < '0' || c > '9') { // Invalid json syntax
-			return fmt.Errorf("%w: %s", errInvalidNumberValue, data)
+			return fmt.Errorf("%w: %s", errInvalidNumberValue, string(data))
 		}
 	}
 
@@ -43,10 +43,10 @@ func (f *Number) UnmarshalJSON(data []byte) error {
 
 	val, err := strconv.ParseFloat(string(data), 64)
 	if err != nil {
-		return fmt.Errorf("%w: %s", errInvalidNumberValue, data) // We don't use err; We know it's not valid and errInvalidNumberValue is clearer
+		return fmt.Errorf("%w: %s", errInvalidNumberValue, string(data)) // We don't use err; We know it's not valid and errInvalidNumberValue is clearer
 	}
 	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return fmt.Errorf("%w: %s", ErrNonFiniteNumber, data)
+		return fmt.Errorf("%w: %s", ErrNonFiniteNumber, string(data))
 	}
 
 	*f = Number(val)

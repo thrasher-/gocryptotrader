@@ -485,7 +485,7 @@ func TestProcessOrderbookUpdateWithSnapshot(t *testing.T) {
 	err = e.Websocket.AddSubscriptions(conn, subs...)
 	require.NoError(t, err)
 
-	e.wsOBResubMgr.lookup[key.PairAsset{Base: currency.BTC.Item, Quote: currency.USDT.Item, Asset: asset.Spot}] = true
+	e.wsOBResubMgr.markResubscribing(currency.NewBTCUSDT(), asset.Spot)
 
 	ctx := t.Context()
 	// Cases build on e's orderbook and resubscription state, so run in order

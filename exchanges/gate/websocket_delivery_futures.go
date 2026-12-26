@@ -67,16 +67,17 @@ func (e *Exchange) GenerateDeliveryFuturesDefaultSubscriptions(ctx context.Conte
 	var subscriptions subscription.List
 	for i := range channelsToSubscribe {
 		for j := range pairs {
-			params := make(map[string]any)
+			var params map[string]any
 			switch channelsToSubscribe[i] {
 			case futuresOrderbookChannel:
-				params["limit"] = 20
-				params["interval"] = "0"
+				params = map[string]any{"limit": 20, intervalParamKey: "0"}
 			case futuresCandlesticksChannel:
-				params["interval"] = kline.FiveMin
+				params = map[string]any{intervalParamKey: kline.FiveMin}
 			case futuresOrderbookUpdateChannel:
-				params["frequency"] = kline.HundredMilliseconds
-				params["level"] = strconv.FormatUint(deliveryFuturesUpdateLimit, 10)
+				params = map[string]any{
+					"frequency": kline.HundredMilliseconds,
+					"level":     strconv.FormatUint(deliveryFuturesUpdateLimit, 10),
+				}
 			}
 			fPair, err := e.FormatExchangeCurrency(pairs[j], assetType)
 			if err != nil {

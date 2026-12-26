@@ -2,11 +2,13 @@
 package configversion
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/buger/jsonparser"
@@ -68,17 +70,55 @@ func migrate(tb testing.TB, r registry, v any, before, after, downgraded string)
 	assert.JSONEqf(tb, firstUpgrade, string(upgradedAgain), "Deploy should upgrade the downgraded config to the same version %d config", n)
 }
 
+var (
+	configFixtureBytes = sync.OnceValues(func() ([]byte, error) {
+		root, err := testutils.RootPathFromCWD()
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(filepath.Join(root, "testdata", "configtest.json"))
+	})
+	savedConfigsMu sync.Mutex
+	savedConfigs   map[uint16][]byte
+)
+
 // SavedConfig returns testdata/configtest.json as the given version saves it, downgraded through the registered versions
 // so that later migrations cannot leave it out of date
 func SavedConfig(tb testing.TB, version uint16) []byte {
 	tb.Helper()
-	root, err := testutils.RootPathFromCWD()
-	require.NoError(tb, err, "RootPathFromCWD must not error")
-	fixture, err := os.ReadFile(filepath.Join(root, "testdata", "configtest.json"))
+	fixture, err := configFixtureBytes()
 	require.NoError(tb, err, "ReadFile must load the config fixture")
-	saved, err := versions.Manager.Deploy(tb.Context(), fixture, version)
-	require.NoErrorf(tb, err, "Deploy must downgrade the config fixture to version %d", version)
-	return saved
+	latest, err := versions.Manager.Latest()
+	require.NoError(tb, err, "Latest must not error")
+	if version > latest {
+		_, err = versions.Manager.Deploy(tb.Context(), bytes.Clone(fixture), version)
+		require.NoErrorf(tb, err, "Deploy must downgrade the config fixture to version %d", version)
+		return nil
+	}
+
+	savedConfigsMu.Lock()
+	defer savedConfigsMu.Unlock()
+	if savedConfigs == nil {
+		savedConfigs = map[uint16][]byte{latest: fixture}
+	}
+	if cached, ok := savedConfigs[version]; ok {
+		return bytes.Clone(cached)
+	}
+	start := latest
+	for v := version + 1; v <= latest; v++ {
+		if _, ok := savedConfigs[v]; ok {
+			start = v
+			break
+		}
+	}
+	cur := savedConfigs[start]
+	for v := start; v > version; v-- {
+		next, err := versions.Manager.Deploy(context.Background(), bytes.Clone(cur), v-1)
+		require.NoErrorf(tb, err, "Deploy must downgrade the config fixture to version %d", v-1)
+		savedConfigs[v-1] = next
+		cur = next
+	}
+	return bytes.Clone(cur)
 }
 
 func withVersion(tb testing.TB, doc string, version uint16) []byte {

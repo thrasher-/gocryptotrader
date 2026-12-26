@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
 	"github.com/thrasher-corp/gocryptotrader/internal/bsonwire"
@@ -37,6 +38,34 @@ func (p Pair) Upper() Pair {
 
 // UnmarshalJSON implements json.Unmarshaler
 func (p *Pair) UnmarshalJSON(d []byte) error {
+	if len(d) >= 2 && d[0] == '"' && d[len(d)-1] == '"' {
+		inner := d[1 : len(d)-1]
+		punctIdx := -1
+		plainASCII := true
+		for i, ch := range inner {
+			if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
+				plainASCII = false
+				break
+			}
+			if punctIdx < 0 && unicode.IsPunct(rune(ch)) {
+				punctIdx = i
+			}
+		}
+		if plainASCII {
+			if len(inner) == 0 {
+				*p = EMPTYPAIR
+				return nil
+			}
+			if punctIdx >= 0 {
+				p.Base = newCodeFromBytes(inner[:punctIdx])
+				p.Delimiter = delimiterString(inner[punctIdx])
+				p.Quote = newCodeFromBytes(inner[punctIdx+1:])
+				return nil
+			}
+			return fmt.Errorf("%w from %s cannot ensure pair is in correct format, please use exchange method MatchSymbolWithAvailablePairs", ErrCreatingPair, string(inner))
+		}
+	}
+
 	var pair string
 	err := json.Unmarshal(d, &pair)
 	if err != nil {
@@ -52,7 +81,7 @@ func (p *Pair) UnmarshalJSON(d []byte) error {
 	for x := range pair {
 		if unicode.IsPunct(rune(pair[x])) {
 			p.Base = NewCode(pair[:x])
-			p.Delimiter = string(pair[x])
+			p.Delimiter = delimiterString(pair[x])
 			p.Quote = NewCode(pair[x+1:])
 			return nil
 		}

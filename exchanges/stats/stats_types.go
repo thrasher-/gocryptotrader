@@ -3,6 +3,7 @@ package stats
 import (
 	"sync"
 
+	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 )
@@ -10,6 +11,7 @@ import (
 var (
 	// items holds stat items
 	items     []Item
+	itemIndex map[key.ExchangeAssetPair]int
 	statMutex sync.Mutex
 )
 

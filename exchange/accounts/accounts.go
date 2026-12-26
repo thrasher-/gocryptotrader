@@ -301,9 +301,14 @@ func (a *Accounts) Save(ctx context.Context, subAccts SubAccounts, isSnapshot bo
 		accBalances := a.currencyBalances(creds, s.ID, s.AssetType)
 
 		updated := false
-		missing := maps.Clone(accBalances)
+		var missing currencyBalances
+		if isSnapshot {
+			missing = maps.Clone(accBalances)
+		}
 		for curr, newBal := range s.Balances {
-			delete(missing, curr.Item)
+			if isSnapshot {
+				delete(missing, curr.Item)
+			}
 			if newBal.UpdatedAt.IsZero() {
 				newBal.UpdatedAt = time.Now()
 			}

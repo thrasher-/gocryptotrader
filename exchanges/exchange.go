@@ -148,14 +148,20 @@ func (b *Base) SetFeatureDefaults() {
 
 		if b.IsSaveTradeDataEnabled() != b.Config.Features.Enabled.SaveTradeData {
 			b.SetSaveTradeDataStatus(b.Config.Features.Enabled.SaveTradeData)
+		} else {
+			b.saveTradeDataFlag.Store(feedFlagValue(b.Config.Features.Enabled.SaveTradeData))
 		}
 
 		if b.IsTradeFeedEnabled() != b.Config.Features.Enabled.TradeFeed {
 			b.SetTradeFeedStatus(b.Config.Features.Enabled.TradeFeed)
+		} else {
+			b.tradeFeedFlag.Store(feedFlagValue(b.Config.Features.Enabled.TradeFeed))
 		}
 
 		if b.IsFillsFeedEnabled() != b.Config.Features.Enabled.FillsFeed {
 			b.SetFillsFeedStatus(b.Config.Features.Enabled.FillsFeed)
+		} else {
+			b.fillsFeedFlag.Store(feedFlagValue(b.Config.Features.Enabled.FillsFeed))
 		}
 
 		b.SetSubscriptionsFromConfig()
@@ -1134,9 +1140,19 @@ func (b *Base) AddTradesToBuffer(trades ...trade.Data) error {
 	return trade.AddTradesToBuffer(trades...)
 }
 
+func feedFlagValue(enabled bool) int32 {
+	if enabled {
+		return 2
+	}
+	return 1
+}
+
 // IsSaveTradeDataEnabled checks the state of
 // SaveTradeData in a concurrent-friendly manner
 func (b *Base) IsSaveTradeDataEnabled() bool {
+	if v := b.saveTradeDataFlag.Load(); v != 0 {
+		return v == 2
+	}
 	b.settingsMutex.RLock()
 	isEnabled := b.Features.Enabled.SaveTradeData
 	b.settingsMutex.RUnlock()
@@ -1150,6 +1166,7 @@ func (b *Base) SetSaveTradeDataStatus(enabled bool) {
 	defer b.settingsMutex.Unlock()
 	b.Features.Enabled.SaveTradeData = enabled
 	b.Config.Features.Enabled.SaveTradeData = enabled
+	b.saveTradeDataFlag.Store(feedFlagValue(enabled))
 	if b.Verbose {
 		log.Debugf(log.Trade, "Set %v 'SaveTradeData' to %v", b.Name, enabled)
 	}
@@ -1158,6 +1175,9 @@ func (b *Base) SetSaveTradeDataStatus(enabled bool) {
 // IsTradeFeedEnabled checks the state of
 // TradeFeed in a concurrent-friendly manner
 func (b *Base) IsTradeFeedEnabled() bool {
+	if v := b.tradeFeedFlag.Load(); v != 0 {
+		return v == 2
+	}
 	b.settingsMutex.RLock()
 	isEnabled := b.Features.Enabled.TradeFeed
 	b.settingsMutex.RUnlock()
@@ -1171,6 +1191,7 @@ func (b *Base) SetTradeFeedStatus(enabled bool) {
 	defer b.settingsMutex.Unlock()
 	b.Features.Enabled.TradeFeed = enabled
 	b.Config.Features.Enabled.TradeFeed = enabled
+	b.tradeFeedFlag.Store(feedFlagValue(enabled))
 	if b.Verbose {
 		log.Debugf(log.Trade, "Set %v 'TradeFeed' to %v", b.Name, enabled)
 	}
@@ -1179,6 +1200,9 @@ func (b *Base) SetTradeFeedStatus(enabled bool) {
 // IsFillsFeedEnabled checks the state of
 // FillsFeed in a concurrent-friendly manner
 func (b *Base) IsFillsFeedEnabled() bool {
+	if v := b.fillsFeedFlag.Load(); v != 0 {
+		return v == 2
+	}
 	b.settingsMutex.RLock()
 	isEnabled := b.Features.Enabled.FillsFeed
 	b.settingsMutex.RUnlock()
@@ -1192,6 +1216,7 @@ func (b *Base) SetFillsFeedStatus(enabled bool) {
 	defer b.settingsMutex.Unlock()
 	b.Features.Enabled.FillsFeed = enabled
 	b.Config.Features.Enabled.FillsFeed = enabled
+	b.fillsFeedFlag.Store(feedFlagValue(enabled))
 	if b.Verbose {
 		log.Debugf(log.Trade, "Set %v 'FillsFeed' to %v", b.Name, enabled)
 	}

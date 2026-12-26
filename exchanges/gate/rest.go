@@ -179,6 +179,8 @@ type Exchange struct {
 
 	futuresUserIDMu sync.RWMutex
 	futuresUserIDs  map[string]string
+	optionsUserIDMu sync.RWMutex
+	optionsUserIDs  map[string]uint64
 }
 
 var intervalAndStringRepresentations = []struct {
@@ -209,13 +211,61 @@ var intervalAndStringRepresentations = []struct {
 
 // GetIntervalFromString returns a kline.Interval representation of the interval string
 func (e *Exchange) GetIntervalFromString(interval string) (kline.Interval, error) {
-	interval = strings.ToLower(interval)
-	for _, result := range intervalAndStringRepresentations {
-		if result.String == interval {
-			return result.Interval, nil
-		}
+	if iv, ok := matchIntervalString(interval); ok {
+		return iv, nil
 	}
-	return kline.Interval(0), fmt.Errorf("%w: %s", kline.ErrInvalidInterval, interval)
+	lower := strings.ToLower(interval)
+	if iv, ok := matchIntervalString(lower); ok {
+		return iv, nil
+	}
+	return kline.Interval(0), fmt.Errorf("%w: %s", kline.ErrInvalidInterval, lower)
+}
+
+func matchIntervalString(s string) (kline.Interval, bool) {
+	switch s {
+	case "10ms":
+		return kline.TenMilliseconds, true
+	case "20ms":
+		return kline.TwentyMilliseconds, true
+	case "100ms":
+		return kline.HundredMilliseconds, true
+	case "250ms":
+		return kline.TwoHundredAndFiftyMilliseconds, true
+	case "1000ms":
+		return kline.ThousandMilliseconds, true
+	case "10s":
+		return kline.TenSecond, true
+	case "30s":
+		return kline.ThirtySecond, true
+	case "1m":
+		return kline.OneMin, true
+	case "5m":
+		return kline.FiveMin, true
+	case "15m":
+		return kline.FifteenMin, true
+	case "30m":
+		return kline.ThirtyMin, true
+	case "1h":
+		return kline.OneHour, true
+	case "2h":
+		return kline.TwoHour, true
+	case "4h":
+		return kline.FourHour, true
+	case "6h":
+		return kline.SixHour, true
+	case "8h":
+		return kline.EightHour, true
+	case "12h":
+		return kline.TwelveHour, true
+	case "1d":
+		return kline.OneDay, true
+	case "7d":
+		return kline.SevenDay, true
+	case "30d":
+		return kline.OneMonth, true
+	default:
+		return 0, false
+	}
 }
 
 // getIntervalString returns a string representation of the interval according to the Gate exchange representation

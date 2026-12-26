@@ -58,6 +58,7 @@ type OrderManager struct {
 type store struct {
 	m                         sync.RWMutex
 	Orders                    map[string][]*order.Detail
+	byExchangeID              map[string]map[string]*order.Detail
 	commsManager              iCommsManager
 	exchangeManager           iExchangeManager
 	wg                        *sync.WaitGroup

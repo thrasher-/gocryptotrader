@@ -2,6 +2,8 @@ package orderbook
 
 import (
 	"errors"
+	"math"
+	"strconv"
 	"sync"
 	"time"
 	"uuid"
@@ -210,8 +212,131 @@ type Movement struct {
 // e.g. [[price, amount], [price, amount]] or [][2]types.Number type declaration
 type LevelsArrayPriceAmount Levels
 
+func skipJSONWS(data []byte, pos int) int {
+	for pos < len(data) {
+		switch data[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func parseFastLevelNumber(data []byte, pos int) (val float64, next int, ok bool) {
+	pos = skipJSONWS(data, pos)
+	if pos >= len(data) {
+		return 0, pos, false
+	}
+	switch data[pos] {
+	case '"':
+		pos++
+		start := pos
+		for pos < len(data) && data[pos] != '"' {
+			if data[pos] == '\\' || data[pos] < 0x20 {
+				return 0, pos, false
+			}
+			pos++
+		}
+		if pos >= len(data) {
+			return 0, pos, false
+		}
+		raw := data[start:pos]
+		pos++ // closing '"'
+		if len(raw) == 0 {
+			return 0, pos, true
+		}
+		v, err := strconv.ParseFloat(string(raw), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, pos, false
+		}
+		return v, pos, true
+	case 'n':
+		if pos+4 <= len(data) && data[pos+1] == 'u' && data[pos+2] == 'l' && data[pos+3] == 'l' {
+			return 0, pos + 4, true
+		}
+		return 0, pos, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		start := pos
+		pos++
+		for pos < len(data) {
+			c := data[pos]
+			if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
+				pos++
+			} else {
+				break
+			}
+		}
+		v, err := strconv.ParseFloat(string(data[start:pos]), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, pos, false
+		}
+		return v, pos, true
+	default:
+		return 0, pos, false
+	}
+}
+
+func estimateLevelArrayCount(data []byte) int {
+	n := 0
+	for _, b := range data {
+		if b == ']' {
+			n++
+		}
+	}
+	if n > 0 {
+		return n - 1
+	}
+	return 0
+}
+
 // UnmarshalJSON implements json.Unmarshaler
 func (l *LevelsArrayPriceAmount) UnmarshalJSON(data []byte) error {
+	pos := skipJSONWS(data, 0)
+	if pos < len(data) && data[pos] == '[' {
+		pos = skipJSONWS(data, pos+1)
+		if pos < len(data) && data[pos] == ']' {
+			if skipJSONWS(data, pos+1) == len(data) {
+				*l = make(LevelsArrayPriceAmount, 0)
+				return nil
+			}
+		} else {
+			out := make(LevelsArrayPriceAmount, 0, estimateLevelArrayCount(data[pos:]))
+			for pos < len(data) && data[pos] == '[' {
+				var price, amount float64
+				var ok bool
+				price, pos, ok = parseFastLevelNumber(data, pos+1)
+				if !ok {
+					break
+				}
+				pos = skipJSONWS(data, pos)
+				if pos >= len(data) || data[pos] != ',' {
+					break
+				}
+				amount, pos, ok = parseFastLevelNumber(data, pos+1)
+				if !ok {
+					break
+				}
+				pos = skipJSONWS(data, pos)
+				if pos >= len(data) || data[pos] != ']' {
+					break
+				}
+				out = append(out, Level{Price: price, Amount: amount})
+				pos = skipJSONWS(data, pos+1)
+				if pos < len(data) && data[pos] == ',' {
+					pos = skipJSONWS(data, pos+1)
+					continue
+				}
+				if pos < len(data) && data[pos] == ']' && skipJSONWS(data, pos+1) == len(data) {
+					*l = out
+					return nil
+				}
+				break
+			}
+		}
+	}
+
 	var v [][2]types.Number
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
@@ -235,6 +360,58 @@ type LevelsArrayPriceAmountOrderCount Levels
 
 // UnmarshalJSON implements json.Unmarshaler
 func (l *LevelsArrayPriceAmountOrderCount) UnmarshalJSON(data []byte) error {
+	pos := skipJSONWS(data, 0)
+	if pos < len(data) && data[pos] == '[' {
+		pos = skipJSONWS(data, pos+1)
+		if pos < len(data) && data[pos] == ']' {
+			if skipJSONWS(data, pos+1) == len(data) {
+				*l = make(LevelsArrayPriceAmountOrderCount, 0)
+				return nil
+			}
+		} else {
+			out := make(LevelsArrayPriceAmountOrderCount, 0, estimateLevelArrayCount(data[pos:]))
+			for pos < len(data) && data[pos] == '[' {
+				var price, amount, count float64
+				var ok bool
+				price, pos, ok = parseFastLevelNumber(data, pos+1)
+				if !ok {
+					break
+				}
+				pos = skipJSONWS(data, pos)
+				if pos >= len(data) || data[pos] != ',' {
+					break
+				}
+				amount, pos, ok = parseFastLevelNumber(data, pos+1)
+				if !ok {
+					break
+				}
+				pos = skipJSONWS(data, pos)
+				if pos >= len(data) || data[pos] != ',' {
+					break
+				}
+				count, pos, ok = parseFastLevelNumber(data, pos+1)
+				if !ok {
+					break
+				}
+				pos = skipJSONWS(data, pos)
+				if pos >= len(data) || data[pos] != ']' {
+					break
+				}
+				out = append(out, Level{Price: price, Amount: amount, OrderCount: int64(count)})
+				pos = skipJSONWS(data, pos+1)
+				if pos < len(data) && data[pos] == ',' {
+					pos = skipJSONWS(data, pos+1)
+					continue
+				}
+				if pos < len(data) && data[pos] == ']' && skipJSONWS(data, pos+1) == len(data) {
+					*l = out
+					return nil
+				}
+				break
+			}
+		}
+	}
+
 	var v [][3]types.Number
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err

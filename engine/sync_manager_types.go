@@ -44,7 +44,7 @@ type SyncManager struct {
 	initSyncStartTime              time.Time
 	fiatDisplayCurrency            currency.Code
 	websocketRoutineManagerEnabled bool
-	mux                            sync.Mutex
+	mux                            sync.RWMutex
 	initSyncWG                     sync.WaitGroup
 	inService                      sync.WaitGroup
 

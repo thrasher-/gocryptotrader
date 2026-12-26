@@ -282,9 +282,12 @@ func TestGenerateOptionsDefaultSubscriptions(t *testing.T) {
 	}
 	assert.NotZero(t, userChannels, "GenerateOptionsDefaultSubscriptions should add the authenticated channels")
 
+	// A cold options user ID cache falls back to GetOptionAccount under the caller's context.
+	cold := newIsolatedExchange(t)
+	cold.Websocket.SetCanUseAuthenticatedEndpoints(true)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = ex.GenerateOptionsDefaultSubscriptions(ctx)
+	_, err = cold.GenerateOptionsDefaultSubscriptions(ctx)
 	assert.ErrorIs(t, err, context.Canceled, "GenerateOptionsDefaultSubscriptions should request the options account under the context it is given")
 }
 

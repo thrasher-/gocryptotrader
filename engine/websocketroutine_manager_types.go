@@ -34,7 +34,7 @@ type WebsocketRoutineManager struct {
 	syncer           iCurrencyPairSyncer
 	currencyConfig   *currency.Config
 	connectionCancel context.CancelFunc
-	dataHandlers     []WebsocketDataHandler
+	dataHandlers     atomic.Pointer[[]WebsocketDataHandler]
 	dataReceivers    map[string]context.CancelFunc
 	// receiversMu guards dataReceivers registration and cancellation without
 	// waiting on mu, which each receiver holds while running data handlers.

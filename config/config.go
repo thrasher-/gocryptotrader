@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1439,11 +1440,45 @@ func (c *Config) ReadConfigFromFile(path string, dryrun bool) error {
 	return c.saveWithEncryptPrompt(path)
 }
 
+// readAllSized reads r into a pre-sized slice when r exposes its length, avoiding repeated io.ReadAll growth copies
+func readAllSized(r io.Reader) ([]byte, error) {
+	var size int
+	switch v := r.(type) {
+	case *os.File:
+		if info, err := v.Stat(); err == nil {
+			if n := info.Size(); n > 0 && n <= math.MaxInt-1 {
+				size = int(n)
+			}
+		}
+	case interface{ Len() int }:
+		if n := v.Len(); n > 0 {
+			size = n
+		}
+	}
+	if size == 0 {
+		return io.ReadAll(r)
+	}
+	buf := make([]byte, 0, size+1)
+	for {
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return buf, err
+		}
+		if len(buf) == cap(buf) {
+			buf = slices.Grow(buf, max(len(buf), 512))
+		}
+	}
+}
+
 // readConfig loads config from a io.Reader into the config object
 // versions manager will upgrade/downgrade if appropriate
 // If encrypted, prompts for encryption key
 func (c *Config) readConfig(d io.Reader) error {
-	j, err := io.ReadAll(d)
+	j, err := readAllSized(d)
 	if err != nil {
 		return err
 	}

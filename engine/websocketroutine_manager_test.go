@@ -587,7 +587,7 @@ func TestRegisterWebsocketDataHandlerWithFunctionality(t *testing.T) {
 	err = m.registerWebsocketDataHandler(fn, true)
 	require.NoError(t, err)
 
-	if len(m.dataHandlers) != 1 {
+	if handlers := m.dataHandlers.Load(); handlers == nil || len(*handlers) != 1 {
 		t.Fatal("unexpected data handlers registered")
 	}
 
@@ -631,14 +631,14 @@ func TestSetWebsocketDataHandler(t *testing.T) {
 	err = m.registerWebsocketDataHandler(m.websocketDataHandler, false)
 	require.NoError(t, err)
 
-	if len(m.dataHandlers) != 3 {
+	if handlers := m.dataHandlers.Load(); handlers == nil || len(*handlers) != 3 {
 		t.Fatal("unexpected data handler count")
 	}
 
 	err = m.setWebsocketDataHandler(m.websocketDataHandler)
 	require.NoError(t, err)
 
-	if len(m.dataHandlers) != 1 {
+	if handlers := m.dataHandlers.Load(); handlers == nil || len(*handlers) != 1 {
 		t.Fatal("unexpected data handler count")
 	}
 }

@@ -54,30 +54,55 @@ func (t TimeInForce) Is(in TimeInForce) bool {
 
 // StringToTimeInForce converts time in force string value to TimeInForce instance.
 func StringToTimeInForce(timeInForce string) (TimeInForce, error) {
-	var result TimeInForce
-	timeInForce = strings.ToUpper(timeInForce)
 	switch timeInForce {
-	case "IMMEDIATEORCANCEL", "IMMEDIATE_OR_CANCEL", iocStr:
-		result = ImmediateOrCancel
-	case "GOODTILLCANCEL", "GOODTILCANCEL", "GOOD_TIL_CANCELLED", "GOOD_TILL_CANCELLED", "GOOD_TILL_CANCELED", gtcStr:
-		result = GoodTillCancel
-	case "GOODTILLDAY", "GOOD_TIL_DAY", "GOOD_TILL_DAY", gtdStr:
-		result = GoodTillDay
-	case "GOODTILLTIME", "GOOD_TIL_TIME", gttStr:
-		result = GoodTillTime
-	case "GOODTILLCROSSING", "GOOD_TIL_CROSSING", "GOOD TIL CROSSING", "GOOD_TILL_CROSSING", gtxStr:
-		result = GoodTillCrossing
-	case "FILLORKILL", "FILL_OR_KILL", fokStr:
-		result = FillOrKill
-	case "POC", "POST_ONLY", "PENDINGORCANCEL", postonlyStr:
-		result = PostOnly
-	case "STOPORREDUCE", "STOP_OR_REDUCE", sorStr:
-		result = StopOrReduce
+	case "":
+		return UnknownTIF, nil
+	case iocStr, "ioc", "IMMEDIATEORCANCEL", "immediateorcancel", "IMMEDIATE_OR_CANCEL", "immediate_or_cancel":
+		return ImmediateOrCancel, nil
+	case gtcStr, "gtc", "GOODTILLCANCEL", "goodtillcancel", "GOODTILCANCEL", "goodtilcancel", "GOOD_TIL_CANCELLED", "GOOD_TILL_CANCELLED", "GOOD_TILL_CANCELED":
+		return GoodTillCancel, nil
+	case gtdStr, "gtd", "GOODTILLDAY", "goodtillday", "GOOD_TIL_DAY", "GOOD_TILL_DAY":
+		return GoodTillDay, nil
+	case gttStr, "gtt", "GOODTILLTIME", "goodtilltime", "GOOD_TIL_TIME", "GOOD_TILL_TIME":
+		return GoodTillTime, nil
+	case gtxStr, "gtx", "GOODTILLCROSSING", "GOOD_TIL_CROSSING", "GOOD TIL CROSSING", "GOOD_TILL_CROSSING":
+		return GoodTillCrossing, nil
+	case fokStr, "fok", "FILLORKILL", "fillorkill", "FILL_OR_KILL", "fill_or_kill":
+		return FillOrKill, nil
+	case "POC", "poc", "POST_ONLY", "post_only", "PENDINGORCANCEL", "pendingorcancel", postonlyStr, "postonly":
+		return PostOnly, nil
+	case sorStr, "sor", "STOPORREDUCE", "stoporreduce", "STOP_OR_REDUCE", "stop_or_reduce":
+		return StopOrReduce, nil
 	}
-	if result == UnknownTIF && timeInForce != "" {
-		return UnknownTIF, fmt.Errorf("%w: tif=%s", ErrInvalidTimeInForce, timeInForce)
+	if len(timeInForce) <= 24 {
+		var buf [24]byte
+		for i := range len(timeInForce) {
+			c := timeInForce[i]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		switch string(buf[:len(timeInForce)]) {
+		case "IMMEDIATEORCANCEL", "IMMEDIATE_OR_CANCEL", iocStr:
+			return ImmediateOrCancel, nil
+		case "GOODTILLCANCEL", "GOODTILCANCEL", "GOOD_TIL_CANCELLED", "GOOD_TILL_CANCELLED", "GOOD_TILL_CANCELED", gtcStr:
+			return GoodTillCancel, nil
+		case "GOODTILLDAY", "GOOD_TIL_DAY", "GOOD_TILL_DAY", gtdStr:
+			return GoodTillDay, nil
+		case "GOODTILLTIME", "GOOD_TIL_TIME", gttStr:
+			return GoodTillTime, nil
+		case "GOODTILLCROSSING", "GOOD_TIL_CROSSING", "GOOD TIL CROSSING", "GOOD_TILL_CROSSING", gtxStr:
+			return GoodTillCrossing, nil
+		case "FILLORKILL", "FILL_OR_KILL", fokStr:
+			return FillOrKill, nil
+		case "POC", "POST_ONLY", "PENDINGORCANCEL", postonlyStr:
+			return PostOnly, nil
+		case "STOPORREDUCE", "STOP_OR_REDUCE", sorStr:
+			return StopOrReduce, nil
+		}
 	}
-	return result, nil
+	return UnknownTIF, fmt.Errorf("%w: tif=%s", ErrInvalidTimeInForce, strings.ToUpper(timeInForce))
 }
 
 // IsValid returns whether or not the supplied time in force value is valid or

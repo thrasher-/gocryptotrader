@@ -1,11 +1,13 @@
 package currency
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/thrasher-corp/gocryptotrader/common"
 	"github.com/thrasher-corp/gocryptotrader/encoding/json"
@@ -96,6 +98,50 @@ func (p Pairs) Format(pairFmt PairFormat) Pairs {
 
 // UnmarshalJSON conforms type to the unmarshaler interface
 func (p *Pairs) UnmarshalJSON(d []byte) error {
+	if len(d) >= 2 && d[0] == '"' && d[len(d)-1] == '"' {
+		inner := d[1 : len(d)-1]
+		count := 1
+		plainASCII := true
+		for _, ch := range inner {
+			switch {
+			case ch == ',':
+				count++
+			case ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\':
+				plainASCII = false
+			}
+			if !plainASCII {
+				break
+			}
+		}
+		if plainASCII {
+			if len(inner) == 0 {
+				return nil
+			}
+			out := make(Pairs, 0, count)
+			rem := inner
+			for {
+				idx := bytes.IndexByte(rem, ',')
+				var token []byte
+				if idx >= 0 {
+					token = rem[:idx]
+				} else {
+					token = rem
+				}
+				pair, err := newPairFromBytes(token)
+				if err != nil {
+					return err
+				}
+				out = append(out, pair)
+				if idx < 0 {
+					break
+				}
+				rem = rem[idx+1:]
+			}
+			*p = out
+			return nil
+		}
+	}
+
 	var pairs string
 	err := json.Unmarshal(d, &pairs)
 	if err != nil {

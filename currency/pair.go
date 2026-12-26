@@ -1,6 +1,7 @@
 package currency
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -70,6 +71,21 @@ func NewPairWithDelimiter(base, quote, delimiter string) Pair {
 	return Pair{Base: NewCode(base), Quote: NewCode(quote), Delimiter: delimiter}
 }
 
+func delimiterString(b byte) string {
+	switch b {
+	case '-':
+		return DashDelimiter
+	case '_':
+		return UnderscoreDelimiter
+	case '/':
+		return ForwardSlashDelimiter
+	case ':':
+		return ColonDelimiter
+	default:
+		return string(b)
+	}
+}
+
 // NewPairFromString converts currency string into a new CurrencyPair
 // with or without delimiter
 func NewPairFromString(currencyPair string) (Pair, error) {
@@ -79,28 +95,40 @@ func NewPairFromString(currencyPair string) (Pair, error) {
 
 	for x := range currencyPair {
 		if unicode.IsPunct(rune(currencyPair[x])) {
-			var delim string
-			switch currencyPair[x] {
-			case '-':
-				delim = DashDelimiter
-			case '_':
-				delim = UnderscoreDelimiter
-			case '/':
-				delim = ForwardSlashDelimiter
-			case ':':
-				delim = ColonDelimiter
-			default:
-				delim = string(currencyPair[x])
-			}
 			return Pair{
 				Base:      NewCode(currencyPair[:x]),
-				Delimiter: delim,
+				Delimiter: delimiterString(currencyPair[x]),
 				Quote:     NewCode(currencyPair[x+1:]),
 			}, nil
 		}
 	}
 
 	return NewPairFromStrings(currencyPair[0:3], currencyPair[3:])
+}
+
+func newPairFromBytes(currencyPair []byte) (Pair, error) {
+	if len(currencyPair) < 3 {
+		return EMPTYPAIR, fmt.Errorf("%w from %s string too short to be a currency pair", ErrCreatingPair, string(currencyPair))
+	}
+
+	for x, ch := range currencyPair {
+		if unicode.IsPunct(rune(ch)) {
+			return Pair{
+				Base:      newCodeFromBytes(currencyPair[:x]),
+				Delimiter: delimiterString(ch),
+				Quote:     newCodeFromBytes(currencyPair[x+1:]),
+			}, nil
+		}
+	}
+
+	base, quote := currencyPair[:3], currencyPair[3:]
+	if bytes.IndexByte(base, ' ') >= 0 {
+		return EMPTYPAIR, fmt.Errorf("cannot create pair, invalid base currency string [%s]", string(base))
+	}
+	if bytes.IndexByte(quote, ' ') >= 0 {
+		return EMPTYPAIR, fmt.Errorf("cannot create pair, invalid quote currency string [%s]", string(quote))
+	}
+	return Pair{Base: newCodeFromBytes(base), Quote: newCodeFromBytes(quote)}, nil
 }
 
 // NewPairFromFormattedPairs matches a supplied currency pair to a list of pairs

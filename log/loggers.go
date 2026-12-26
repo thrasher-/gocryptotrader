@@ -5,6 +5,17 @@ import (
 	"log"
 )
 
+// DebugEnabled reports whether debug logging or a custom log hook is active for
+// the given sub logger.
+func DebugEnabled(sl *SubLogger) bool {
+	mu.RLock()
+	defer mu.RUnlock()
+	if sl == nil || globalLogConfig == nil || globalLogConfig.Enabled == nil || !*globalLogConfig.Enabled {
+		return false
+	}
+	return sl.levels.Debug || customLogHook != nil
+}
+
 // Infoln is a logging function that takes a sublogger and an arbitrary number
 // of any arguments. This writes to configured io.Writer(s) as an
 // information message using default formats for its operands. A new line is
@@ -12,6 +23,9 @@ import (
 func Infoln(sl *SubLogger, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Info) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stageln(f.logger.InfoHeader, a...)
 	}
@@ -25,6 +39,9 @@ func Infoln(sl *SubLogger, a ...any) {
 func InfolnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Info) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stageln(f.logger.InfoHeader, a...)
@@ -38,6 +55,9 @@ func InfolnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 func Infof(sl *SubLogger, format string, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Info) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stagef(f.logger.InfoHeader, format, a...)
 	}
@@ -52,6 +72,9 @@ func Infof(sl *SubLogger, format string, a ...any) {
 func InfoWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Info) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stagef(f.logger.InfoHeader, format, a...)
@@ -65,6 +88,9 @@ func InfoWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) 
 func Debugln(sl *SubLogger, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Debug) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stageln(f.logger.DebugHeader, v...)
 	}
@@ -78,6 +104,9 @@ func Debugln(sl *SubLogger, v ...any) {
 func DebuglnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Debug) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stageln(f.logger.DebugHeader, a...)
@@ -91,6 +120,9 @@ func DebuglnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 func Debugf(sl *SubLogger, data string, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Debug) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stagef(f.logger.DebugHeader, data, v...)
 	}
@@ -104,6 +136,9 @@ func Debugf(sl *SubLogger, data string, v ...any) {
 func DebugWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Debug) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stagef(f.logger.DebugHeader, format, a...)
@@ -117,6 +152,9 @@ func DebugWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any)
 func Warnln(sl *SubLogger, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Warn) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stageln(f.logger.WarnHeader, v...)
 	}
@@ -130,6 +168,9 @@ func Warnln(sl *SubLogger, v ...any) {
 func WarnlnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Warn) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stageln(f.logger.WarnHeader, a...)
@@ -143,6 +184,9 @@ func WarnlnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 func Warnf(sl *SubLogger, data string, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Warn) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stagef(f.logger.WarnHeader, data, v...)
 	}
@@ -156,6 +200,9 @@ func Warnf(sl *SubLogger, data string, v ...any) {
 func WarnWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Warn) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stagef(f.logger.WarnHeader, format, a...)
@@ -169,6 +216,9 @@ func WarnWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) 
 func Errorln(sl *SubLogger, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Error) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stageln(f.logger.ErrorHeader, v...)
 	}
@@ -182,6 +232,9 @@ func Errorln(sl *SubLogger, v ...any) {
 func ErrorlnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Error) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stageln(f.logger.ErrorHeader, a...)
@@ -195,6 +248,9 @@ func ErrorlnWithFields(sl *SubLogger, extra ExtraFields, a ...any) {
 func Errorf(sl *SubLogger, data string, v ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Error) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.stagef(f.logger.ErrorHeader, data, v...)
 	}
@@ -208,6 +264,9 @@ func Errorf(sl *SubLogger, data string, v ...any) {
 func ErrorWithFieldsf(sl *SubLogger, extra ExtraFields, format string, a ...any) {
 	mu.RLock()
 	defer mu.RUnlock()
+	if sl == nil || (customLogHook == nil && !sl.levels.Error) {
+		return
+	}
 	if f := sl.getFields(); f != nil {
 		f.structuredFields = extra
 		f.stagef(f.logger.ErrorHeader, format, a...)
@@ -249,18 +308,24 @@ func (l *fields) stage(header string, deferFunc deferral) {
 		return
 	}
 	if level := l.enabled(header); level != "" {
-		l.output.StageLogEvent(deferFunc,
-			header,
-			l.name,
-			l.logger.Spacer,
-			l.logger.TimestampFormat,
-			l.botName,
-			level,
-			l.logger.ShowLogSystemName,
-			l.logger.BypassJobChannelFilledWarning,
-			l.structuredLogging,
-			l.structuredFields)
+		l.stageLevel(header, level, deferFunc)
+		return
 	}
+	logFieldsPool.Put(l)
+}
+
+func (l *fields) stageLevel(header, level string, deferFunc deferral) {
+	l.output.StageLogEvent(deferFunc,
+		header,
+		l.name,
+		l.logger.Spacer,
+		l.logger.TimestampFormat,
+		l.botName,
+		level,
+		l.logger.ShowLogSystemName,
+		l.logger.BypassJobChannelFilledWarning,
+		l.structuredLogging,
+		l.structuredFields)
 	logFieldsPool.Put(l)
 }
 
@@ -268,19 +333,35 @@ func (l *fields) stage(header string, deferFunc deferral) {
 // custom log hook if set, otherwise falls back to the library's internal log
 // system.
 func (l *fields) stageln(header string, a ...any) {
+	if l == nil {
+		return
+	}
 	if customLogHook != nil && customLogHook(header, l.name, a...) {
 		logFieldsPool.Put(l)
 		return
 	}
-	l.stage(header, func() string { return fmt.Sprint(a...) })
+	level := l.enabled(header)
+	if level == "" {
+		logFieldsPool.Put(l)
+		return
+	}
+	l.stageLevel(header, level, func() string { return fmt.Sprint(a...) })
 }
 
 // stagef logs a formatted message with the given header and arguments. It uses
 // the custom log hook if set, otherwise falls back to the library's internal
 // log system.
 func (l *fields) stagef(header, format string, a ...any) {
+	if l == nil {
+		return
+	}
 	if customLogHook == nil {
-		l.stage(header, func() string { return fmt.Sprintf(format, a...) })
+		level := l.enabled(header)
+		if level == "" {
+			logFieldsPool.Put(l)
+			return
+		}
+		l.stageLevel(header, level, func() string { return fmt.Sprintf(format, a...) })
 		return
 	}
 	formatted := fmt.Sprintf(format, a...)
@@ -288,5 +369,10 @@ func (l *fields) stagef(header, format string, a ...any) {
 		logFieldsPool.Put(l)
 		return
 	}
-	l.stage(header, func() string { return formatted })
+	level := l.enabled(header)
+	if level == "" {
+		logFieldsPool.Put(l)
+		return
+	}
+	l.stageLevel(header, level, func() string { return formatted })
 }

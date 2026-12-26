@@ -3,10 +3,12 @@ package orderbook
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
+	"github.com/thrasher-corp/gocryptotrader/log"
 )
 
 // ActionType defines the behaviour of an orderbook update
@@ -25,8 +27,9 @@ const (
 
 // Public error vars
 var (
-	ErrDepthNotFound = errors.New("orderbook depth not found")
-	ErrEmptyUpdate   = errors.New("update contains no bids or asks")
+	ErrDepthNotFound    = errors.New("orderbook depth not found")
+	ErrEmptyUpdate      = errors.New("update contains no bids or asks")
+	ErrUpdateIDMismatch = errors.New("orderbook update ID mismatch")
 )
 
 var (
@@ -59,6 +62,11 @@ type Update struct {
 	Action ActionType
 
 	SkipOutOfOrderLastUpdateID bool
+
+	// CheckLastUpdateID, when true, requires Depth's current LastUpdateID to equal ExpectedLastUpdateID
+	// atomically under Depth's write lock before applying the update, returning ErrUpdateIDMismatch otherwise.
+	CheckLastUpdateID    bool
+	ExpectedLastUpdateID int64
 }
 
 // ProcessUpdate applies updates to the orderbook depth, on error it will invalidate the orderbook and return the
@@ -75,6 +83,10 @@ func (d *Depth) ProcessUpdate(u *Update) error {
 
 	if d.validationError != nil {
 		return d.validationError
+	}
+
+	if u.CheckLastUpdateID && d.lastUpdateID != u.ExpectedLastUpdateID {
+		return ErrUpdateIDMismatch
 	}
 
 	// This will process out of order updates but will not error on them.
@@ -112,11 +124,51 @@ func (d *Depth) ProcessUpdate(u *Update) error {
 		}
 	}
 
+	if d.canFastValidateUpdate(u) {
+		if (len(d.askLevels.Levels) == 0 || len(d.bidLevels.Levels) == 0) && !d.asset.IsOptions() {
+			log.Warnf(log.OrderBook, bookLengthIssue, d.exchange, d.pair, d.asset, len(d.bidLevels.Levels), len(d.askLevels.Levels))
+		}
+		return nil
+	}
+
 	if err := validate(d.snapshot()); err != nil {
 		return d.invalidate(err)
 	}
+	d.validated = true
 
 	return nil
+}
+
+// canFastValidateUpdate reports whether applying u by price to an already-validated book guarantees every level stays
+// valid and strictly ordered without rescanning the full book. Any unusual or invalid delta falls back to validate.
+func (d *Depth) canFastValidateUpdate(u *Update) bool {
+	if !d.validated || u.Action != UnknownAction || d.options.idAligned || d.options.priceDuplication {
+		return false
+	}
+	return d.levelsValidForFastPath(u.Bids) && d.levelsValidForFastPath(u.Asks)
+}
+
+func (d *Depth) levelsValidForFastPath(levels Levels) bool {
+	allowZeroPrice := d.exchange == "Bitfinex" && d.isFundingRate
+	for i := range levels {
+		lv := &levels[i]
+		if lv.Amount <= 0 {
+			continue // updateInsertByPrice only deletes or ignores non-positive amounts
+		}
+		if math.IsNaN(lv.Price) || (lv.Price == 0 && !allowZeroPrice) {
+			return false
+		}
+		if d.isFundingRate && lv.Period == 0 {
+			return false
+		}
+		if d.checksumStringRequired && (lv.StrAmount == "" || lv.StrPrice == "") {
+			return false
+		}
+		if lv.ID != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Depth) snapshot() *Book {

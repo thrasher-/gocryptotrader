@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/thrasher-corp/gocryptotrader/common/key"
 	"github.com/thrasher-corp/gocryptotrader/currency"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/asset"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/orderbook"
@@ -28,7 +27,7 @@ func TestIsResubscribing(t *testing.T) {
 	t.Parallel()
 
 	m := newWSOBResubManager()
-	m.lookup[key.PairAsset{Base: currency.BTC.Item, Quote: currency.USDT.Item, Asset: asset.Spot}] = true
+	m.markResubscribing(currency.NewBTCUSDT(), asset.Spot)
 	assert.True(t, m.IsResubscribing(currency.NewBTCUSDT(), asset.Spot))
 	assert.False(t, m.IsResubscribing(currency.NewBTCUSDT(), asset.Futures))
 }
@@ -211,7 +210,7 @@ func TestCompletedResubscribe(t *testing.T) {
 	m := newWSOBResubManager()
 	m.CompletedResubscribe(currency.NewBTCUSDT(), asset.Spot) // no-op
 	require.False(t, m.IsResubscribing(currency.NewBTCUSDT(), asset.Spot))
-	m.lookup[key.PairAsset{Base: currency.BTC.Item, Quote: currency.USDT.Item, Asset: asset.Spot}] = true
+	m.markResubscribing(currency.NewBTCUSDT(), asset.Spot)
 	require.True(t, m.IsResubscribing(currency.NewBTCUSDT(), asset.Spot))
 	m.CompletedResubscribe(currency.NewBTCUSDT(), asset.Spot)
 	assert.False(t, m.IsResubscribing(currency.NewBTCUSDT(), asset.Spot))

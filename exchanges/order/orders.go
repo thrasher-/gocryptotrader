@@ -1,7 +1,6 @@
 package order
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -1018,8 +1017,24 @@ func SortOrdersBySide(orders *[]Detail, reverse bool) {
 // StringToOrderSide for converting case insensitive order side
 // and returning a real Side
 func StringToOrderSide(side string) (Side, error) {
-	side = strings.ToUpper(side)
 	switch side {
+	case "BUY", "buy":
+		return Buy, nil
+	case "SELL", "sell":
+		return Sell, nil
+	case "BID", "bid":
+		return Bid, nil
+	case "ASK", "ask":
+		return Ask, nil
+	case "LONG", "long":
+		return Long, nil
+	case "SHORT", "short":
+		return Short, nil
+	case "ANY", "any":
+		return AnySide, nil
+	}
+	upper := strings.ToUpper(side)
+	switch upper {
 	case Buy.String():
 		return Buy, nil
 	case Sell.String():
@@ -1035,18 +1050,42 @@ func StringToOrderSide(side string) (Side, error) {
 	case AnySide.String():
 		return AnySide, nil
 	default:
-		return UnknownSide, fmt.Errorf("%q %w", side, ErrSideIsInvalid)
+		return UnknownSide, fmt.Errorf("%q %w", upper, ErrSideIsInvalid)
 	}
 }
 
 // UnmarshalJSON parses the JSON-encoded order side and stores the result
 // It expects a quoted string input, and uses StringToOrderSide to parse it
 func (s *Side) UnmarshalJSON(data []byte) (err error) {
-	if !bytes.HasPrefix(data, []byte(`"`)) {
+	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' {
 		// Note that we don't need to worry about invalid JSON here, it wouldn't have made it past the deserialiser far
-		return fmt.Errorf("%w: expected a JSON string, got %s", ErrSideIsInvalid, data)
+		return fmt.Errorf("%w: expected a JSON string, got %s", ErrSideIsInvalid, string(data))
 	}
-	*s, err = StringToOrderSide(string(data[1 : len(data)-1])) // Remove quotes
+	inner := data[1 : len(data)-1]
+	switch string(inner) {
+	case "BUY", "buy":
+		*s = Buy
+		return nil
+	case "SELL", "sell":
+		*s = Sell
+		return nil
+	case "BID", "bid":
+		*s = Bid
+		return nil
+	case "ASK", "ask":
+		*s = Ask
+		return nil
+	case "LONG", "long":
+		*s = Long
+		return nil
+	case "SHORT", "short":
+		*s = Short
+		return nil
+	case "ANY", "any":
+		*s = AnySide
+		return nil
+	}
+	*s, err = StringToOrderSide(string(inner))
 	return err
 }
 
@@ -1084,8 +1123,54 @@ func (s *Side) UnmarshalBSONValue(typ byte, data []byte) error {
 // StringToOrderType for converting case insensitive order type
 // and returning a real Type
 func StringToOrderType(oType string) (Type, error) {
-	oType = strings.ToUpper(oType)
 	switch oType {
+	case orderLimit, "limit", "EXCHANGE LIMIT", "exchange limit":
+		return Limit, nil
+	case orderMarket, "market", "EXCHANGE MARKET", "exchange market":
+		return Market, nil
+	case orderStop, "stop", "STOP LOSS", "stop loss", "STOP_LOSS", "stop_loss", "EXCHANGE STOP", "exchange stop":
+		return Stop, nil
+	case orderStopLimit, "stop limit", "EXCHANGE STOP LIMIT", "exchange stop limit", "STOP_LIMIT", "stop_limit":
+		return StopLimit, nil
+	case orderStopMarket, "stop market", "STOP_MARKET", "stop_market":
+		return StopMarket, nil
+	case orderTrailingStop, "trailing_stop", "TRAILING STOP", "trailing stop", "EXCHANGE TRAILING STOP", "MOVE_ORDER_STOP", "move_order_stop":
+		return TrailingStop, nil
+	case orderTrailingStopLimit, "trailing_stop_limit":
+		return TrailingStopLimit, nil
+	case orderIOS, "ios":
+		return IOS, nil
+	case orderAnyType, "any":
+		return AnyType, nil
+	case orderLimitMaker, "limit_maker", "LIMIT MAKER", "limit maker":
+		return LimitMaker, nil
+	case orderTrigger, "trigger":
+		return Trigger, nil
+	case orderOptimalLimit, "optimal_limit":
+		return OptimalLimit, nil
+	case orderOCO, "oco":
+		return OCO, nil
+	case orderConditionalStop, "conditional":
+		return ConditionalStop, nil
+	case orderMarketMakerProtection, "mmp":
+		return MarketMakerProtection, nil
+	case orderTWAP, "twap":
+		return TWAP, nil
+	case orderChase, "chase":
+		return Chase, nil
+	case orderTakeProfitMarket, "take profit market", "TAKE_PROFIT_MARKET", "take_profit_market":
+		return TakeProfitMarket, nil
+	case orderTakeProfitLimit, "take profit limit", "TAKE_PROFIT_LIMIT", "take_profit_limit":
+		return TakeProfitLimit, nil
+	case orderTakeProfit, "take profit", "TAKE_PROFIT", "take_profit":
+		return TakeProfit, nil
+	case orderLiquidation, "liquidation":
+		return Liquidation, nil
+	case orderBracket, "bracket", "TRIGGER_BRACKET", "trigger_bracket":
+		return Bracket, nil
+	}
+	upper := strings.ToUpper(oType)
+	switch upper {
 	case orderLimit, "EXCHANGE LIMIT":
 		return Limit, nil
 	case orderMarket, "EXCHANGE MARKET":
@@ -1131,7 +1216,7 @@ func StringToOrderType(oType string) (Type, error) {
 	case orderBracket, "TRIGGER_BRACKET":
 		return Bracket, nil
 	default:
-		return UnknownType, fmt.Errorf("'%v' %w", oType, ErrUnrecognisedOrderType)
+		return UnknownType, fmt.Errorf("'%v' %w", upper, ErrUnrecognisedOrderType)
 	}
 }
 
@@ -1162,8 +1247,52 @@ func (t *Type) UnmarshalBSONValue(typ byte, data []byte) error {
 // StringToOrderStatus for converting case insensitive order status
 // and returning a real Status
 func StringToOrderStatus(status string) (Status, error) {
-	status = strings.ToUpper(status)
 	switch status {
+	case "ANY", "any":
+		return AnyStatus, nil
+	case "NEW", "new", "PLACED", "placed", "ACCEPTED", "accepted", "SUBMITTED", "submitted":
+		return New, nil
+	case "ACTIVE", "active", "STATUS_ACTIVE", "status_active", "LIVE", "live":
+		return Active, nil
+	case "PARTIALLY_FILLED", "partially_filled", "PARTIAL-FILLED", "partial-filled", "PARTIALLY MATCHED", "partially matched", "PARTIALLY FILLED", "partially filled":
+		return PartiallyFilled, nil
+	case "FILLED", "filled", "FULLY MATCHED", "fully matched", "FULLY FILLED", "fully filled", "ORDER_FULLY_TRANSACTED", "EFFECTIVE", "effective":
+		return Filled, nil
+	case "PARTIALLY_CANCELLED", "partially_cancelled", "PARTIAL-CANCELED", "partial-canceled", "PARTIALLY_CANCELED", "partially_canceled", "PARTIALLY CANCELLED", "partially cancelled", "ORDER_PARTIALLY_TRANSACTED":
+		return PartiallyCancelled, nil
+	case "PARTIALLY_FILLED_CANCELLED", "partially_filled_cancelled", "PARTIALLYFILLEDCANCELED", "partiallyfilledcanceled":
+		return PartiallyFilledCancelled, nil
+	case "OPEN", "open":
+		return Open, nil
+	case "CLOSED", "closed", "POSITION_CLOSED", "position_closed":
+		return Closed, nil
+	case "CANCELLED", "cancelled", "CANCELED", "canceled", "ORDER_CANCELLED", "order_cancelled", "MMP_CANCELED", "mmp_canceled":
+		return Cancelled, nil
+	case "PENDING", "pending":
+		return Pending, nil
+	case "PENDING_CANCEL", "pending_cancel", "PENDING CANCEL", "pending cancel", "PENDING CANCELLATION", "pending cancellation":
+		return PendingCancel, nil
+	case "REJECTED", "rejected", "FAILED", "failed", "ORDER_FAILED", "order_failed":
+		return Rejected, nil
+	case "EXPIRED", "expired":
+		return Expired, nil
+	case "HIDDEN", "hidden":
+		return Hidden, nil
+	case "INSUFFICIENT_BALANCE", "insufficient_balance":
+		return InsufficientBalance, nil
+	case "MARKET_UNAVAILABLE", "market_unavailable":
+		return MarketUnavailable, nil
+	case "CANCELLING", "cancelling":
+		return Cancelling, nil
+	case "LIQUIDATED", "liquidated":
+		return Liquidated, nil
+	case "AUTO_DELEVERAGE", "auto_leverage", "AUTO_DELEVERAGED", "auto_deleveraged":
+		return AutoDeleverage, nil
+	case "SELF_TRADE_PREVENTION", "self_trade_prevention", "STP", "stp":
+		return STP, nil
+	}
+	upper := strings.ToUpper(status)
+	switch upper {
 	case AnyStatus.String():
 		return AnyStatus, nil
 	case New.String(), "PLACED", "ACCEPTED", "SUBMITTED":
@@ -1207,7 +1336,7 @@ func StringToOrderStatus(status string) (Status, error) {
 	case STP.String(), "STP":
 		return STP, nil
 	default:
-		return UnknownStatus, fmt.Errorf("%q %w", status, errUnrecognisedOrderStatus)
+		return UnknownStatus, fmt.Errorf("%q %w", upper, errUnrecognisedOrderStatus)
 	}
 }
 

@@ -50,6 +50,11 @@ func (m *Mux) Unsubscribe(id uuid.UUID, ch chan any) error {
 	return m.d.unsubscribe(id, ch)
 }
 
+// HasSubscribers reports whether the underlying dispatcher currently has any active subscribers
+func (m *Mux) HasSubscribers() bool {
+	return m != nil && m.d != nil && m.d.subscriberCount.Load() > 0
+}
+
 // Publish takes in a persistent memory address and dispatches changes to
 // required pipes.
 func (m *Mux) Publish(data any, ids ...uuid.UUID) error {

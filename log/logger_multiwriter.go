@@ -53,7 +53,8 @@ func loggerWorker() {
 				}
 				structuredOutbound[k] = v
 			}
-			buffer, err = json.Marshal(structuredOutbound)
+			var marshalled []byte
+			marshalled, err = json.Marshal(structuredOutbound)
 			if err != nil {
 				log.Println("log: failed to marshal structured log data:", err)
 			}
@@ -61,6 +62,7 @@ func loggerWorker() {
 				// Delete non-persistent structured fields
 				delete(structuredOutbound, k)
 			}
+			buffer = append(buffer, marshalled...)
 			buffer = append(buffer, '\n')
 		} else {
 			buffer = append(buffer, j.Header...)

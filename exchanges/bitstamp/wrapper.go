@@ -175,7 +175,9 @@ func (e *Exchange) SetDefaults() {
 	if err != nil {
 		log.Errorln(log.ExchangeSys, err)
 	}
-	e.Websocket = websocket.NewManager()
+	if e.Websocket == nil {
+		e.Websocket = websocket.NewManager()
+	}
 	e.WebsocketResponseMaxLimit = exchange.DefaultWebsocketResponseMaxLimit
 	e.WebsocketResponseCheckTimeout = exchange.DefaultWebsocketResponseCheckTimeout
 }
@@ -536,18 +538,20 @@ func (e *Exchange) GetAccountFundingHistory(ctx context.Context) ([]exchange.Fun
 // The limit applies to each list, so pages are fetched until no list fills a page
 func (e *Exchange) allCryptoTransactions(ctx context.Context) (*CryptoTransactionsResponse, error) {
 	all := new(CryptoTransactionsResponse)
-	for offset := uint64(0); ; offset += maxResultLimit {
-		if offset > maxResultOffset {
-			return nil, fmt.Errorf("%w: more than %d transactions", errInvalidOffset, maxResultOffset)
+	limit := e.pageLimit()
+	maxOff := e.maxOffset()
+	for offset := uint64(0); ; offset += limit {
+		if offset > maxOff {
+			return nil, fmt.Errorf("%w: more than %d transactions", errInvalidOffset, maxOff)
 		}
-		page, err := e.GetCryptoTransactions(ctx, &CryptoTransactionsRequest{Limit: maxResultLimit, Offset: offset})
+		page, err := e.GetCryptoTransactions(ctx, &CryptoTransactionsRequest{Limit: limit, Offset: offset})
 		if err != nil {
 			return nil, err
 		}
 		all.Deposits = append(all.Deposits, page.Deposits...)
 		all.Withdrawals = append(all.Withdrawals, page.Withdrawals...)
 		all.RippleIOUTransactions = append(all.RippleIOUTransactions, page.RippleIOUTransactions...)
-		if len(page.Deposits) < maxResultLimit && len(page.Withdrawals) < maxResultLimit && len(page.RippleIOUTransactions) < maxResultLimit {
+		if uint64(len(page.Deposits)) < limit && uint64(len(page.Withdrawals)) < limit && uint64(len(page.RippleIOUTransactions)) < limit {
 			return all, nil
 		}
 	}
@@ -557,13 +561,15 @@ func (e *Exchange) allCryptoTransactions(ctx context.Context) (*CryptoTransactio
 func (e *Exchange) GetWithdrawalsHistory(ctx context.Context, c currency.Code, _ asset.Item) ([]exchange.WithdrawalHistory, error) {
 	var withdrawals []WithdrawalRequestResponse
 	seen := make(map[uint64]bool)
-	for offset := uint64(0); ; offset += maxResultLimit {
-		if offset > maxResultOffset {
-			return nil, fmt.Errorf("%w: more than %d withdrawal requests", errInvalidOffset, maxResultOffset)
+	limit := e.pageLimit()
+	maxOff := e.maxOffset()
+	for offset := uint64(0); ; offset += limit {
+		if offset > maxOff {
+			return nil, fmt.Errorf("%w: more than %d withdrawal requests", errInvalidOffset, maxOff)
 		}
 		page, err := e.GetWithdrawalRequests(ctx, &WithdrawalRequestsRequest{
 			TimeDelta: maxWithdrawalRequestsTimeDelta,
-			Limit:     maxResultLimit,
+			Limit:     limit,
 			Offset:    offset,
 		})
 		if err != nil {
@@ -578,7 +584,7 @@ func (e *Exchange) GetWithdrawalsHistory(ctx context.Context, c currency.Code, _
 			}
 		}
 		// A page of only known requests means the offset was not applied, so further pages would repeat it
-		if len(page) < maxResultLimit || !added {
+		if uint64(len(page)) < limit || !added {
 			break
 		}
 	}
@@ -1438,7 +1444,7 @@ func (e *Exchange) spotOrderHistory(ctx context.Context, req *order.MultiOrderRe
 		return nil, nil
 	}
 	params := &UserTransactionsRequest{
-		Limit: maxResultLimit,
+		Limit: e.pageLimit(),
 		Sort:  SortAscending,
 		// The API's time bounds are whole seconds, so an end is sent rounded up, and the trade filter leaves out the
 		// trades after it
@@ -1514,6 +1520,8 @@ func (e *Exchange) spotOrderHistory(ctx context.Context, req *order.MultiOrderRe
 func (e *Exchange) allUserTransactions(ctx context.Context, params *UserTransactionsRequest) ([]UserTransactionResponse, error) {
 	var txs []UserTransactionResponse
 	seen := make(map[uint64]bool)
+	limit := e.pageLimit()
+	maxOff := e.maxOffset()
 	params.Offset = 0
 	var bySinceID bool
 	for {
@@ -1529,19 +1537,19 @@ func (e *Exchange) allUserTransactions(ctx context.Context, params *UserTransact
 				added = true
 			}
 		}
-		if len(page) < maxResultLimit {
+		if uint64(len(page)) < limit {
 			return txs, nil
 		}
 		if !added {
 			// A page of only known transactions means the offset or ID was not applied, so further pages would repeat
 			// it. Past the maximum offset that leaves later transactions out, so the history is refused, not cut short
 			if bySinceID {
-				return nil, fmt.Errorf("%w: more than %d transactions, and none after ID %d were returned", errInvalidOffset, maxResultOffset, params.SinceID)
+				return nil, fmt.Errorf("%w: more than %d transactions, and none after ID %d were returned", errInvalidOffset, maxOff, params.SinceID)
 			}
 			return txs, nil
 		}
-		if !bySinceID && params.Offset+maxResultLimit <= maxResultOffset {
-			params.Offset += maxResultLimit
+		if !bySinceID && params.Offset+limit <= maxOff {
+			params.Offset += limit
 			continue
 		}
 		bySinceID = true
@@ -1571,7 +1579,7 @@ func (e *Exchange) derivativesOrderHistory(ctx context.Context, pairs currency.P
 		}
 		trades, err := e.allDerivativesTrades(ctx, &DerivativesTradeHistoryRequest{
 			Pair:  fPair,
-			Limit: maxResultLimit,
+			Limit: e.pageLimit(),
 			Sort:  SortAscending,
 			Since: start,
 			// The API's time bounds are whole seconds, so an end is sent rounded up, and the trade filter leaves out the
@@ -1663,6 +1671,7 @@ func aggregatedOrder(aggregated map[uint64]*order.Detail, exchangeName string, t
 func (e *Exchange) allDerivativesTrades(ctx context.Context, req *DerivativesTradeHistoryRequest) ([]DerivativesTradeResponse, error) {
 	var trades []DerivativesTradeResponse
 	seen := make(map[uint64]bool)
+	limit := e.pageLimit()
 	for {
 		page, err := e.GetDerivativesTradeHistory(ctx, req)
 		if err != nil {
@@ -1676,7 +1685,7 @@ func (e *Exchange) allDerivativesTrades(ctx context.Context, req *DerivativesTra
 				added = true
 			}
 		}
-		if len(page) < maxResultLimit || !added {
+		if uint64(len(page)) < limit || !added {
 			return trades, nil
 		}
 		req.AfterID = page[len(page)-1].TradeID

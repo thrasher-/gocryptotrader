@@ -74,6 +74,24 @@ type Exchange struct {
 	// orderTotalFetchMu runs the fetches one at a time, so that a burst of them holds at most one place in the request
 	// rate limiter ahead of order placements, cancellations and the read loop's own recovery requests
 	orderTotalFetchMu sync.Mutex
+	// resultPageLimit and resultMaxOffset override maxResultLimit and maxResultOffset in tests so paging boundaries can
+	// be exercised without generating hundreds of thousands of synthetic records
+	resultPageLimit uint64
+	resultMaxOffset uint64
+}
+
+func (e *Exchange) pageLimit() uint64 {
+	if e.resultPageLimit > 0 {
+		return e.resultPageLimit
+	}
+	return maxResultLimit
+}
+
+func (e *Exchange) maxOffset() uint64 {
+	if e.resultMaxOffset > 0 {
+		return e.resultMaxOffset
+	}
+	return maxResultOffset
 }
 
 var (

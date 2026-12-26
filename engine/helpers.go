@@ -882,7 +882,11 @@ func StartPPROF(ctx context.Context, cfg *config.Profiler) error {
 	log.Infof(log.Global, "PPROF profiler listening on http://%s/debug/pprof/", listenAddr)
 
 	go func() {
-		if err := srv.Serve(ln); err != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = srv.Close()
+		})
+		defer stop()
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Errorf(log.Global, "PPROF serve error: %s", err)
 		}
 	}()

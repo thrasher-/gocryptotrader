@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -893,7 +895,13 @@ func TestResolvePPROFListenAddress(t *testing.T) {
 }
 
 func TestStartPPROF(t *testing.T) {
-	t.Parallel()
+	// Serial, as StartPPROF sets the process-wide runtime mutex and block profile rates.
+	prevMutexFraction := runtime.SetMutexProfileFraction(-1)
+	t.Cleanup(func() {
+		runtime.SetMutexProfileFraction(prevMutexFraction)
+		runtime.SetBlockProfileRate(0)
+	})
+
 	assert.NoError(t, StartPPROF(t.Context(), &config.Profiler{Enabled: false}), "StartPPROF with a disabled config should not error")
 	listenAddr := network.ReserveAddress(t, "127.0.0.1", network.EnginePorts)
 
@@ -903,14 +911,26 @@ func TestStartPPROF(t *testing.T) {
 		MutexProfileFraction: 1,
 		BlockProfileRate:     1,
 	}
-	require.NoError(t, StartPPROF(t.Context(), pprofConfig), "StartPPROF with a valid config must not error")
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listenAddr+"/debug/pprof/mutex", http.NoBody)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	require.NoError(t, StartPPROF(ctx, pprofConfig), "StartPPROF with a valid config must not error")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listenAddr+"/debug/pprof/mutex", http.NoBody)
 	require.NoError(t, err, "NewRequestWithContext must not error")
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err, "Do must not error")
 	require.Equal(t, http.StatusOK, resp.StatusCode, "Get response status must be OK")
 	resp.Body.Close()
-	assert.Error(t, StartPPROF(t.Context(), pprofConfig), "StartPPROF with a valid config on already used port should error")
+	assert.Error(t, StartPPROF(ctx, pprofConfig), "StartPPROF with a valid config on already used port should error")
+
+	cancel()
+	require.Eventually(t, func() bool {
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", listenAddr)
+		if err != nil {
+			return false
+		}
+		_ = ln.Close()
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "StartPPROF must close its listener when its context is cancelled")
 }
 
 func TestGetAllActiveTickers(t *testing.T) {

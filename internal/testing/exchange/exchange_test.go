@@ -39,6 +39,7 @@ import (
 	"github.com/thrasher-corp/gocryptotrader/exchanges/subscription"
 	testutils "github.com/thrasher-corp/gocryptotrader/internal/testing/utils"
 	mockws "github.com/thrasher-corp/gocryptotrader/internal/testing/websocket"
+	"github.com/thrasher-corp/gocryptotrader/portfolio/banking"
 )
 
 const multiConnectionFilter = "multi-connection-test"
@@ -96,11 +97,19 @@ func newMultiConnectionSetupExchange(tb testing.TB, websocketURL string, dialer 
 	return e
 }
 
-// accountsProbeExchange records the accounts the exchange's own Setup receives
+// accountsProbeExchange records the accounts and websocket the exchange sees during SetDefaults and Setup
 type accountsProbeExchange struct {
 	binance.Exchange
-	setupErr      error
-	setupAccounts *accounts.Accounts
+	setupErr         error
+	setupAccounts    *accounts.Accounts
+	defaultsWSBefore *websocket.Manager
+	defaultsWSAfter  *websocket.Manager
+}
+
+func (e *accountsProbeExchange) SetDefaults() {
+	e.defaultsWSBefore = e.Websocket
+	e.Exchange.SetDefaults()
+	e.defaultsWSAfter = e.Websocket
 }
 
 func (e *accountsProbeExchange) Setup(exch *config.Exchange) error {
@@ -109,15 +118,6 @@ func (e *accountsProbeExchange) Setup(exch *config.Exchange) error {
 		return e.setupErr
 	}
 	return e.Exchange.Setup(exch)
-}
-
-// failingMarshaler fails marshalling with err, so copy errors can be checked for their cause
-type failingMarshaler struct {
-	err error
-}
-
-func (m failingMarshaler) MarshalJSON() ([]byte, error) {
-	return nil, m.err
 }
 
 // TestSetup exercises Setup
@@ -143,6 +143,10 @@ func TestSetup(t *testing.T) {
 		require.NoError(t, Setup(e), "Setup must not error")
 		require.NotNil(t, e.setupAccounts, "Accounts must be assigned before the exchange's Setup runs")
 		assert.Same(t, e.setupAccounts, e.Accounts, "Setup should keep the accounts assigned before the exchange's Setup")
+		require.NotNil(t, e.defaultsWSBefore, "Websocket must be assigned before SetDefaults runs")
+		assert.Same(t, e.defaultsWSBefore, e.defaultsWSAfter, "SetDefaults should keep the pre-assigned test websocket")
+		assert.Same(t, e.defaultsWSBefore, e.Websocket, "Setup should keep the pre-assigned test websocket")
+		assert.Equal(t, sharedtestvalues.WebsocketChannelOverrideCapacity, cap(e.Websocket.DataHandler.C), "test websocket should use the test data handler capacity")
 	})
 
 	t.Run("exchange setup error", func(t *testing.T) {
@@ -220,21 +224,6 @@ func TestSetup(t *testing.T) {
 		assert.ErrorIs(t, Setup(e), errLoad, "Setup should return the config load error")
 		assert.Equal(t, new(binance.Exchange), e, "Setup should leave the exchange untouched when the config cannot be loaded")
 	})
-
-	t.Run("config copy error", func(t *testing.T) {
-		load := testConfig
-		t.Cleanup(func() { testConfig = load })
-		errMarshal := errors.New("marshal failure")
-		bad := &config.Config{Exchanges: []config.Exchange{{
-			Name:     "Binance",
-			Features: &config.FeaturesConfig{Subscriptions: subscription.List{{Channel: "x", Params: map[string]any{"bad": failingMarshaler{err: errMarshal}}}}},
-		}}}
-		testConfig = func() (*config.Config, error) { return bad, nil }
-		err := Setup(new(binance.Exchange))
-		assert.ErrorIs(t, err, errCopyingExchangeConfig, "Setup should return the config copy error")
-		assert.ErrorIs(t, err, errMarshal, "Setup should keep the cause of the config copy error")
-		assert.ErrorContains(t, err, "Binance error copying exchange config", "Setup should name the exchange in the config copy error")
-	})
 }
 
 func TestTestConfig(t *testing.T) {
@@ -288,8 +277,8 @@ func TestCopyExchangeConfig(t *testing.T) {
 		baseCurrency, enabledPair, delimiter := shared.BaseCurrencies[0], sharedSpot.Enabled[0], sharedSpot.ConfigFormat.Delimiter
 		endpoints, channel := maps.Clone(shared.API.Endpoints), shared.Features.Subscriptions[0].Channel
 
-		a, err := copyExchangeConfig(shared)
-		require.NoError(t, err, "copyExchangeConfig must not error")
+		a := copyExchangeConfig(shared)
+		require.NotNil(t, a, "copyExchangeConfig must return a config")
 		require.NotSame(t, shared, a, "copyExchangeConfig must return a new config")
 		aSpot := a.CurrencyPairs.Pairs[asset.Spot]
 		a.Name = "changed"
@@ -306,16 +295,85 @@ func TestCopyExchangeConfig(t *testing.T) {
 		assert.Equal(t, endpoints, shared.API.Endpoints, "Changing a copy's endpoints should not affect the shared config")
 		assert.Equal(t, channel, shared.Features.Subscriptions[0].Channel, "Changing a copy's subscriptions should not affect the shared config")
 
-		b, err := copyExchangeConfig(shared)
-		require.NoError(t, err, "copyExchangeConfig must not error after a copy is changed")
+		b := copyExchangeConfig(shared)
+		require.NotNil(t, b, "copyExchangeConfig must return a config after a copy is changed")
 		assert.Equal(t, baseCurrency, b.BaseCurrencies[0], "Changing a copy's base currencies should not affect a later copy")
 		assert.Equal(t, enabledPair, b.CurrencyPairs.Pairs[asset.Spot].Enabled[0], "Changing a copy's pairs should not affect a later copy")
 	})
 
+	t.Run("nil config", func(t *testing.T) {
+		assert.Nil(t, copyExchangeConfig(nil), "copyExchangeConfig should return nil for a nil config")
+	})
+
 	t.Run("no currency pairs", func(t *testing.T) {
-		c, err := copyExchangeConfig(&config.Exchange{Name: "NoPairs"})
-		require.NoError(t, err, "copyExchangeConfig must not error without currency pairs")
+		c := copyExchangeConfig(&config.Exchange{Name: "NoPairs"})
 		assert.Equal(t, &config.Exchange{Name: "NoPairs"}, c, "copyExchangeConfig should copy a config without currency pairs")
+	})
+
+	t.Run("deep copies pointers slices and nested params", func(t *testing.T) {
+		t.Parallel()
+		flag := true
+		text := "orig"
+		src := &config.Exchange{
+			Name: "Deep",
+			API: config.APIConfig{
+				CredentialsValidator: &config.APICredentialsValidatorConfig{RequiresKey: true},
+				OldEndPoints:         &config.APIEndpointsConfig{URL: "https://old.example"},
+				Endpoints:            map[string]string{"RestSpotURL": "https://api.example"},
+			},
+			Features: &config.FeaturesConfig{
+				Subscriptions: subscription.List{{
+					Channel: "book",
+					Params: map[string]any{
+						"nested": map[string]any{"k": "v"},
+						"list":   []any{"a", map[string]any{"x": 1}},
+						"tags":   []string{"t1"},
+					},
+				}},
+			},
+			BankAccounts:                     []banking.Account{{BankName: "BankA"}},
+			AuthenticatedAPISupport:          &flag,
+			AuthenticatedWebsocketAPISupport: &flag,
+			APIKey:                           &text,
+			APISecret:                        &text,
+			APIAuthPEMKeySupport:             &flag,
+			APIAuthPEMKey:                    &text,
+			APIURL:                           &text,
+			APIURLSecondary:                  &text,
+			ClientID:                         &text,
+			SupportsAutoPairUpdates:          &flag,
+			Websocket:                        &flag,
+			WebsocketURL:                     &text,
+		}
+		got := copyExchangeConfig(src)
+		require.Equal(t, src, got, "copyExchangeConfig must match all fields")
+
+		got.API.CredentialsValidator.RequiresKey = false
+		got.API.OldEndPoints.URL = "changed"
+		got.BankAccounts[0].BankName = "BankB"
+		gotNested, ok := got.Features.Subscriptions[0].Params["nested"].(map[string]any)
+		require.True(t, ok, "nested param must be a map")
+		gotNested["k"] = "mutated"
+		gotList, ok := got.Features.Subscriptions[0].Params["list"].([]any)
+		require.True(t, ok, "list param must be a slice")
+		gotList[0] = "mutated"
+		gotListMap, ok := gotList[1].(map[string]any)
+		require.True(t, ok, "list element must be a map")
+		gotListMap["x"] = 2
+		gotTags, ok := got.Features.Subscriptions[0].Params["tags"].([]string)
+		require.True(t, ok, "tags param must be a string slice")
+		gotTags[0] = "t2"
+		*got.AuthenticatedAPISupport = false
+		*got.APIKey = "mutated"
+
+		assert.True(t, src.API.CredentialsValidator.RequiresKey, "CredentialsValidator should be copied independently")
+		assert.Equal(t, "https://old.example", src.API.OldEndPoints.URL, "OldEndPoints should be copied independently")
+		assert.Equal(t, "BankA", src.BankAccounts[0].BankName, "BankAccounts should be copied independently")
+		assert.Equal(t, map[string]any{"k": "v"}, src.Features.Subscriptions[0].Params["nested"], "nested map params should be copied independently")
+		assert.Equal(t, []any{"a", map[string]any{"x": 1}}, src.Features.Subscriptions[0].Params["list"], "slice params should be copied independently")
+		assert.Equal(t, []string{"t1"}, src.Features.Subscriptions[0].Params["tags"], "string slice params should be copied independently")
+		assert.True(t, *src.AuthenticatedAPISupport, "deprecated bool pointers should be copied independently")
+		assert.Equal(t, "orig", *src.APIKey, "deprecated string pointers should be copied independently")
 	})
 
 	t.Run("matches a fresh load", func(t *testing.T) {
@@ -328,8 +386,8 @@ func TestCopyExchangeConfig(t *testing.T) {
 				t.Parallel()
 				src, err := cfg.GetExchangeConfig(want.Name)
 				require.NoErrorf(t, err, "GetExchangeConfig must not error for %s", want.Name)
-				got, err := copyExchangeConfig(src)
-				require.NoErrorf(t, err, "copyExchangeConfig must not error for %s", want.Name)
+				got := copyExchangeConfig(src)
+				require.NotNilf(t, got, "copyExchangeConfig must return a config for %s", want.Name)
 				require.NotNilf(t, want.CurrencyPairs, "%s's config must have currency pairs", want.Name)
 				require.NotNilf(t, got.CurrencyPairs, "copyExchangeConfig must copy the currency pairs for %s", want.Name)
 				assert.Equalf(t, want.CurrencyPairs.Pairs, got.CurrencyPairs.Pairs, "copyExchangeConfig should copy the pair stores for %s", want.Name)
@@ -341,26 +399,6 @@ func TestCopyExchangeConfig(t *testing.T) {
 				rest := *got
 				want.CurrencyPairs, rest.CurrencyPairs = nil, nil
 				assert.Equalf(t, want, rest, "copyExchangeConfig should copy the rest of the config for %s", want.Name)
-			})
-		}
-	})
-
-	t.Run("copy errors", func(t *testing.T) {
-		errMarshal := errors.New("marshal failure")
-		for _, tc := range []struct {
-			name     string
-			features *config.FeaturesConfig
-			cause    error
-		}{
-			{"marshal failure", &config.FeaturesConfig{Subscriptions: subscription.List{{Channel: "x", Params: map[string]any{"bad": failingMarshaler{err: errMarshal}}}}}, errMarshal},
-			{"unmarshal failure", &config.FeaturesConfig{Subscriptions: subscription.List{{Channel: "x", Pairs: currency.Pairs{currency.NewPair(currency.NewCode("A"), currency.EMPTYCODE)}}}}, currency.ErrCreatingPair},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				c, err := copyExchangeConfig(&config.Exchange{Name: "Bad", Features: tc.features})
-				assert.ErrorIs(t, err, errCopyingExchangeConfig, "copyExchangeConfig should error when the config cannot be copied")
-				assert.ErrorIs(t, err, tc.cause, "copyExchangeConfig should wrap the cause of the copy error")
-				assert.Nil(t, c, "copyExchangeConfig should return no config when the config cannot be copied")
 			})
 		}
 	})

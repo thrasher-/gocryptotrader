@@ -27,6 +27,7 @@ import (
 	exchange "github.com/thrasher-corp/gocryptotrader/exchanges"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/request"
 	"github.com/thrasher-corp/gocryptotrader/exchanges/sharedtestvalues"
+	testexch "github.com/thrasher-corp/gocryptotrader/internal/testing/exchange"
 	testutils "github.com/thrasher-corp/gocryptotrader/internal/testing/utils"
 	"github.com/thrasher-corp/gocryptotrader/types"
 )
@@ -74,23 +75,10 @@ var testExchangeConfig = sync.OnceValues(func() ([]byte, error) {
 	return json.Marshal(exchCfg)
 })
 
-// setupTestExchange sets an exchange up as testexch.Setup does, from its own copy of Crypto.com's test configuration;
+// setupTestExchange sets an exchange up via testexch.Setup, from its own copy of Crypto.com's test configuration;
 // its websocket connections send at once, as only the live venue pro-rates a connection's first second
 func setupTestExchange(ex *Exchange) error {
-	raw, err := testExchangeConfig()
-	if err != nil {
-		return err
-	}
-	var exchCfg config.Exchange
-	if err := json.Unmarshal(raw, &exchCfg); err != nil {
-		return err
-	}
-	ex.SetDefaults()
-	ex.Websocket = sharedtestvalues.NewTestWebsocket()
-	// Assigned before Setup so SetupDefaults does not register the exchange in the global accounts store, which never
-	// releases it
-	ex.Accounts = accounts.MustNewAccounts(ex)
-	if err := ex.Setup(&exchCfg); err != nil {
+	if err := testexch.Setup(ex); err != nil {
 		return err
 	}
 	if mockTests {

@@ -2,6 +2,7 @@ package exchange
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thrasher-corp/gocryptotrader/common"
@@ -244,6 +245,10 @@ type Base struct {
 	*request.Requester
 	Config        *config.Exchange
 	settingsMutex sync.RWMutex
+	// Atomically mirror feed flags (0=unset, 1=false, 2=true) so hot websocket handlers avoid settingsMutex.RLock.
+	saveTradeDataFlag atomic.Int32
+	tradeFeedFlag     atomic.Int32
+	fillsFeedFlag     atomic.Int32
 	// ValidateOrderbook determines if the orderbook verification can be bypassed,
 	// increasing potential update speed but decreasing confidence in orderbook
 	// integrity.

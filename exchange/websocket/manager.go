@@ -82,47 +82,47 @@ const (
 
 // Manager provides connection and subscription management and routing
 type Manager struct {
-	enabled                       atomic.Bool
-	state                         atomic.Uint32
-	verbose                       bool
-	canUseAuthenticatedEndpoints  atomic.Bool
-	connectionMonitorRunning      atomic.Bool
-	trafficTimeout                time.Duration
-	connectionMonitorDelay        time.Duration
-	proxyAddr                     string
-	defaultURL                    string
-	defaultURLAuth                string
-	runningURL                    string
-	runningURLAuth                string
-	exchangeName                  string
-	features                      *protocol.Features
-	m                             sync.Mutex
-	connectionManagerMu           sync.RWMutex
-	downSince                     time.Time
-	connections                   map[Connection]*websocket
-	subscriptions                 *subscription.Store
-	connector                     func() error
-	preConnect                    func(context.Context)
-	rateLimitDefinitions          request.RateLimitDefinitions // rate limiters shared between Websocket and REST connections
-	Subscriber                    func(subscription.List) error
-	Unsubscriber                  func(subscription.List) error
-	GenerateSubs                  func(context.Context) (subscription.List, error)
-	useMultiConnectionManagement  bool
-	DataHandler                   *stream.Relay
-	Match                         *Match
-	ShutdownC                     chan struct{}
-	Wg                            sync.WaitGroup
-	Orderbook                     orderbookmanager.Orderbook
-	Trade                         trade.Trade // Trade is a notifier for trades
-	Fills                         fill.Fills  // Fills is a notifier for fills
-	TrafficAlert                  chan struct{}
-	ReadMessageErrors             chan error
-	Conn                          Connection // Public connection
-	AuthConn                      Connection // Authenticated Private connection
-	ExchangeLevelReporter         Reporter   // Latency reporter
-	MaxSubscriptionsPerConnection int
-	// invalidateOrderbooksOnShutdown invalidates the orderbooks the websocket loaded when it shuts down
-	invalidateOrderbooksOnShutdown bool
+	enabled                        atomic.Bool
+	state                          atomic.Uint32
+	canUseAuthenticatedEndpoints   atomic.Bool
+	connectionMonitorRunning       atomic.Bool
+	verbose                        bool
+	useMultiConnectionManagement   bool
+	invalidateOrderbooksOnShutdown bool // invalidates the orderbooks the websocket loaded when it shuts down
+	trafficTimeout                 time.Duration
+	connectionMonitorDelay         time.Duration
+	proxyAddr                      string
+	defaultURL                     string
+	defaultURLAuth                 string
+	runningURL                     string
+	runningURLAuth                 string
+	exchangeName                   string
+	features                       *protocol.Features
+	m                              sync.Mutex
+	connectionManagerMu            sync.RWMutex
+	downSince                      time.Time
+	connections                    map[Connection]*websocket
+	subscriptions                  *subscription.Store
+	connector                      func() error
+	preConnect                     func(context.Context)
+	rateLimitDefinitions           request.RateLimitDefinitions // rate limiters shared between Websocket and REST connections
+	Subscriber                     func(subscription.List) error
+	Unsubscriber                   func(subscription.List) error
+	GenerateSubs                   func(context.Context) (subscription.List, error)
+	DataHandler                    *stream.Relay
+	Match                          *Match
+	ShutdownC                      chan struct{}
+	monitorWake                    atomic.Pointer[chan struct{}]
+	Wg                             sync.WaitGroup
+	Orderbook                      orderbookmanager.Orderbook
+	Trade                          trade.Trade // Trade is a notifier for trades
+	Fills                          fill.Fills  // Fills is a notifier for fills
+	TrafficAlert                   chan struct{}
+	ReadMessageErrors              chan error
+	Conn                           Connection // Public connection
+	AuthConn                       Connection // Authenticated Private connection
+	ExchangeLevelReporter          Reporter   // Latency reporter
+	MaxSubscriptionsPerConnection  int
 
 	// connectionManager stores all *potential* connections for the exchange, organised within websocket structs.
 	// For example, separate connections can be used for Spot, Margin, and Futures trading. This structure is especially useful
@@ -1021,6 +1021,15 @@ func (m *Manager) IsConnecting() bool {
 
 func (m *Manager) setEnabled(b bool) {
 	m.enabled.Store(b)
+	if !b {
+		if wake := m.monitorWake.Load(); wake != nil {
+			// Wake connectionMonitor so it stops right away instead of waiting for the next monitor cycle.
+			select {
+			case *wake <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 // IsEnabled returns whether the websocket is enabled
@@ -1251,14 +1260,33 @@ func (m *Manager) monitorFrame(ctx context.Context, wg *sync.WaitGroup, fn Closu
 	}
 }
 
+func (m *Manager) ensureMonitorWake() chan struct{} {
+	if wake := m.monitorWake.Load(); wake != nil {
+		return *wake
+	}
+	ch := make(chan struct{}, 1)
+	if m.monitorWake.CompareAndSwap(nil, &ch) {
+		return ch
+	}
+	return *m.monitorWake.Load()
+}
+
 // monitorConnection monitors the connection and attempts to reconnect if the connection is lost
 func (m *Manager) monitorConnection(ctx context.Context) func() bool {
+	wake := m.ensureMonitorWake()
+	if !m.IsEnabled() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
 	timer := time.NewTimer(m.connectionMonitorDelay)
 	return func() bool { return m.observeConnection(ctx, timer) }
 }
 
 // observeConnection observes the connection and attempts to reconnect if the connection is lost
 func (m *Manager) observeConnection(ctx context.Context, t *time.Timer) (exit bool) {
+	wake := m.ensureMonitorWake()
 	select {
 	case err := <-m.ReadMessageErrors:
 		if errors.Is(err, errConnectionFault) {
@@ -1282,24 +1310,17 @@ func (m *Manager) observeConnection(ctx context.Context, t *time.Timer) (exit bo
 				log.Errorf(log.WebsocketMgr, "%v websocket: connectionMonitor data handler err: %s", m.exchangeName, err)
 			}
 		}
+	case <-wake:
+		if !m.IsEnabled() {
+			m.stopConnectionMonitor(t)
+			return true
+		}
 	case <-t.C:
 		if m.verbose {
 			log.Debugf(log.WebsocketMgr, "%v websocket: running connection monitor cycle", m.exchangeName)
 		}
 		if !m.IsEnabled() {
-			if m.verbose {
-				log.Debugf(log.WebsocketMgr, "%v websocket: connectionMonitor - websocket disabled, shutting down", m.exchangeName)
-			}
-			if m.IsConnected() {
-				if err := m.Shutdown(); err != nil {
-					log.Errorln(log.WebsocketMgr, err)
-				}
-			}
-			if m.verbose {
-				log.Debugf(log.WebsocketMgr, "%v websocket: connection monitor exiting", m.exchangeName)
-			}
-			t.Stop()
-			m.connectionMonitorRunning.Store(false)
+			m.stopConnectionMonitor(t)
 			return true
 		}
 		if !m.IsConnecting() && !m.IsConnected() {
@@ -1311,6 +1332,22 @@ func (m *Manager) observeConnection(ctx context.Context, t *time.Timer) (exit bo
 		t.Reset(m.connectionMonitorDelay)
 	}
 	return false
+}
+
+func (m *Manager) stopConnectionMonitor(t *time.Timer) {
+	if m.verbose {
+		log.Debugf(log.WebsocketMgr, "%v websocket: connectionMonitor - websocket disabled, shutting down", m.exchangeName)
+	}
+	if m.IsConnected() {
+		if err := m.Shutdown(); err != nil && !errors.Is(err, ErrNotConnected) {
+			log.Errorln(log.WebsocketMgr, err)
+		}
+	}
+	if m.verbose {
+		log.Debugf(log.WebsocketMgr, "%v websocket: connection monitor exiting", m.exchangeName)
+	}
+	t.Stop()
+	m.connectionMonitorRunning.Store(false)
 }
 
 // monitorTraffic monitors to see if there has been traffic within the trafficTimeout time window. If there is no traffic

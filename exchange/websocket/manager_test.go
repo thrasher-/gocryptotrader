@@ -3340,6 +3340,30 @@ func TestMonitorConnection(t *testing.T) {
 			assert.False(t, m.IsConnected(), "the websocket should be shut down")
 		})
 	}
+
+	t.Run("disable wakes monitor before delay expires", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			m := NewManager()
+			m.setEnabled(true)
+			m.setState(connectedState)
+			m.connectionMonitorRunning.Store(true)
+			done := make(chan bool, 1)
+			go func() { done <- m.observeConnection(t.Context(), time.NewTimer(time.Hour)) }()
+			synctest.Wait()
+
+			require.NoError(t, m.Disable(), "Disable must not error")
+			synctest.Wait()
+			select {
+			case exit := <-done:
+				assert.True(t, exit, "observeConnection should exit immediately when disabled")
+			default:
+				require.FailNow(t, "Disable must wake observeConnection before the timer expires")
+			}
+			assert.False(t, m.connectionMonitorRunning.Load(), "connectionMonitorRunning should be cleared when disabled")
+			assert.False(t, m.IsConnected(), "Disabling should shut down the connection")
+		})
+	})
 }
 
 func TestConnectionReports(t *testing.T) {

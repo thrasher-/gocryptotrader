@@ -15,6 +15,7 @@ type PairsManager struct {
 	LastUpdated                int64       `json:"lastUpdated,omitempty"`
 	Pairs                      FullStore   `json:"pairs"`
 	matcher                    map[asset.Item]map[string]*Pair
+	enabledIndex               map[asset.Item]map[equalKey]struct{}
 	mutex                      sync.RWMutex
 }
 

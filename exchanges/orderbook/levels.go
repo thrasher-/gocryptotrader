@@ -38,13 +38,18 @@ type comparison func(float64, float64) bool
 // load iterates across new Levels and refreshes stored slice with this
 // incoming snapshot.
 func (l *Levels) load(incoming Levels) {
+	oldLen := len(*l)
 	if len(incoming) == 0 {
-		*l = (*l)[:0] // Flush
+		clear(*l)
+		*l = (*l)[:0] // Flush while preserving capacity
 		return
 	}
-	if len(incoming) <= len(*l) {
-		copy(*l, incoming)        // Reuse
-		*l = (*l)[:len(incoming)] // Flush excess
+	if len(incoming) <= cap(*l) {
+		*l = (*l)[:len(incoming)]
+		copy(*l, incoming) // Reuse
+		if len(incoming) < oldLen {
+			clear((*l)[len(incoming):oldLen])
+		}
 		return
 	}
 	*l = make([]Level, len(incoming)) // Extend

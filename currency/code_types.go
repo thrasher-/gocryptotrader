@@ -2,6 +2,7 @@ package currency
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,9 @@ type BaseCodes struct {
 	Items          map[string][]*Item
 	LastMainUpdate time.Time
 	mtx            sync.RWMutex
+	snapshot       atomic.Pointer[map[string]*Item]
+	unpromoted     atomic.Int32
+	snapshotMisses atomic.Int32
 }
 
 // Code defines an ISO 4217 fiat currency or unofficial cryptocurrency code

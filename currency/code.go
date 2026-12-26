@@ -181,6 +181,9 @@ func (b *BaseCodes) UpdateCurrency(update *Item) error {
 		}
 	}
 	b.Items[update.Symbol] = append(b.Items[update.Symbol], update)
+	if len(b.Items[update.Symbol]) == 1 {
+		b.unpromoted.Add(1)
+	}
 	return nil
 }
 
@@ -227,12 +230,69 @@ func (b *BaseCodes) Register(c string, newRole Role) Code {
 
 	newItem := &Item{Symbol: c, Lower: strings.ToLower(c), Role: newRole}
 	b.Items[c] = append(b.Items[c], newItem)
+	if len(b.Items[c]) == 1 {
+		b.unpromoted.Add(1)
+	}
 	return Code{Item: newItem, upperCase: isUpperCase}
 }
 
-// lookup returns the code already registered for c under a read lock, upper casing c on the stack, so that registering
-// a known code of up to 32 ASCII bytes without a role neither allocates nor takes the write lock, though the read lock
-// can still wait for a writer; it reports false for codes it cannot upper case that way
+// registerBytes registers a currency from raw bytes without allocating when the code is already registered
+func (b *BaseCodes) registerBytes(c []byte) Code {
+	if len(c) == 0 {
+		return EMPTYCODE
+	}
+	if code, ok := b.lookupBytes(c); ok {
+		return code
+	}
+	return b.Register(string(c), Unset)
+}
+
+func (b *BaseCodes) promoteSnapshot() {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	if b.snapshot.Load() != nil && b.unpromoted.Load() == 0 {
+		return
+	}
+	snap := make(map[string]*Item, len(b.Items))
+	for k, stored := range b.Items {
+		if len(stored) != 0 {
+			snap[k] = stored[0]
+		}
+	}
+	b.snapshot.Store(&snap)
+	b.unpromoted.Store(0)
+	b.snapshotMisses.Store(0)
+}
+
+func (b *BaseCodes) lookupUpper(upper []byte, isUpperCase bool) (Code, bool) {
+	snap := b.snapshot.Load()
+	if snap != nil {
+		if item := (*snap)[string(upper)]; item != nil {
+			return Code{Item: item, upperCase: isUpperCase}, true
+		}
+		if b.unpromoted.Load() == 0 {
+			return EMPTYCODE, false
+		}
+	}
+	b.mtx.RLock()
+	stored := b.Items[string(upper)]
+	var item *Item
+	if len(stored) != 0 {
+		item = stored[0]
+	}
+	b.mtx.RUnlock()
+	if item == nil {
+		return EMPTYCODE, false
+	}
+	if snap == nil || b.snapshotMisses.Add(1) >= b.unpromoted.Load() {
+		b.promoteSnapshot()
+	}
+	return Code{Item: item, upperCase: isUpperCase}, true
+}
+
+// lookup returns the code already registered for c, upper casing c on the stack, so that registering
+// a known code of up to 32 ASCII bytes without a role neither allocates nor takes a lock once promoted;
+// it reports false for codes it cannot upper case that way
 func (b *BaseCodes) lookup(c string) (Code, bool) {
 	var upper [32]byte
 	if len(c) > len(upper) {
@@ -251,12 +311,27 @@ func (b *BaseCodes) lookup(c string) (Code, bool) {
 		}
 		upper[i] = ch
 	}
-	b.mtx.RLock()
-	defer b.mtx.RUnlock()
-	if stored := b.Items[string(upper[:len(c)])]; len(stored) != 0 {
-		return Code{Item: stored[0], upperCase: isUpperCase}, true
+	return b.lookupUpper(upper[:len(c)], isUpperCase)
+}
+
+func (b *BaseCodes) lookupBytes(c []byte) (Code, bool) {
+	var upper [32]byte
+	if len(c) > len(upper) {
+		return EMPTYCODE, false
 	}
-	return EMPTYCODE, false
+	var isUpperCase bool
+	for i, ch := range c {
+		switch {
+		case ch >= utf8.RuneSelf:
+			return EMPTYCODE, false
+		case 'a' <= ch && ch <= 'z':
+			ch -= 'a' - 'A'
+		case 'A' <= ch && ch <= 'Z':
+			isUpperCase = true
+		}
+		upper[i] = ch
+	}
+	return b.lookupUpper(upper[:len(c)], isUpperCase)
 }
 
 // LoadItem sets item data
@@ -289,12 +364,19 @@ func (b *BaseCodes) LoadItem(item *Item) error {
 		}
 	}
 	b.Items[item.Symbol] = append(b.Items[item.Symbol], item)
+	if len(b.Items[item.Symbol]) == 1 {
+		b.unpromoted.Add(1)
+	}
 	return nil
 }
 
 // NewCode returns a new currency registered code
 func NewCode(c string) Code {
 	return storage.ValidateCode(c)
+}
+
+func newCodeFromBytes(c []byte) Code {
+	return storage.currencyCodes.registerBytes(c)
 }
 
 // String conforms to the stringer interface
@@ -335,6 +417,20 @@ func (c Code) Upper() Code {
 
 // UnmarshalJSON conforms type to the unmarshaler interface
 func (c *Code) UnmarshalJSON(d []byte) error {
+	if len(d) >= 2 && d[0] == '"' && d[len(d)-1] == '"' {
+		inner := d[1 : len(d)-1]
+		plainASCII := true
+		for _, ch := range inner {
+			if ch < 0x20 || ch >= utf8.RuneSelf || ch == '"' || ch == '\\' {
+				plainASCII = false
+				break
+			}
+		}
+		if plainASCII {
+			*c = newCodeFromBytes(inner)
+			return nil
+		}
+	}
 	var newcode string
 	err := json.Unmarshal(d, &newcode)
 	if err != nil {

@@ -8615,8 +8615,10 @@ func TestSetup(t *testing.T) {
 	setUp := func(t *testing.T) (*Exchange, *config.Exchange) {
 		t.Helper()
 		ex := new(Exchange)
+		ex.Websocket = sharedtestvalues.NewTestWebsocket()
 		ex.SetDefaults()
 		ex.Name = t.Name()
+		ex.Accounts = accounts.MustNewAccounts(ex)
 		cfg := new(config.Exchange)
 		require.NoError(t, json.Unmarshal(raw, cfg), "the test configuration must decode")
 		return ex, cfg

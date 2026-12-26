@@ -954,32 +954,152 @@ func (m *OrderManager) UpsertOrder(od *order.Detail) (resp *OrderUpsertResponse,
 	return upsertResponse, nil
 }
 
+// UpsertWebsocketOrder adds or updates a websocket order under a single store lock using the O(1) order index.
+// When wantCopy is false, updated is nil for existing orders to avoid unnecessary deep copies when debug logging is off.
+func (m *OrderManager) UpsertWebsocketOrder(od *order.Detail, wantCopy bool) (*order.Detail, bool, error) {
+	if m == nil {
+		return nil, false, fmt.Errorf("order manager %w", ErrNilSubsystem)
+	}
+	if !m.started.Load() {
+		return nil, false, fmt.Errorf("order manager %w", ErrSubSystemNotStarted)
+	}
+	if od == nil {
+		return nil, false, errNilOrder
+	}
+	return m.orderStore.upsertWebsocketOrder(od, wantCopy)
+}
+
+func (s *store) findOrderRLocked(lName, id string) (od *order.Detail, exchangeExists bool) {
+	r, ok := s.Orders[lName]
+	if !ok {
+		return nil, false
+	}
+	if idx := s.byExchangeID[lName]; len(idx) == len(r) {
+		return idx[id], true
+	}
+	for x := range r {
+		if r[x].OrderID == id {
+			return r[x], true
+		}
+	}
+	return nil, true
+}
+
+func (s *store) indexOrderLocked(lName string, od *order.Detail) {
+	if s.byExchangeID == nil {
+		s.byExchangeID = make(map[string]map[string]*order.Detail)
+	}
+	idx := s.byExchangeID[lName]
+	if idx == nil {
+		idx = make(map[string]*order.Detail)
+		s.byExchangeID[lName] = idx
+	}
+	idx[od.OrderID] = od
+}
+
+func (s *store) findOrderLocked(lName, id string) (od *order.Detail, exchangeExists bool) {
+	r, ok := s.Orders[lName]
+	if !ok {
+		return nil, false
+	}
+	idx := s.byExchangeID[lName]
+	if len(idx) != len(r) {
+		if s.byExchangeID == nil {
+			s.byExchangeID = make(map[string]map[string]*order.Detail)
+		}
+		idx = make(map[string]*order.Detail, len(r))
+		for x := range r {
+			idx[r[x].OrderID] = r[x]
+		}
+		s.byExchangeID[lName] = idx
+	}
+	return idx[id], true
+}
+
+func (s *store) upsertWebsocketOrder(od *order.Detail, wantCopy bool) (*order.Detail, bool, error) {
+	lName := strings.ToLower(od.Exchange)
+	s.m.Lock()
+	existing, exchangeExists := s.findOrderLocked(lName, od.OrderID)
+	if existing != nil {
+		if err := existing.UpdateOrderFromDetail(od); err != nil {
+			s.m.Unlock()
+			return nil, true, err
+		}
+		if existing.AssetType.IsFutures() {
+			if err := s.futuresPositionController.TrackNewOrder(existing); err != nil && !errors.Is(err, futures.ErrPositionClosed) {
+				s.m.Unlock()
+				return nil, true, err
+			}
+		}
+		var out *order.Detail
+		if wantCopy {
+			out = existing.CopyToPointer()
+		}
+		s.m.Unlock()
+		return out, true, nil
+	}
+	if !exchangeExists {
+		s.m.Unlock()
+		if _, err := s.exchangeManager.GetExchangeByName(lName); err != nil {
+			return nil, false, err
+		}
+		s.m.Lock()
+		if existing, _ := s.findOrderLocked(lName, od.OrderID); existing != nil {
+			if err := existing.UpdateOrderFromDetail(od); err != nil {
+				s.m.Unlock()
+				return nil, true, err
+			}
+			if existing.AssetType.IsFutures() {
+				if err := s.futuresPositionController.TrackNewOrder(existing); err != nil && !errors.Is(err, futures.ErrPositionClosed) {
+					s.m.Unlock()
+					return nil, true, err
+				}
+			}
+			var out *order.Detail
+			if wantCopy {
+				out = existing.CopyToPointer()
+			}
+			s.m.Unlock()
+			return out, true, nil
+		}
+	}
+	od.GenerateInternalOrderID()
+	s.Orders[lName] = append(s.Orders[lName], od)
+	s.indexOrderLocked(lName, od)
+	var err error
+	if od.AssetType.IsFutures() {
+		err = s.futuresPositionController.TrackNewOrder(od)
+	}
+	s.m.Unlock()
+	if err != nil {
+		return nil, false, err
+	}
+	return od, false, nil
+}
+
 // get returns a copy of all orders for all exchanges.
 func (s *store) get() map[string][]*order.Detail {
 	orders := make(map[string][]*order.Detail)
-	s.m.Lock()
+	s.m.RLock()
 	for k, val := range s.Orders {
 		orders[k] = order.CopyPointerOrderSlice(val)
 	}
-	s.m.Unlock()
+	s.m.RUnlock()
 	return orders
 }
 
 // getByExchangeAndID returns a specific order by exchange and id
 func (s *store) getByExchangeAndID(exch, id string) (*order.Detail, error) {
-	s.m.Lock()
-	defer s.m.Unlock()
-	r, ok := s.Orders[strings.ToLower(exch)]
-	if !ok {
+	s.m.RLock()
+	defer s.m.RUnlock()
+	od, exchangeExists := s.findOrderRLocked(strings.ToLower(exch), id)
+	if !exchangeExists {
 		return nil, ErrExchangeNotFound
 	}
-
-	for x := range r {
-		if r[x].OrderID == id {
-			return r[x].CopyToPointer(), nil
-		}
+	if od == nil {
+		return nil, ErrOrderNotFound
 	}
-	return nil, ErrOrderNotFound
+	return od.CopyToPointer(), nil
 }
 
 // updateExisting checks if an order exists in the orderstore
@@ -990,28 +1110,25 @@ func (s *store) updateExisting(od *order.Detail) error {
 	}
 	s.m.Lock()
 	defer s.m.Unlock()
-	r, ok := s.Orders[strings.ToLower(od.Exchange)]
-	if !ok {
+	existing, exchangeExists := s.findOrderLocked(strings.ToLower(od.Exchange), od.OrderID)
+	if !exchangeExists {
 		return ErrExchangeNotFound
 	}
-	for x := range r {
-		if r[x].OrderID != od.OrderID {
-			continue
-		}
-		err := r[x].UpdateOrderFromDetail(od)
-		if err != nil {
-			return err
-		}
-		if !r[x].AssetType.IsFutures() {
-			return nil
-		}
-		err = s.futuresPositionController.TrackNewOrder(r[x])
-		if err != nil && !errors.Is(err, futures.ErrPositionClosed) {
-			return err
-		}
+	if existing == nil {
+		return ErrOrderNotFound
+	}
+	err := existing.UpdateOrderFromDetail(od)
+	if err != nil {
+		return err
+	}
+	if !existing.AssetType.IsFutures() {
 		return nil
 	}
-	return ErrOrderNotFound
+	err = s.futuresPositionController.TrackNewOrder(existing)
+	if err != nil && !errors.Is(err, futures.ErrPositionClosed) {
+		return err
+	}
+	return nil
 }
 
 // modifyExisting depends on mod.Exchange and given ID to uniquely identify an order and
@@ -1019,25 +1136,30 @@ func (s *store) updateExisting(od *order.Detail) error {
 func (s *store) modifyExisting(id string, mod *order.ModifyResponse) error {
 	s.m.Lock()
 	defer s.m.Unlock()
-	r, ok := s.Orders[strings.ToLower(mod.Exchange)]
-	if !ok {
+	lName := strings.ToLower(mod.Exchange)
+	existing, exchangeExists := s.findOrderLocked(lName, id)
+	if !exchangeExists {
 		return ErrExchangeNotFound
 	}
-	for x := range r {
-		if r[x].OrderID != id {
-			continue
+	if existing == nil {
+		return ErrOrderNotFound
+	}
+	oldID := existing.OrderID
+	existing.UpdateOrderFromModifyResponse(mod)
+	if existing.OrderID != oldID {
+		if idx := s.byExchangeID[lName]; idx != nil {
+			delete(idx, oldID)
+			idx[existing.OrderID] = existing
 		}
-		r[x].UpdateOrderFromModifyResponse(mod)
-		if !r[x].AssetType.IsFutures() {
-			return nil
-		}
-		err := s.futuresPositionController.TrackNewOrder(r[x])
-		if err != nil && !errors.Is(err, futures.ErrPositionClosed) {
-			return err
-		}
+	}
+	if !existing.AssetType.IsFutures() {
 		return nil
 	}
-	return ErrOrderNotFound
+	err := s.futuresPositionController.TrackNewOrder(existing)
+	if err != nil && !errors.Is(err, futures.ErrPositionClosed) {
+		return err
+	}
+	return nil
 }
 
 // upsert (1) checks if such an exchange exists in the exchangeManager, (2) checks if
@@ -1059,31 +1181,32 @@ func (s *store) upsert(od *order.Detail) (*OrderUpsertResponse, error) {
 			return nil, err
 		}
 	}
-	// TODO: Return pointer to slice because new orders we are accessing map
-	// twice for lookup.
-	exchangeOrders := s.Orders[lName]
-	for x := range exchangeOrders {
-		if exchangeOrders[x].OrderID != od.OrderID {
-			continue
-		}
-		err := exchangeOrders[x].UpdateOrderFromDetail(od)
+	if existing, _ := s.findOrderLocked(lName, od.OrderID); existing != nil {
+		err := existing.UpdateOrderFromDetail(od)
 		if err != nil {
 			return nil, err
 		}
 		return &OrderUpsertResponse{
-			OrderDetails: exchangeOrders[x].Copy(),
+			OrderDetails: existing.Copy(),
 			IsNewOrder:   false,
 		}, nil
 	}
 	// Untracked websocket orders will not have internalIDs yet
 	od.GenerateInternalOrderID()
 	s.Orders[lName] = append(s.Orders[lName], od)
+	s.indexOrderLocked(lName, od)
 	return &OrderUpsertResponse{OrderDetails: od.Copy(), IsNewOrder: true}, nil
 }
 
 // exists verifies if the orderstore contains the provided order
 func (s *store) exists(det *order.Detail) bool {
-	return s.getByDetail(det) != nil
+	if det == nil {
+		return false
+	}
+	s.m.RLock()
+	defer s.m.RUnlock()
+	od, _ := s.findOrderRLocked(strings.ToLower(det.Exchange), det.OrderID)
+	return od != nil
 }
 
 // getByDetail fetches an order from the store and returns it
@@ -1094,13 +1217,11 @@ func (s *store) getByDetail(det *order.Detail) *order.Detail {
 	}
 	s.m.RLock()
 	defer s.m.RUnlock()
-	exchangeOrders := s.Orders[strings.ToLower(det.Exchange)]
-	for _, o := range exchangeOrders {
-		if o.OrderID == det.OrderID {
-			return o.CopyToPointer()
-		}
+	od, _ := s.findOrderRLocked(strings.ToLower(det.Exchange), det.OrderID)
+	if od == nil {
+		return nil
 	}
-	return nil
+	return od.CopyToPointer()
 }
 
 // add adds an order to the orderStore for tracking the lifecycle
@@ -1117,16 +1238,14 @@ func (s *store) add(det *order.Detail) error {
 	s.m.Lock()
 	defer s.m.Unlock()
 
-	// Inline copy of getByDetail to avoid possible lock races
-	for _, o := range s.Orders[name] {
-		if o.OrderID == det.OrderID {
-			return ErrOrdersAlreadyExists
-		}
+	if existing, _ := s.findOrderLocked(name, det.OrderID); existing != nil {
+		return ErrOrdersAlreadyExists
 	}
 
 	// Untracked websocket orders will not have internalIDs yet
 	det.GenerateInternalOrderID()
 	s.Orders[name] = append(s.Orders[name], det)
+	s.indexOrderLocked(name, det)
 	if !det.AssetType.IsFutures() {
 		return nil
 	}

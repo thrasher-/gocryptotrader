@@ -48,6 +48,7 @@ type UpdateManager struct {
 
 type updateCache struct {
 	updates []pendingUpdate
+	depth   *orderbook.Depth
 	ch      chan int64
 	m       sync.Mutex
 	state   cacheState
@@ -140,13 +141,16 @@ func (m *UpdateManager) loadCache(p currency.Pair, a asset.Item) (*updateCache, 
 	if !a.IsValid() {
 		return nil, fmt.Errorf("%w: %q", asset.ErrInvalidAsset, a)
 	}
+	k := key.PairAsset{Base: p.Base.Item, Quote: p.Quote.Item, Asset: a}
 	m.lookupMu.RLock()
-	cache, ok := m.lookup[key.PairAsset{Base: p.Base.Item, Quote: p.Quote.Item, Asset: a}]
+	cache, ok := m.lookup[k]
 	m.lookupMu.RUnlock()
 	if !ok {
-		cache = &updateCache{ch: make(chan int64, 1), state: cacheStateInitialised}
 		m.lookupMu.Lock()
-		m.lookup[key.PairAsset{Base: p.Base.Item, Quote: p.Quote.Item, Asset: a}] = cache
+		if cache, ok = m.lookup[k]; !ok {
+			cache = &updateCache{ch: make(chan int64, 1), state: cacheStateInitialised}
+			m.lookup[k] = cache
+		}
 		m.lookupMu.Unlock()
 	}
 	return cache, nil
@@ -156,19 +160,29 @@ func (m *UpdateManager) loadCache(p currency.Pair, a asset.Item) (*updateCache, 
 // Invalidates the cache on error
 // assumes lock already active on cache
 func (m *UpdateManager) applyUpdate(ctx context.Context, cache *updateCache, firstUpdateID int64, update *orderbook.Update) error {
-	lastUpdateID, err := m.ob.LastUpdateID(update.Pair, update.Asset)
-	if err != nil {
-		log.Errorf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: %v", m.ob.exchangeName, update.Pair, update.Asset, err)
-		return m.invalidateCache(ctx, firstUpdateID, update, cache)
-	}
-	if lastUpdateID+1 != firstUpdateID {
-		if m.ob.verbose { // disconnection will pollute logs
-			log.Warnf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: desync detected", m.ob.exchangeName, update.Pair, update.Asset)
+	depth := cache.depth
+	if depth == nil {
+		m.ob.m.RLock()
+		depth = m.ob.ob[key.PairAsset{Base: update.Pair.Base.Item, Quote: update.Pair.Quote.Item, Asset: update.Asset}]
+		m.ob.m.RUnlock()
+		if depth == nil {
+			err := fmt.Errorf("%s %w: %s.%s", m.ob.exchangeName, orderbook.ErrDepthNotFound, update.Asset, update.Pair)
+			log.Errorf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: %v", m.ob.exchangeName, update.Pair, update.Asset, err)
+			return m.invalidateCache(ctx, firstUpdateID, update, cache)
 		}
-		return m.invalidateCache(ctx, firstUpdateID, update, cache)
+		cache.depth = depth
 	}
-	if err := m.ob.Update(ctx, update); err != nil {
-		log.Errorf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: %v", m.ob.exchangeName, update.Pair, update.Asset, err)
+	seqUpdate := *update
+	seqUpdate.CheckLastUpdateID = true
+	seqUpdate.ExpectedLastUpdateID = firstUpdateID - 1
+	if err := m.ob.updateDepth(ctx, depth, &seqUpdate); err != nil {
+		if errors.Is(err, orderbook.ErrUpdateIDMismatch) {
+			if m.ob.verbose { // disconnection will pollute logs
+				log.Warnf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: desync detected", m.ob.exchangeName, update.Pair, update.Asset)
+			}
+		} else {
+			log.Errorf(log.ExchangeSys, "%s websocket orderbook manager: failed to sync orderbook for %v %v: %v", m.ob.exchangeName, update.Pair, update.Asset, err)
+		}
 		return m.invalidateCache(ctx, firstUpdateID, update, cache)
 	}
 	return nil
@@ -190,6 +204,7 @@ func (m *UpdateManager) initialiseOrderbookCache(ctx context.Context, firstUpdat
 // invalidateCache invalidates the existing orderbook, clears the update queue and reinitialises the orderbook cache
 // assumes lock already active on cache
 func (m *UpdateManager) invalidateCache(ctx context.Context, firstUpdateID int64, update *orderbook.Update, cache *updateCache) error {
+	cache.depth = nil
 	err := m.ob.InvalidateOrderbook(update.Pair, update.Asset)
 	m.initialiseOrderbookCache(ctx, firstUpdateID, update, cache)
 	return err
@@ -300,6 +315,7 @@ func (m *UpdateManager) applyPendingUpdates(cache *updateCache) error {
 	if !updated {
 		return errPendingUpdatesNotApplied
 	}
+	cache.depth = depth
 	cache.state = cacheStateSynced
 	return nil
 }
@@ -340,5 +356,6 @@ func (c *updateCache) clearNoLock() {
 }
 
 func (c *updateCache) resetStateNoLock() {
+	c.depth = nil
 	c.state = cacheStateInitialised
 }

@@ -151,18 +151,14 @@ func (m *manager) Deploy(ctx context.Context, j []byte, version uint16) ([]byte,
 				return j, fmt.Errorf("%w %s %v: %w", errApplyingVersion, action, patchVersion, err)
 			}
 		}
+	}
 
-		current = patchVersion
-		if target < current {
-			current = patchVersion - 1
-		}
-
-		if j, err = jsonparser.Set(j, []byte(strconv.FormatUint(uint64(current), 10)), "version"); err != nil {
-			return j, fmt.Errorf("%w `version` during %s %v: %w", common.ErrSettingField, action, patchVersion, err)
-		}
+	if j, err = jsonparser.Set(j, []byte(strconv.FormatUint(uint64(current), 10)), "version"); err != nil {
+		return j, fmt.Errorf("%w `version` to %d: %w", common.ErrSettingField, current, err)
 	}
 
 	var out bytes.Buffer
+	out.Grow(len(j) + len(j)/8)
 	if err = json.Indent(&out, j, "", " "); err != nil {
 		return j, fmt.Errorf("error formatting json: %w", err)
 	}
@@ -173,32 +169,6 @@ func (m *manager) Deploy(ctx context.Context, j []byte, version uint16) ([]byte,
 }
 
 func exchangeDeploy(ctx context.Context, patch ExchangeVersion, method func(ExchangeVersion, context.Context, []byte) ([]byte, error), j []byte) ([]byte, error) {
-	var errs error
-	wanted := patch.Exchanges()
-	var i int
-	eFunc := func(exchOrig []byte, _ jsonparser.ValueType, _ int, _ error) {
-		defer func() { i++ }()
-		name, err := jsonparser.GetString(exchOrig, "name")
-		if err != nil {
-			errs = common.AppendError(errs, fmt.Errorf("%w [%d]: %w `name`: %w", errModifyingExchange, i, common.ErrGettingField, err))
-			return
-		}
-		for _, want := range wanted {
-			if want != "*" && !strings.EqualFold(want, name) {
-				continue
-			}
-			exchNew, err := method(patch, ctx, exchOrig)
-			if err != nil {
-				errs = common.AppendError(errs, fmt.Errorf("%w for %q: %w", errModifyingExchange, name, err))
-				continue
-			}
-			if !bytes.Equal(exchNew, exchOrig) {
-				if j, err = jsonparser.Set(j, exchNew, "exchanges", "["+strconv.Itoa(i)+"]"); err != nil {
-					errs = common.AppendError(errs, fmt.Errorf("%w %q/exchanges[%d]: %w: %w", errModifyingExchange, name, i, common.ErrSettingField, err))
-				}
-			}
-		}
-	}
 	v, dataType, _, err := jsonparser.Get(j, "exchanges")
 	switch {
 	case errors.Is(err, jsonparser.KeyPathNotFoundError), dataType != jsonparser.Array:
@@ -206,8 +176,57 @@ func exchangeDeploy(ctx context.Context, patch ExchangeVersion, method func(Exch
 	case err != nil:
 		return j, fmt.Errorf("%w: %w `exchanges`: %w", errModifyingExchange, common.ErrGettingField, err)
 	}
-	if _, err := jsonparser.ArrayEach(bytes.Clone(v), eFunc); err != nil {
+
+	var errs error
+	wanted := patch.Exchanges()
+	var elements [][]byte
+	var changed bool
+	var i int
+	eFunc := func(exchOrig []byte, _ jsonparser.ValueType, _ int, _ error) {
+		defer func() { i++ }()
+		name, err := jsonparser.GetString(exchOrig, "name")
+		if err != nil {
+			errs = common.AppendError(errs, fmt.Errorf("%w [%d]: %w `name`: %w", errModifyingExchange, i, common.ErrGettingField, err))
+			elements = append(elements, exchOrig)
+			return
+		}
+		cur := exchOrig
+		for _, want := range wanted {
+			if want != "*" && !strings.EqualFold(want, name) {
+				continue
+			}
+			exchNew, err := method(patch, ctx, bytes.Clone(cur))
+			if err != nil {
+				errs = common.AppendError(errs, fmt.Errorf("%w for %q: %w", errModifyingExchange, name, err))
+				continue
+			}
+			if !bytes.Equal(exchNew, cur) {
+				cur = exchNew
+				changed = true
+			}
+		}
+		elements = append(elements, cur)
+	}
+	if _, err := jsonparser.ArrayEach(v, eFunc); err != nil {
 		return j, err
+	}
+	if changed {
+		totalLen := 2 + max(len(elements)-1, 0)
+		for _, elem := range elements {
+			totalLen += len(elem)
+		}
+		arr := make([]byte, 0, totalLen)
+		arr = append(arr, '[')
+		for idx, elem := range elements {
+			if idx > 0 {
+				arr = append(arr, ',')
+			}
+			arr = append(arr, elem...)
+		}
+		arr = append(arr, ']')
+		if j, err = jsonparser.Set(j, arr, "exchanges"); err != nil {
+			errs = common.AppendError(errs, fmt.Errorf("%w exchanges: %w: %w", errModifyingExchange, common.ErrSettingField, err))
+		}
 	}
 	return j, errs
 }
