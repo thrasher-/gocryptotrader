@@ -725,10 +725,9 @@ func (e *Exchange) wsFuturesProcessFills(ctx context.Context, conn websocket.Con
 // wsFuturesProcessBalances stores the wallet balances a balances message holds, and relays those it stores with the
 // message. A snapshot holds every balance of each wallet it carries, so the cash and multi-collateral wallets it
 // carries are stored whole, and a currency they no longer list is removed, while an update holds only the balances that
-// changed. The multi-collateral wallet is stored emptied while spot is enabled, unless the feed has reported it as a
-// separate wallet, as storeUnifiedFlexWallet sets out. Kraken names a single-collateral margin account differently over
-// REST, so one is stored only under the name of the REST account with its pair and currency, as UpdateAccountBalances
-// stores it; the others are left to REST
+// changed. storeUnifiedFlexWallet sets out when the multi-collateral wallet is stored emptied instead. Kraken names a
+// single-collateral margin account differently over REST, so one is stored only under the name of the REST account with
+// its pair and currency, as UpdateAccountBalances stores it; the others are left to REST
 func (e *Exchange) wsFuturesProcessBalances(ctx context.Context, feed string, respRaw []byte) error {
 	arrived := e.balancesSequence.Add(1)
 	var b WebsocketFuturesBalances

@@ -3573,6 +3573,7 @@ func TestStoreUnifiedFlexWallet(t *testing.T) {
 	t.Parallel()
 	other := accounts.Credentials{Key: "other-key", Secret: testSecret}
 	storedBalances := accounts.CurrencyBalances{currency.USD: {Currency: currency.USD, Total: 5, Free: 5}}
+	noCurrency := accounts.CurrencyBalances{currency.EMPTYCODE: {Total: 5, Free: 5}}
 	for _, tc := range []struct {
 		name string
 		// these and others are what the balances feed last reported of the wallet of the credentials passed and of the
@@ -3582,6 +3583,9 @@ func TestStoreUnifiedFlexWallet(t *testing.T) {
 		contextCreds bool
 		spotOff      bool
 		expEmptied   bool
+		// spot and othersSpot are the spot balances stored for the credentials passed and for the other credentials
+		spot, othersSpot accounts.CurrencyBalances
+		expErr           error
 	}{
 		{name: "not reported", expEmptied: true},
 		{name: "reported unified", these: new(true), expEmptied: true},
@@ -3593,14 +3597,25 @@ func TestStoreUnifiedFlexWallet(t *testing.T) {
 		{name: "not reported, spot disabled", spotOff: true},
 		{name: "reported unified, spot disabled", these: new(true), spotOff: true},
 		{name: "reported separate, spot disabled", these: new(false), spotOff: true},
+		{name: "not reported, spot disabled with balances stored", spotOff: true, spot: storedBalances, expEmptied: true},
+		{name: "reported unified, spot disabled with balances stored", these: new(true), spotOff: true, spot: storedBalances, expEmptied: true},
+		{name: "reported separate, spot disabled with balances stored", these: new(false), spotOff: true, spot: storedBalances},
+		{name: "context credentials' not reported, spot disabled with balances stored", contextCreds: true, spotOff: true, spot: storedBalances, expEmptied: true},
+		{name: "not reported, spot disabled with a balance of zero stored", spotOff: true, spot: accounts.CurrencyBalances{currency.USD: {}}, expEmptied: true},
+		{name: "not reported, spot disabled with an empty wallet stored", spotOff: true, spot: accounts.CurrencyBalances{}},
+		{name: "not reported, spot disabled with the other credentials' balances stored", spotOff: true, othersSpot: storedBalances},
+		{name: "context credentials' not reported, spot disabled with the exchange's balances stored", contextCreds: true, spotOff: true, othersSpot: storedBalances},
+		{name: "not reported, spot disabled with a balance of no currency stored", spotOff: true, spot: noCurrency, expErr: currency.ErrCurrencyCodeEmpty},
+		{name: "reported separate, spot disabled with a balance of no currency stored", these: new(false), spotOff: true, spot: noCurrency},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ex := newTestExchange(t)
 			useTestCredentials(ex)
-			ctx, creds, otherCreds := t.Context(), ex.GetDefaultCredentials(), &other
+			ctx, othersCtx := t.Context(), accounts.DeployCredentialsToContext(t.Context(), &other)
+			creds, otherCreds := ex.GetDefaultCredentials(), &other
 			if tc.contextCreds {
-				ctx = accounts.DeployCredentialsToContext(ctx, &other)
+				ctx, othersCtx = othersCtx, ctx
 				// The exchange keys context credentials as GetCredentials returns them, and live tests run the auth
 				// check, which decodes Kraken's secret
 				fromContext, err := ex.GetCredentials(ctx)
@@ -3613,6 +3628,12 @@ func TestStoreUnifiedFlexWallet(t *testing.T) {
 				return futuresWalletBalances(subAccts)["flex"]
 			}
 			require.NoError(t, ex.Accounts.Save(ctx, accounts.SubAccounts{{ID: "flex", AssetType: asset.Futures, Balances: maps.Clone(storedBalances)}}, true), "Save must not error")
+			if tc.spot != nil {
+				require.NoError(t, ex.Accounts.Save(ctx, accounts.SubAccounts{{AssetType: asset.Spot, Balances: maps.Clone(tc.spot)}}, true), "Save must not error")
+			}
+			if tc.othersSpot != nil {
+				require.NoError(t, ex.Accounts.Save(othersCtx, accounts.SubAccounts{{AssetType: asset.Spot, Balances: maps.Clone(tc.othersSpot)}}, true), "Save must not error")
+			}
 			require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, !tc.spotOff), "SetAssetEnabled must not error")
 			ex.futuresBalancesMu.Lock()
 			for c, reported := range map[*accounts.Credentials]*bool{creds: tc.these, otherCreds: tc.others} {
@@ -3632,7 +3653,7 @@ func TestStoreUnifiedFlexWallet(t *testing.T) {
 			record := *ex.futuresWalletStored(creds, "flex")
 			others := []futuresWalletStores{*ex.futuresWalletStored(creds, "cash"), *ex.futuresWalletStored(otherCreds, "flex")}
 			ex.futuresBalancesMu.Unlock()
-			require.NoErrorf(t, err, "storeUnifiedFlexWallet must not error for a wallet %s", tc.name)
+			require.ErrorIsf(t, err, tc.expErr, "storeUnifiedFlexWallet must return the expected error for a wallet %s", tc.name)
 			assert.Equalf(t, []futuresWalletStores{{whole: 9, currencies: map[currency.Code]uint64{}}, {whole: 10, currencies: map[currency.Code]uint64{}}}, others,
 				"storeUnifiedFlexWallet should keep the records of the credentials' other wallets and of the other credentials' wallets for a wallet %s", tc.name)
 			if !tc.expEmptied {

@@ -99,7 +99,8 @@ type Exchange struct {
 	// futuresWalletsStored holds, by credentials and wallet name, the numbers of the reads and messages the stored futures
 	// balances came from, so neither a REST read nor a balances message is stored over balances stored after it was
 	// requested or arrived. futuresBalancesMu guards it and is held over each store of futures balances, so a check and
-	// its store are atomic. It is never held together with futuresMarginCurrenciesMu
+	// its store are atomic. It is never held together with futuresMarginCurrenciesMu, and is locked after
+	// spotBalancesRequestedMu where both are held
 	futuresWalletsStored map[accounts.Credentials]map[string]*futuresWalletStores
 	futuresBalancesMu    sync.Mutex
 	// futuresUnifiedWallets holds, by credentials, whether the balances feed last reported the multi-collateral wallet as

@@ -1602,9 +1602,9 @@ func spotExecutionFinishedAfterFills(x *WebsocketExecution) bool {
 	}
 }
 
-// readFinishedSpotOrders reads finished spot orders over REST and relays each with the totals Kraken reports for it,
-// asking for an order again while REST still reports it open or leaves it out, as REST can lag the websocket, or when
-// its read or relay fails, unless the API key may not read it
+// readFinishedSpotOrders reads finished spot orders over REST and relays each with the totals Kraken reports for it and
+// its trades by their IDs alone, asking for an order again while REST still reports it open or leaves it out, as REST can
+// lag the websocket, or when its read or relay fails, unless the API key may not read it
 func (e *Exchange) readFinishedSpotOrders(ctx context.Context, orderIDs []string) []string {
 	var unsettled []string
 	pairOf := e.spotOrderPairs(ctx, nil)
@@ -1633,6 +1633,11 @@ func (e *Exchange) readFinishedSpotOrders(ctx context.Context, orderIDs []string
 				}
 				continue
 			}
+			// The store adds the trades that no report gave, as a snapshot lists only the account's latest 50 fills, and
+			// keeps what it holds of the others
+			for _, tradeID := range info.TradeIDs {
+				d.Trades = append(d.Trades, order.TradeHistory{TID: tradeID, Exchange: e.Name})
+			}
 			if err := e.Websocket.DataHandler.Send(ctx, d); err != nil {
 				log.Errorf(log.WebsocketMgr, "%s relaying finished spot order %s: %v", e.Name, id, err)
 				unsettled = append(unsettled, id)
@@ -1647,7 +1652,9 @@ func (e *Exchange) readFinishedSpotOrders(ctx context.Context, orderIDs []string
 // Kraken calls invalid is not sent again unless it is the configured one, as repeating one can block the IP address.
 // When the second read fails too, or finds none, the error wraps neither failure, as either key may yet read them
 func (e *Exchange) queryFinishedSpotOrders(ctx context.Context, orderIDs []string) (map[string]OrderInfoResponse, error) {
-	req := &QueryOrdersRequest{OrderIDs: orderIDs}
+	// The store matches these trades with the executions channel's by ID, so ask for a taker's separate fills, as Kraken
+	// joins them by default
+	req := &QueryOrdersRequest{OrderIDs: orderIDs, IncludeTrades: true, WithoutTakerConsolidation: true}
 	used, err := e.GetCredentials(ctx)
 	if err != nil || sameAPIKey(used, e.GetDefaultCredentials()) {
 		return e.QueryOrdersInfo(ctx, req)

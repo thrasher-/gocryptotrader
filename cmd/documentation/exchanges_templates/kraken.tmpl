@@ -160,18 +160,20 @@ the private connection is unavailable or streams another account, as it may not 
 subscribed, each new private connection lists the latest 50 fills again, and an order it lists by its fills alone is
 read too, unless such a read found it finished, or was refused, within the last minute, as it may have filled further,
 or finished, while the connection was down. Those cancelled over REST are read, and any of these reads retried, only
-while the websocket is connected, or still connecting.
+while the websocket is connected, or still connecting. The reads also give the IDs of the trades that Kraken lists for a
+finished order, so those that no execution report gave are stored too, by their IDs alone.
 
 + The futures balances feed names single-collateral margin accounts differently from REST, so one is stored only
 under the REST account it matches, such as `fi_xbtusd` for `F-XBT:USD`, once `UpdateAccountBalances` has stored that
 account; other margin accounts follow REST. The multi-collateral wallet can be the account's unified wallet, whose
 funds the spot balances list, and only the feed says whether it is: a balances snapshot carrying the wallet reports
 it unified when `unified_balances` is true, and separate otherwise, while Kraken's futures REST reply does not say.
-While spot is enabled, the `flex` wallet is stored empty until the feed reports it separate, as spot reads keep a
-unified wallet's funds current, so they are counted once, under spot; with spot disabled they stay under futures. The
-feed is the futures `myWallet` subscription, a default subscribed when authenticated websocket support is enabled and
-credentials are set; without it, as with REST alone, a separate multi-collateral wallet's funds are not counted while
-spot is enabled. Spot balances stored before spot was disabled stay stored, as any disabled asset's do.
+While spot is enabled, or has balances stored, the `flex` wallet is stored empty until the feed reports it separate, so
+that a unified wallet's funds are counted under spot alone; otherwise they stay under futures. The feed is the futures
+`myWallet` subscription, a default subscribed when authenticated websocket support is enabled and credentials are set;
+without it, as with REST alone, a separate multi-collateral wallet's funds are not counted while spot is enabled or has
+balances stored. Disabling spot keeps the balances stored for it, as for any asset; while there are any, a unified
+wallet's funds stay as the last spot read left them.
 
 + A level 3 order book lists each order rather than the total at each price. It is subscribed to with the `allOrders`
 channel at a depth of 10, 100 or 1000 price levels, for up to 200 pairs, the symbols Kraken allows on a connection:

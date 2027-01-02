@@ -718,7 +718,9 @@ func stampUnstoredBalances(subAccts accounts.SubAccounts, requestedAt time.Time)
 
 // saveSpotBalances stores the spot balances a read numbered requested in balancesSequence returned, unless a read
 // requested after it has been stored: the balances channel's refreshes and the portfolio's polls read the balances
-// concurrently, and a read that started first can finish last, which would store older balances over newer ones
+// concurrently, and a read that started first can finish last, which would store older balances over newer ones. A
+// multi-collateral wallet stored before them then goes through storeUnifiedFlexWallet, as spot now lists a unified
+// wallet's funds, and the portfolio's polls, which would empty it too, leave futures out while it is disabled
 func (e *Exchange) saveSpotBalances(ctx context.Context, requested uint64, subAccts accounts.SubAccounts) error {
 	creds, err := e.GetCredentials(ctx)
 	if err != nil {
@@ -736,7 +738,13 @@ func (e *Exchange) saveSpotBalances(ctx context.Context, requested uint64, subAc
 		e.spotBalancesRequested = make(map[accounts.Credentials]uint64)
 	}
 	e.spotBalancesRequested[*creds] = requested
-	return nil
+	e.futuresBalancesMu.Lock()
+	defer e.futuresBalancesMu.Unlock()
+	if e.futuresWalletsStored[*creds]["flex"] == nil {
+		return nil
+	}
+	_, err = e.storeUnifiedFlexWallet(ctx, creds)
+	return err
 }
 
 // saveFuturesBalances stores the futures wallets a read numbered requested in balancesSequence returned, except for
@@ -809,17 +817,23 @@ func (e *Exchange) futuresWalletToStore(creds *accounts.Credentials, n uint64, w
 	return s, nil
 }
 
-// storeUnifiedFlexWallet stores the multi-collateral wallet emptied, returning it, while spot is enabled and the
-// balances feed has not reported it as a separate wallet for the credentials, so that spot reads keep a unified
-// wallet's funds current; it returns nil otherwise, leaving the funds under futures. Kraken's futures accounts reply
-// does not say whether the wallet is unified, so a wallet the feed has not reported is taken as unified, as leaving a
-// separate wallet's funds uncounted until the feed reports it is safer than counting a unified wallet's twice. Balances
-// stored for spot before it was disabled stay stored, as any disabled asset's do. The emptied wallet replaces whatever
-// balances were stored, however recently, and forgets the reads and messages they came from, so they hold back none
-// of the balances a separate wallet reports once the feed reports it separate. futuresBalancesMu must be held
+// storeUnifiedFlexWallet stores the multi-collateral wallet emptied, returning it, while spot is enabled or has
+// balances stored for the credentials, unless the balances feed has reported it as a separate wallet for them, so that
+// a unified wallet's funds count under spot alone; it returns nil otherwise, leaving the funds under futures. Kraken's
+// futures accounts reply does not say whether the wallet is unified, so a wallet the feed has not reported is taken as
+// unified, as leaving a separate wallet's funds uncounted until the feed reports it is safer than counting a unified
+// wallet's twice. Balances stored for spot before it was disabled stay stored, as any disabled asset's do, so a unified
+// wallet's funds then stay as the last spot read left them. The emptied wallet replaces whatever balances were stored,
+// however recently, and forgets the reads and messages they came from, so they hold back none of the balances a
+// separate wallet reports once the feed reports it separate. futuresBalancesMu must be held
 func (e *Exchange) storeUnifiedFlexWallet(ctx context.Context, creds *accounts.Credentials) (*accounts.SubAccount, error) {
-	if unified, reported := e.futuresUnifiedWallets[*creds]; (reported && !unified) || !slices.Contains(e.GetAssetTypes(true), asset.Spot) {
+	if unified, reported := e.futuresUnifiedWallets[*creds]; reported && !unified {
 		return nil, nil
+	}
+	if !slices.Contains(e.GetAssetTypes(true), asset.Spot) {
+		if _, err := e.Accounts.CurrencyBalances(creds, asset.Spot); err != nil {
+			return nil, common.ExcludeError(err, accounts.ErrNoBalances)
+		}
 	}
 	flex := accounts.NewSubAccount(asset.Futures, "flex")
 	if err := e.Accounts.Save(ctx, accounts.SubAccounts{flex}, true); err != nil {

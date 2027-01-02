@@ -2737,8 +2737,11 @@ func TestWebsocketFuturesProcessBalances(t *testing.T) {
 		// Spot reads keep the unified wallet's funds current only while spot is enabled
 		require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, false), "SetAssetEnabled must not error")
 		send(ex, `{"feed":"balances_snapshot","account":"DemoUser","holding":{},"flex_futures":{"currencies":{"USD":{"quantity":125,"available":125}},"unified_balances":true},"timestamp":1640995200003,"seq":4}`)
+		assert.Equal(t, 100.0, totalUSD(ex), "the unified wallet's funds should be counted once while the spot balances stored before spot was disabled list them")
+		require.NoError(t, ex.Accounts.Save(t.Context(), accounts.SubAccounts{accounts.NewSubAccount(asset.Spot, "")}, true), "Save must not error")
+		send(ex, `{"feed":"balances_snapshot","account":"DemoUser","holding":{},"flex_futures":{"currencies":{"USD":{"quantity":125,"available":125}},"unified_balances":true},"timestamp":1640995200004,"seq":5}`)
 		assert.Equal(t, accounts.CurrencyBalances{currency.USD: {Currency: currency.USD, Total: 125, Free: 125}}, storedFuturesWallets(t, ex)["flex"],
-			"the unified wallet should be stored under futures while spot is disabled")
+			"the unified wallet should be stored under futures while spot is disabled with no spot balances stored")
 
 		// Kraken documents unified_balances as false for a separate wallet, and its snapshot examples leave it out
 		ex = newUnifiedTestExchange(t)

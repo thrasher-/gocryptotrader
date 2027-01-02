@@ -6009,6 +6009,42 @@ func TestWebsocketProcessExecutions(t *testing.T) {
 		})
 	}
 
+	// The snapshots leave out the first of the order's three fills, as they do once 50 newer ones follow it
+	for name, messages := range map[string][]*wsChannelMessage{
+		"a fill no snapshot lists, of an order filled while the connection was down": {
+			{Type: wsTypeSnapshot, Data: json.RawMessage("[" + filledOrder + "," + firstFill("filled") + "]")},
+		},
+		"a fill no snapshot lists, of an order filled once the connection is back": {
+			{Type: wsTypeSnapshot, Data: json.RawMessage("[" + firstFill("filled") + "," + strings.Replace(openOrder(12), `"cum_qty":4`, `"cum_qty":6`, 1) + "]")},
+			{Type: "update", Data: json.RawMessage("[" + strings.Replace(lastFill, `"cum_qty":10`, `"cum_qty":12`, 1) + "]")},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := &finishedSpotOrdersServer{replies: []string{finishedOrdersReply([2]string{finishedSpotOrderID, `{"status":"closed","opentm":1695378785.7,"closetm":1695378786.7,"vol":"12","vol_exec":"12","cost":"319198.8","fee":"0.8299","price":"26599.9","trades":["TIYVKW-VYKIN-PXLGKD","TGBB7L-HT5LX-J3BZ4A","TFEYXB-5OO6U-H7NFC5"],"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"26599.9"}}`})}}
+			ex := newHTTPTestExchange(t, server.handle(t))
+			seedTestAssetNames(ex)
+			ex.spotOrders.interval = time.Millisecond
+			useConnectedRefreshers(ex)
+			for _, msg := range messages {
+				require.NoError(t, ex.wsProcessExecutions(t.Context(), msg), "wsProcessExecutions must not error")
+			}
+			assert.Equal(t, [][]string{{finishedSpotOrderID}}, server.allReads(t, ex), "the order should be read once")
+			stored := new(order.Detail)
+			for _, payload := range relayed(ex) {
+				d, ok := payload.(*order.Detail)
+				require.Truef(t, ok, "wsProcessExecutions must relay order updates alone, not %T", payload)
+				require.NoError(t, stored.UpdateOrderFromDetail(d), "UpdateOrderFromDetail must not error")
+			}
+			amounts := make(map[string][]float64, len(stored.Trades))
+			for i := range stored.Trades {
+				amounts[stored.Trades[i].TID] = append(amounts[stored.Trades[i].TID], stored.Trades[i].Amount)
+			}
+			assert.Equal(t, map[string][]float64{"TIYVKW-VYKIN-PXLGKD": {0}, "TGBB7L-HT5LX-J3BZ4A": {4}, "TFEYXB-5OO6U-H7NFC5": {6}}, amounts,
+				"the order should be stored with each trade once, the one no snapshot lists by its ID alone")
+		})
+	}
+
 	t.Run("finished orders read once every report is relayed", func(t *testing.T) {
 		t.Parallel()
 		server := &finishedSpotOrdersServer{replies: []string{permissionDeniedReply}}

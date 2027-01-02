@@ -1059,6 +1059,105 @@ func TestSaveSpotBalances(t *testing.T) {
 	require.NoError(t, err, "GetBalance must not error")
 	assert.Equal(t, 65.0, b.Total, "saveSpotBalances should store a read numbered as the stored one")
 
+	t.Run("an account without a multi-collateral wallet", func(t *testing.T) {
+		t.Parallel()
+		ex := newTestExchange(t)
+		useTestCredentials(ex)
+		cash := accounts.CurrencyBalances{currency.USD: {Currency: currency.USD, Total: 5, Free: 5}}
+		require.NoError(t, ex.saveFuturesBalances(t.Context(), 1, accounts.SubAccounts{{ID: "cash", AssetType: asset.Futures, Balances: maps.Clone(cash)}}), "saveFuturesBalances must not error")
+		require.NoError(t, ex.saveSpotBalances(t.Context(), 2, balances(100)), "saveSpotBalances must not error")
+		assert.Equal(t, map[string]accounts.CurrencyBalances{"cash": cash}, storedFuturesWallets(t, ex), "saveSpotBalances should store no multi-collateral wallet for an account without one")
+	})
+
+	for _, tc := range []struct {
+		name string
+		// unified is what the balances feed last reported of the multi-collateral wallet, and nil when it has reported
+		// nothing
+		unified  *bool
+		expTotal float64
+	}{
+		{name: "not reported", expTotal: 100},
+		{name: "reported unified", unified: new(true), expTotal: 100},
+		{name: "reported separate", unified: new(false), expTotal: 225},
+	} {
+		t.Run("a multi-collateral wallet stored while spot was disabled, "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ex := newTestExchange(t)
+			useTestCredentials(ex)
+			// The exchange's own wallet is a separate one, and the reads are another account's
+			reportSeparateFlexWallet(ex)
+			ctx := accounts.DeployCredentialsToContext(t.Context(), &accounts.Credentials{Key: "other-key", Secret: testSecret})
+			require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, false), "SetAssetEnabled must not error")
+			flex := accounts.SubAccounts{{ID: "flex", AssetType: asset.Futures, Balances: accounts.CurrencyBalances{currency.USD: {Currency: currency.USD, Total: 125, Free: 125}}}}
+			// A snapshot that lists the wallet reports whether it is unified, while an update may not say
+			_, err := ex.saveFuturesFeedBalances(ctx, 2, tc.unified != nil, tc.unified, flex)
+			require.NoError(t, err, "saveFuturesFeedBalances must not error")
+			// The spot read was requested before the wallet was stored and finishes after futures is disabled
+			require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, true), "SetAssetEnabled must not error")
+			require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Futures, false), "SetAssetEnabled must not error")
+			require.NoError(t, ex.saveSpotBalances(ctx, 1, balances(100)), "saveSpotBalances must not error")
+			require.NoError(t, ex.saveSpotBalances(ctx, 0, balances(50)), "saveSpotBalances must not error for an older read")
+			stored, err := ex.Accounts.CurrencyBalances(nil, asset.All)
+			require.NoError(t, err, "CurrencyBalances must not error")
+			assert.Equalf(t, tc.expTotal, stored[currency.USD].Total, "saveSpotBalances should leave a wallet %s counted once", tc.name)
+		})
+	}
+
+	t.Run("a multi-collateral wallet updated between reads", func(t *testing.T) {
+		t.Parallel()
+		ex := newTestExchange(t)
+		useTestCredentials(ex)
+		wallet := func(a asset.Item, id string, total float64) accounts.SubAccounts {
+			return accounts.SubAccounts{{ID: id, AssetType: a, Balances: accounts.CurrencyBalances{currency.XBT: {Total: total, Free: total}}}}
+		}
+		feedUpdate := func(n uint64) error {
+			_, err := ex.saveFuturesFeedBalances(t.Context(), n, false, nil, wallet(asset.Futures, "flex", 3))
+			return err
+		}
+		for i, step := range []struct {
+			name     string
+			spotOn   bool
+			save     func(n uint64) error
+			expTotal float64
+		}{
+			{"a feed update while spot is disabled", false, feedUpdate, 3},
+			{"a spot read it cannot save", true, func(n uint64) error {
+				assert.ErrorIs(t, ex.saveSpotBalances(t.Context(), n, unsupported), asset.ErrNotSupported, "saveSpotBalances should return the error saving the read")
+				return nil
+			}, 3},
+			{"a spot read without balances", true, func(n uint64) error {
+				return ex.saveSpotBalances(t.Context(), n, accounts.SubAccounts{accounts.NewSubAccount(asset.Spot, "")})
+			}, 0},
+			{"a feed update once spot is disabled again", false, feedUpdate, 3},
+			{"a spot read that ends while spot is disabled", false, func(n uint64) error { return ex.saveSpotBalances(t.Context(), n, wallet(asset.Spot, "", 4)) }, 4},
+			{"a futures read after it", false, func(n uint64) error { return ex.saveFuturesBalances(t.Context(), n, wallet(asset.Futures, "flex", 5)) }, 4},
+		} {
+			require.NoErrorf(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, step.spotOn), "SetAssetEnabled must not error before %s", step.name)
+			require.NoErrorf(t, step.save(uint64(i)+1), "saving %s must not error", step.name)
+			stored, err := ex.Accounts.CurrencyBalances(nil, asset.All)
+			if step.expTotal == 0 {
+				assert.ErrorIsf(t, err, accounts.ErrNoBalances, "%s should leave no balances stored", step.name)
+				continue
+			}
+			require.NoErrorf(t, err, "CurrencyBalances must not error after %s", step.name)
+			assert.Equalf(t, step.expTotal, stored[currency.XBT].Total, "%s should leave the wallet's funds counted once", step.name)
+		}
+	})
+
+	t.Run("balances the store cannot add up", func(t *testing.T) {
+		t.Parallel()
+		ex := newTestExchange(t)
+		useTestCredentials(ex)
+		require.NoError(t, ex.CurrencyPairs.SetAssetEnabled(asset.Spot, false), "SetAssetEnabled must not error")
+		require.NoError(t, ex.saveFuturesBalances(t.Context(), 1, accounts.SubAccounts{accounts.NewSubAccount(asset.Futures, "flex")}), "saveFuturesBalances must not error")
+		unnamed := accounts.SubAccounts{{AssetType: asset.Spot, Balances: accounts.CurrencyBalances{currency.EMPTYCODE: {Total: 1, Free: 1}}}}
+		assert.ErrorIs(t, ex.saveSpotBalances(t.Context(), 3, unnamed), currency.ErrCurrencyCodeEmpty, "saveSpotBalances should return the error of storeUnifiedFlexWallet")
+		require.NoError(t, ex.saveSpotBalances(t.Context(), 2, balances(50)), "saveSpotBalances must not error for an older read")
+		stored, err := ex.Accounts.SubAccounts(ex.GetDefaultCredentials(), asset.Spot)
+		require.NoError(t, err, "SubAccounts must not error")
+		assert.Equal(t, unnamed, stored, "saveSpotBalances should keep the read it stored before the error, and no older one")
+	})
+
 	t.Run("an older read after another account's", func(t *testing.T) {
 		t.Parallel()
 		ex := newTestExchange(t)
@@ -1797,6 +1896,32 @@ func TestReadFinishedSpotOrders(t *testing.T) {
 		assert.Empty(t, ex.readFinishedSpotOrders(ctx, []string{finishedSpotOrderID}), "readFinishedSpotOrders should settle an order the configured key reads")
 		assert.Len(t, relayed(ex), 1, "readFinishedSpotOrders should relay an order the configured key reads")
 	})
+	t.Run("every trade of a market order sized in the quote currency and of an expired order", func(t *testing.T) {
+		t.Parallel()
+		ids := []string{finishedSpotOrderID, "OAIYAU-LGI3M-PFM5VW"}
+		trades := [][]string{make([]string, 60), {"TGBB7L-HT5LX-J3BZ4A", "TFEYXB-5OO6U-H7NFC5"}}
+		for i := range trades[0] {
+			trades[0][i] = fmt.Sprintf("T%05d-AAAAA-AAAAAA", i)
+		}
+		ex := newTradingRequestServer(t, "/0/private/QueryOrders", `{"txid":"`+strings.Join(ids, ",")+`","trades":true,"consolidate_taker":false}`, finishedOrdersReply(
+			[2]string{ids[0], `{"status":"closed","opentm":1695378785.7,"closetm":1695378785.8,"vol":"1560","vol_exec":"0.06","cost":"1560","fee":"1.56","price":"26000","oflags":"fciq,viqc","descr":{"pair":"XBTUSD","type":"buy","ordertype":"market","price":"0"},"trades":["` + strings.Join(trades[0], `","`) + `"]}`},
+			[2]string{ids[1], `{"status":"expired","opentm":1695378800,"expiretm":1695378860,"closetm":1695378860,"vol":"0.1","vol_exec":"0.01","cost":"260","fee":"0.052","price":"26000","oflags":"fciq","descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit","price":"26000"},"trades":["` + strings.Join(trades[1], `","`) + `"]}`},
+		))
+		ex.SetFillsFeedStatus(true)
+		assert.Empty(t, ex.readFinishedSpotOrders(t.Context(), ids), "readFinishedSpotOrders should settle both orders")
+		updates := relayed(ex)
+		require.Len(t, updates, len(ids), "readFinishedSpotOrders must relay each order once")
+		for i := range updates {
+			d, ok := updates[i].(*order.Detail)
+			require.Truef(t, ok, "readFinishedSpotOrders must relay an order detail, not %T", updates[i])
+			assert.Equal(t, ids[i], d.OrderID, "readFinishedSpotOrders should relay the orders in the order they were asked for")
+			got := make([]string, len(d.Trades))
+			for j := range d.Trades {
+				got[j] = d.Trades[j].TID
+			}
+			assert.Equalf(t, trades[i], got, "readFinishedSpotOrders should relay every trade of order %s", ids[i])
+		}
+	})
 	t.Run("recorded finished orders relayed with their totals", func(t *testing.T) {
 		t.Parallel()
 		recorded := recordedSpotOrders(t)
@@ -1877,6 +2002,7 @@ func TestReadFinishedSpotOrders(t *testing.T) {
 				Date:                 time.UnixMicro(1688148493770800),
 				CloseTime:            time.UnixMicro(1688148610048200),
 				LastUpdated:          time.UnixMicro(1688148610048200),
+				Trades:               []order.TradeHistory{{TID: "TZX2WP-XSEOP-FP7WYR", Exchange: ex.Name}},
 			},
 			&order.Detail{
 				Exchange:             ex.Name,
@@ -1899,6 +2025,7 @@ func TestReadFinishedSpotOrders(t *testing.T) {
 				Date:                 time.UnixMicro(1688592012231700),
 				CloseTime:            time.UnixMicro(1688592012233500),
 				LastUpdated:          time.UnixMicro(1688592012233500),
+				Trades:               []order.TradeHistory{{TID: "TJUW2K-FLX2N-AR2FLU", Exchange: ex.Name}, {TID: "TCWJEG-FL4SZ-3FKGH6", Exchange: ex.Name}},
 			},
 		}, relayed(ex), "readFinishedSpotOrders should relay each recorded order under its own order ID with the totals Kraken reports, in the quote currency")
 	})
@@ -2209,6 +2336,10 @@ func TestQueryFinishedSpotOrders(t *testing.T) {
 			finished := queryOrdersReply(t, "closed", 10, 0.6916)
 			ex := newHTTPTestExchange(t, func(w http.ResponseWriter, r *http.Request) {
 				k := r.Header.Get("API-Key")
+				var params map[string]any
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&params), "Decode should not error")
+				delete(params, "nonce")
+				assert.Equal(t, map[string]any{"txid": finishedSpotOrderID, "trades": true, "consolidate_taker": false}, params, "queryFinishedSpotOrders should ask for every trade of the orders by itself")
 				mu.Lock()
 				asked = append(asked, k)
 				mu.Unlock()
